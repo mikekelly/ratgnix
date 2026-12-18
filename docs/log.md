@@ -107,8 +107,60 @@ It also found that running out of file descriptors was charged to a backend's he
 ### Known gaps
 
 * **No access log.** `SIGHUP` is not handled, so there is no reload.
-* **Memory is `worker_connections` × 64 KiB per worker, taken at start.** That is 256 MiB per worker at 4,096 connections. nginx allocates per request. Whether to shrink the pool is a question for the benchmark.
+* **Memory is `worker_connections` × 64 KiB per worker, reserved at start.** That is 256 MiB of address space per worker at 4,096 connections. Pages count as resident only once a buffer is used: see the measurement below.
 * **Rattle's standard library has no call to read or raise the descriptor limit.** The operator has to set `ulimit -n`.
 * **A client that half-closes is served.** A client that vanishes without a reset holds its backend until the read timeout.
 * **`src/worker.rt` is 1,700 lines.** It has to be split before its proofs start.
 * **No comparison with nginx yet,** for behavior or for speed.
+
+## 2026-12-18 · First measurement, and an early-response fix
+
+### The reference and the tools
+
+`tools/reference.sh` builds nginx 1.30.9 from its release archive with PCRE2 10.50, both pinned by SHA-256. The nginx archive's signature was checked once by hand against the keys on nginx.org. The flags are `--with-cc-opt=-O2 --without-http_gzip_module --with-http_ssl_module --with-http_v2_module --with-http_v3_module`, against the builder's OpenSSL 3.5.7.
+
+The builder has no load generator and no way to install one, so `tools/loadgen` is a single-threaded epoll client written for this: a fixed number of connections, one request at a time on each, latencies counted per microsecond. `tools/bench.py` starts an nginx origin, both proxies on the same configuration file, and runs each workload three times against each in turn.
+
+### What the benchmark found before any number
+
+The first upload run failed 4,369 requests on ratgnix and none on nginx. The origin answered before reading the body, and ratgnix passed the answer on and then closed the client's connection, as the design allowed. That is legal and unfriendly: a client in the middle of an upload sees its connection end. Now the backend is sent the rest of the body while it keeps its connection open, and otherwise the proxy reads the rest and drops it. Either way the client's connection carries the next request. Four tests cover it.
+
+### Indicative numbers
+
+These describe one small shared machine and should not be quoted as a result. The builder has two cores. The load generator, the proxy and the origin share them with each other and with another project's builds, so the request rates mostly measure the machine. The proxy's own processor time per request, read from `/proc`, is the steadier figure. Each proxy has one worker. Each cell is the median of three 5-second runs.
+
+ratgnix is the checked executable from the hosted job for commit `c90efdc`, SHA-256 `a221cc6c…dbf7a`. "nginx, unbuffered" adds `proxy_buffering off` and `proxy_request_buffering off`, which is how ratgnix always works.
+
+| Workload | Through | Requests/s | p50 ms | p99 ms | Proxy CPU µs/request | Proxy RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| W1 keep-alive, 1 KiB, 64 connections | direct to origin | 68,414 | 0.90 | 1.86 | — | — |
+| | ratgnix | 42,689 | 1.61 | 2.46 | 15.6 | 4 |
+| | nginx | 40,388 | 1.57 | 2.71 | 21.8 | 14 |
+| | nginx, unbuffered | 42,041 | 1.57 | 2.56 | 21.4 | 14 |
+| W2 one request per connection, 1 KiB | direct to origin | 27,198 | 2.24 | 4.06 | — | — |
+| | ratgnix | 19,429 | 3.25 | 5.44 | 30.8 | 4 |
+| | nginx | 17,805 | 3.82 | 6.74 | 38.2 | 14 |
+| | nginx, unbuffered | 18,426 | 3.59 | 5.66 | 38.7 | 14 |
+| W5 download, 1 MiB, 16 connections | direct to origin | 2,816 | 5.62 | 6.80 | — | — |
+| | ratgnix | 1,527 | 10.35 | 23.72 | 567 | 6 |
+| | nginx | 1,024 | 15.98 | 24.90 | 941 | 14 |
+| | nginx, unbuffered | 588 | 22.00 | 90.24 | 1,649 | 14 |
+| W5 upload, 1 MiB, 16 connections | direct to origin | 1,319 | 11.72 | 16.84 | — | — |
+| | ratgnix | 1,215 | 12.89 | 19.19 | 650 | 6 |
+| | nginx | 564 | 19.66 | 77.16 | 1,569 | 14 |
+| | nginx, unbuffered | 855 | 17.54 | 38.82 | 939 | 14 |
+
+No request failed in any run.
+
+* **Per request, ratgnix used less processor time than nginx on every row:** about 28% less on W1, 20% less on W2, 40% less on downloads and 31% to 59% less on uploads, depending on which nginx.
+* **The request rates on W1 and W2 are within noise of each other.** On W1 ratgnix's median latency is slightly worse than nginx's and its 99th percentile slightly better. With three processes on two cores, neither says much.
+* **nginx's default upload path writes the body to a temporary file** before passing it on, because the body is larger than its buffer. That is its documented default, and it is most of the gap on that row.
+* **ratgnix's resident memory stayed at 4 to 6 MiB.** The 256 MiB of buffers it reserves at start are untouched pages until a connection uses them.
+
+What this does not show: more than one worker, more than 64 connections, a real network, or a standard load generator. The workload table above still needs a machine with cores to spare.
+
+### A first no-panic contract
+
+The two functions that search a buffer for the end of a head now carry `#[never_panics]` on a side branch. The default tactic proved both once the loop was given one line of invariant, that the scan limit plus three is the buffer's length. Writing the limit that way removed an addition that could have overflowed for a caller-supplied starting index.
+
+A planted fault confirms the contract is checked. With the limit off by one, the proof job fails with the goal `check_bound-allowed` at the line of the index. A crate-wide contract for the HTTP/1 core is the next experiment.
