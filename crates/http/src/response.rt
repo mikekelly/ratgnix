@@ -39,15 +39,15 @@ impl Response {
 pub fn parse(head: &[u8], out: &mut Response) -> bool {
     let length = head.len();
 
-    // HTTP/1.x SP 3DIGIT [SP reason] CRLF
-    if length < 14 || head[0] != b'H' || head[1] != b'T' || head[2] != b'T' || head[3] != b'P' {
+    // HTTP/1.x SP 3DIGIT SP [reason] CRLF
+    if length < 17 || length > head::MAX_HEAD || head[0] != b'H' || head[1] != b'T' || head[2] != b'T' || head[3] != b'P' {
         return false;
     }
-    if head[4] != b'/' || head[5] != b'1' || head[6] != b'.' || !chars::is(head[7], DIGIT) {
+    if head[4] != b'/' || head[5] != b'1' || head[6] != b'.' || (head[7] != b'0' && head[7] != b'1') {
         return false;
     }
-    out.minor = if head[7] == b'0' { 0 } else { 1 };
-    if head[8] != b' ' {
+    out.minor = head[7] - b'0';
+    if head[8] != b' ' || head[12] != b' ' {
         return false;
     }
     if !chars::is(head[9], DIGIT) || !chars::is(head[10], DIGIT) || !chars::is(head[11], DIGIT) {
@@ -58,17 +58,11 @@ pub fn parse(head: &[u8], out: &mut Response) -> bool {
         return false;
     }
     out.status = status;
-    let mut i = 12;
-    if head[i] == b' ' {
+    let mut i = 13;
+    while i < length && chars::is(head[i], VALUE) {
         i += 1;
-        let start = i;
-        while i < length && chars::is(head[i], VALUE) {
-            i += 1;
-        }
-        out.reason = Span::new(start, i);
-    } else {
-        out.reason = Span::EMPTY;
     }
+    out.reason = Span::new(13, i);
     if i + 1 >= length || head[i] != b'\r' || head[i + 1] != b'\n' {
         return false;
     }
@@ -131,6 +125,9 @@ pub fn parse(head: &[u8], out: &mut Response) -> bool {
     }
     out.count = count;
     if out.chunked && (out.has_length || out.minor == 0) {
+        return false;
+    }
+    if (status < 200 || status == 204) && (out.chunked || out.has_length) {
         return false;
     }
     hops.apply(head, &mut out.fields, count);

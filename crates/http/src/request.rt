@@ -60,7 +60,7 @@ impl Request {
     }
 
     pub fn has_body(&self) -> bool {
-        self.chunked || self.has_length
+        self.chunked || (self.has_length && self.length != 0)
     }
 }
 
@@ -95,6 +95,9 @@ fn exact(a: &[u8], b: &[u8]) -> bool {
 /// fills `out`, or returns the status that refuses the request.
 pub fn parse(head: &[u8], out: &mut Request) -> u16 {
     let length = head.len();
+    if length > head::MAX_HEAD {
+        return 431;
+    }
 
     // METHOD SP target SP HTTP/1.x CRLF
     let mut i = 0;
@@ -103,6 +106,10 @@ pub fn parse(head: &[u8], out: &mut Request) -> u16 {
     }
     if i == 0 || i > MAX_METHOD || i >= length || head[i] != b' ' {
         return 400;
+    }
+    // Tunnelling is unsupported, whatever form the target takes.
+    if exact(&head[..i], b"CONNECT") {
+        return 405;
     }
     out.method = Span::new(0, i);
     out.method_id = method_id(&head[..i]);
@@ -152,7 +159,7 @@ pub fn parse(head: &[u8], out: &mut Request) -> u16 {
             0
         };
         if scheme == 0 {
-            return if exact(&head[..out.method.len()], b"CONNECT") { 405 } else { 400 };
+            return 400;
         }
         let authority_start = target_start + scheme;
         let mut j = authority_start;

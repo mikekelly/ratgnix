@@ -48,6 +48,8 @@ REJECTED = [
     ("tab in request line", b"GET\t/echo HTTP/1.1\r\nHost: a\r\n\r\n", 400),
     ("no version", b"GET /echo\r\nHost: a\r\n\r\n", 400),
     ("connect", b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n", 405),
+    ("connect with path", b"CONNECT /echo HTTP/1.1\r\nHost: a\r\n\r\n", 405),
+    ("connect with absolute target", b"CONNECT http://a/echo HTTP/1.1\r\nHost: a\r\n\r\n", 405),
     ("asterisk", b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n", 400),
     ("fragment", b"GET /echo#frag HTTP/1.1\r\nHost: a\r\n\r\n", 400),
     ("high byte in target", b"GET /ech\xc3\xb6 HTTP/1.1\r\nHost: a\r\n\r\n", 400),

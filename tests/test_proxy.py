@@ -51,6 +51,10 @@ http {
         location /quick/ { proxy_pass http://solo; proxy_read_timeout 1s; }
         location /added/ { proxy_pass http://solo; add_header X-Frame-Options DENY; }
         location = /healthz { return 200 "ok\\n"; }
+        location /empty204 { return 204; }
+        location /empty205 { return 205; }
+        location /empty304 { return 304; }
+        location /echo/preserve/ { proxy_pass http://solo; proxy_set_header Host $http_host; }
         location /gone { return 410; }
     }
     server {
@@ -191,6 +195,21 @@ class Forwarding(ProxyCase):
             # The connection is in step: the next response is whole.
             client.send(request(target="/bytes/10"))
             self.assertEqual(client.response().body, pattern(10))
+
+    def test_local_bodyless_responses_end_before_the_next_status_line(self):
+        for status in (204, 205, 304):
+            with self.subTest(status=status), Client(self.port) as client:
+                client.send(request(target="/empty%d" % status) + request(target="/healthz"))
+                first = client.response()
+                self.assertEqual(first.status, status)
+                self.assertEqual(first.all("Content-Length"), ["0"] if status == 205 else [])
+                self.assertEqual(first.all("Transfer-Encoding"), [])
+                self.assertEqual(first.body, b"")
+                self.assertEqual(client.response().body, b"ok\n")
+
+    def test_absolute_form_replaces_host_when_preserving_the_port(self):
+        seen = self.echo(request(target="http://example.test:81/echo/preserve/echo", host="ignored.test:82"))
+        self.assertEqual([v for n, v in seen["headers"] if n.lower() == "host"], ["example.test:81"])
 
     def test_no_body_statuses(self):
         with Client(self.port) as client:
