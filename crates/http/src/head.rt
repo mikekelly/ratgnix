@@ -80,10 +80,16 @@ pub fn known(name: &[u8]) -> u8 {
 /// The index just after the first empty line at or after `from`, if the
 /// buffer holds one. A caller that found none can resume three bytes before
 /// the buffer's old end, so each byte is examined a bounded number of times.
+#[never_panics]
 pub fn find_end(buffer: &[u8], from: usize) -> Option<usize> {
-    let length = buffer.len();
+    if buffer.len() < 4 {
+        return None;
+    }
+    // Index i is a candidate while i + 3 is inside the buffer. Counting to
+    // `last` instead keeps the sums below from overflowing for any `from`.
+    let last = buffer.len() - 3;
     let mut i = from;
-    while i + 3 < length {
+    while i < last {
         // The last byte of the pattern is LF, so skip ahead on anything else.
         if buffer[i + 3] != b'\n' {
             i += if buffer[i + 3] == b'\r' { 1 } else { 4 };
@@ -100,6 +106,7 @@ pub fn find_end(buffer: &[u8], from: usize) -> Option<usize> {
 /// Whether a line feed without a carriage return before it lies at or after
 /// `from`. No head may hold one, so a caller still waiting for the end of a
 /// head can refuse at once instead of waiting for more.
+#[never_panics]
 pub fn bare_lf(buffer: &[u8], from: usize) -> bool {
     let mut i = from;
     while i < buffer.len() {
