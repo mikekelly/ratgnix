@@ -1,0 +1,193 @@
+# ratgnix v0 design
+
+This is the contract to build against. [Proof and test obligations](properties.md) track evidence separately, and the [build log](log.md) records what exists. Nothing here is implemented until the log says so.
+
+ratgnix is a reverse proxy. It terminates HTTP from untrusted clients, picks a backend from a configured group, and relays the exchange over HTTP/1.1. It serves no files, caches nothing and rewrites nothing.
+
+## Interface first
+
+```text
+ratgnix [-c FILE] [-t] [-v]
+```
+
+* `-c FILE` names the configuration. The default is `ratgnix.conf` in the working directory.
+* `-t` parses and validates the configuration, opens no socket, and exits 0 or 1.
+* `-v` prints the version.
+* Exit status is 0 after a graceful stop and 1 for a configuration or startup error. A startup error serves nothing: every listener binds or none does.
+* Errors go to standard error, one line each. The access log is off unless configured.
+* `SIGTERM` and `SIGINT` start a graceful stop. There is no reload. Listeners use `SO_REUSEPORT`, so a replacement process can bind the same ports before the old one is told to stop. Connections queued on the old listeners at that moment can be reset unless the kernel migrates them (`net.ipv4.tcp_migrate_req`).
+
+### Configuration
+
+The file uses nginx's syntax and directive names: words, quoted strings, `#` comments, `;` terminators and `{}` blocks. The aim is that one file can drive both ratgnix and nginx in a differential test or a benchmark. ratgnix refuses anything it does not implement. An unknown directive, a duplicate, an out-of-range value or a trailing argument is a startup error with a line number. There is no `include`, no regular expression, and no variable outside the list below.
+
+```nginx
+worker_processes auto;
+events { worker_connections 4096; }
+
+http {
+    upstream app {
+        least_conn;
+        server 127.0.0.1:9001 weight=3;
+        server 127.0.0.1:9002 max_fails=2 fail_timeout=10s;
+        server 127.0.0.1:9003 backup;
+        keepalive 32;
+    }
+
+    server {
+        listen 8080;
+        listen 8443 ssl;
+        listen 8443 quic;
+        http2 on;
+        server_name example.test *.example.test;
+        ssl_certificate     cert.pem;
+        ssl_certificate_key key.pem;
+        add_header Alt-Svc 'h3=":8443"; ma=86400';
+
+        location / {
+            proxy_pass http://app;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        }
+        location = /healthz { return 200 "ok\n"; }
+    }
+}
+```
+
+| Context | Directive | Default | Meaning here |
+| --- | --- | --- | --- |
+| main | `worker_processes N \| auto` | 1 | Worker **threads**, 1–64. `auto` is one per available CPU. |
+| main | `worker_shutdown_timeout T` | 30s | Longest a graceful stop waits for exchanges in flight. |
+| events | `worker_connections N` | 512 | Connection slots per worker, client and upstream together, 16–65,536. |
+| http | `upstream NAME { … }` | | A named group of 1–64 backends. At most 64 groups. |
+| upstream | `server IP:PORT [weight=N] [max_fails=N] [fail_timeout=T] [backup] [down]` | 1, 1, 10s | A backend by literal IPv4 or IPv6 address. Weight is 1–255. |
+| upstream | `least_conn` | off | Pick the backend with the fewest exchanges in flight per unit of weight. Otherwise smooth weighted round robin. |
+| upstream | `keepalive N` | 0 | Idle upstream connections kept per worker for this group, 0–1,024. |
+| server | `listen [IP:]PORT [ssl \| quic] [default_server]` | | A TCP listener, a TLS listener, or a UDP listener for HTTP/3. `reuseport` is accepted and always on. At most 16 listeners. |
+| server | `server_name NAME …` | | Exact names and `*.suffix` wildcards, matched without case. The first server on a listener is its default. |
+| server | `http2 on \| off` | off | Offer `h2` by ALPN on `ssl` listeners. On plain listeners, accept the HTTP/2 preface. |
+| server | `ssl_certificate FILE`, `ssl_certificate_key FILE` | | A PEM chain and its ECDSA P-256 private key. Required with `ssl` or `quic`. |
+| server | `ssl_protocols TLSv1.3` | TLSv1.3 | Accepted only with this value. |
+| server | `client_max_body_size SIZE` | 1m | Largest request body. 0 removes the limit. |
+| server | `client_header_timeout T`, `client_body_timeout T`, `send_timeout T` | 60s | Whole request head; gap between body reads; gap between writes to the client. |
+| server | `keepalive_timeout T`, `keepalive_requests N` | 75s, 1000 | Idle time and exchange count before a client connection is closed. |
+| server | `access_log off \| FILE` | off | One line per exchange in a fixed format. |
+| server, location | `add_header NAME VALUE` | | A literal response header, added to proxied and local responses. At most 8. |
+| server | `location PREFIX { … }`, `location = PATH { … }` | | Longest prefix wins, and an exact match beats any prefix. At most 64 per server. |
+| location | `proxy_pass http://NAME \| http://IP:PORT` | | The backend group, or a single literal backend. No URI part. |
+| location | `proxy_http_version 1.1` | 1.1 | Accepted only with this value. |
+| location | `proxy_set_header NAME VALUE` | `Host $proxy_host` | A literal, the empty string to remove a header, or exactly one of `$host`, `$http_host`, `$proxy_host`, `$remote_addr`, `$proxy_add_x_forwarded_for`, `$scheme`. At most 16. `Connection` is the proxy's own and a setting for it is ignored. |
+| location | `proxy_connect_timeout T`, `proxy_read_timeout T`, `proxy_send_timeout T` | 60s | Connecting; gap between reads from the backend; gap between writes to it. |
+| location | `proxy_next_upstream error timeout \| off`, `proxy_next_upstream_tries N` | `error timeout`, 0 | Whether to try another backend, and how many in total. 0 means every backend once. |
+| location | `proxy_buffering off`, `proxy_request_buffering off` | off | Accepted only with `off`. ratgnix always streams. |
+| location | `return CODE [TEXT]` | | A local response, 200–599, with an optional literal body. |
+
+Sizes take `k` and `m`. Times take `ms`, `s`, `m` and `h`, and a bare number is seconds. A shared benchmark configuration sets every directive explicitly, since nginx's own defaults differ in places (it buffers by default, for one).
+
+## Protocols
+
+| Side | Protocol | Scope |
+| --- | --- | --- |
+| Client | HTTP/1.1 and HTTP/1.0 ([RFC 9112](https://www.rfc-editor.org/rfc/rfc9112)) | Cleartext and over TLS. Keep-alive, pipelining, chunked bodies, `Expect: 100-continue`. |
+| Client | HTTP/2 ([RFC 9113](https://www.rfc-editor.org/rfc/rfc9113), [RFC 7541](https://www.rfc-editor.org/rfc/rfc7541)) | Over TLS by ALPN `h2`, and cleartext by prior knowledge. No `Upgrade: h2c`, no server push. Priority signals are parsed and ignored. |
+| Client | HTTP/3 ([RFC 9114](https://www.rfc-editor.org/rfc/rfc9114), [RFC 9204](https://www.rfc-editor.org/rfc/rfc9204)) | Over QUIC version 1 ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000), [9001](https://www.rfc-editor.org/rfc/rfc9001), [9002](https://www.rfc-editor.org/rfc/rfc9002)). QPACK with a dynamic table capacity of 0. No 0-RTT, no migration, no datagrams, no push. |
+| Client | TLS 1.3 ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446)) | `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256`. X25519 and P-256 key exchange. ECDSA P-256 certificates. SNI and ALPN. No client certificates, resumption, early data or older versions. |
+| Backend | HTTP/1.1 | Cleartext, persistent connections, one exchange at a time per connection. No TLS, HTTP/2 or name resolution towards backends. |
+
+Rattle's library has no cryptography, and calling C would turn each contract into an axiom and void the executable's verdict. TLS and QUIC are therefore written in Rattle. Rattle makes no claim about timing or other side channels, so neither does ratgnix. See [the proof plan](properties.md#what-is-not-claimed).
+
+Not in v0: `Upgrade` tunnelling (WebSocket), `CONNECT`, trailers (parsed and dropped, so no gRPC), 1xx responses from backends other than the proxy's own `100 Continue`, RSA certificates, active health checks, redirects with variables, and name resolution. WebSocket tunnelling is the first item after the milestones below.
+
+### One request, every transport
+
+Every transport reduces a request to the same structure: a method, a target, an authority, a list of validated fields and a body framing. The backend request is serialized from that structure. No request byte reaches a backend without passing the validator, and no client's framing is copied.
+
+1. **Reject, never repair.** A request that could be read two ways gets `400` and the connection closes. The list in the next section is exhaustive for HTTP/1.
+2. **Route.** Pick the server by the listener, then by SNI or the authority. Pick the location from the normalized path: decode unreserved percent escapes, remove dot segments and merge slashes. A path that climbs above the root or has a malformed escape is a `400`. The backend receives the original target bytes.
+3. **Rewrite fields.** Drop `Connection` and every field it names, `Keep-Alive`, `Proxy-Connection`, `TE`, `Transfer-Encoding`, `Upgrade` and `Expect`. Apply `proxy_set_header`. Emit exactly one of `Content-Length` or `Transfer-Encoding: chunked` when there is a body.
+4. **Stream.** Bodies move through bounded buffers in both directions. When one side stops reading, the proxy stops reading the other.
+5. **Answer.** The backend's status and fields pass through, minus hop-by-hop fields, re-framed for the client's transport. `Date` and `Server` pass through unchanged and are added only to local responses.
+
+### HTTP/1 acceptance
+
+| Element | Accepted | Otherwise |
+| --- | --- | --- |
+| Line endings | CRLF only. No bare LF, bare CR or NUL anywhere in the head. | `400` |
+| Request line | `METHOD SP target SP HTTP/1.x CRLF` with single spaces. A token method of at most 32 bytes. Version 1.0 or 1.1. | `400`, `505` for another major version |
+| Target | Origin form, or absolute form with the `http` or `https` scheme. Bytes `0x21`–`0x7E` only, at most 8,192. | `400`, `414`, and `405` for `CONNECT` |
+| Field line | `name: value` with a token name, no space before the colon, and a value of HTAB, SP, visible ASCII and `0x80`–`0xFF`. No line folding. | `400` |
+| Head size | 16 KiB and 100 fields in total | `431` |
+| `Host` | Exactly one in HTTP/1.1, with valid host and port syntax. An absolute-form target's authority replaces it. | `400` |
+| `Content-Length` | One field, 1–19 decimal digits and nothing else | `400` |
+| `Transfer-Encoding` | One field with the value `chunked`, HTTP/1.1 only, and no `Content-Length` beside it | `400`, or `501` for another coding |
+| Chunks | A hexadecimal size of 1–16 digits, an optional extension of at most 64 visible bytes, and strict CRLF. Trailers follow the field rules and are dropped. | `400` |
+| `Expect` | `100-continue`, answered by the proxy | `417` |
+| Body | At most `client_max_body_size` | `413` |
+
+A backend's response goes through the same field rules. Its body length follows [RFC 9112 §6.3](https://www.rfc-editor.org/rfc/rfc9112#section-6.3): none for `HEAD`, `204` and `304`, then chunked, then `Content-Length`, then read to close. A malformed backend response is a `502` if nothing has reached the client, and an aborted exchange after that.
+
+An HTTP/1.0 client gets `Connection: close` and a body delimited by the close when the length is unknown.
+
+### HTTP/2 and HTTP/3 acceptance
+
+A request must satisfy [RFC 9113 §8](https://www.rfc-editor.org/rfc/rfc9113#section-8) or [RFC 9114 §4](https://www.rfc-editor.org/rfc/rfc9114#section-4): pseudo-header fields first and exactly once each, lowercase names, no connection-specific fields, `te` only as `trailers`, no CR, LF or NUL in any value, and a `content-length` equal to the bytes of data. A malformed request resets its stream with a protocol error and never reaches a backend. `cookie` fields are joined with `; `. The body goes to the backend with `Content-Length` when one was declared, and chunked otherwise.
+
+## State and resource limits
+
+One process runs `worker_processes` threads. Each owns an epoll instance, its own `SO_REUSEPORT` listeners, its connection slots, its buffer pool, its timers and its idle backend connections. Workers share only the backends' in-flight counts and failure marks, as atomics. A QUIC connection stays on the worker that received its first packet, so a client whose address changes loses the connection.
+
+All slots and buffers are allocated before the first `accept`. After that the request path allocates nothing, so load cannot exhaust the heap from inside the process. An idle connection holds no buffer. Numbers marked † are provisional until the milestone that implements them.
+
+| Limit | Value | When reached |
+| --- | ---: | --- |
+| Connections per worker | `worker_connections` | Stop accepting. New TCP connections wait in the kernel's backlog, and new QUIC handshakes are dropped. |
+| Request or response head | 16 KiB, 100 fields | `431` to a client, `502` for a backend |
+| Relay buffer per direction | 32 KiB † | Stop reading the faster side |
+| Declared lengths | Never an allocation size | — |
+| Pipelined HTTP/1 requests | One in flight; later bytes wait in the head buffer | Stop reading the client |
+| HTTP/2 concurrent streams | 128 | `REFUSED_STREAM` |
+| HTTP/2 header list, frame, table | 16 KiB, 16,384, 4,096 | Stream or connection error |
+| HTTP/2 frames that force a reply or a reset | A budget per connection that refills with completed exchanges † | `GOAWAY` with `ENHANCE_YOUR_CALM` |
+| HTTP/2 header block | One head buffer across `HEADERS` and `CONTINUATION` | `COMPRESSION_ERROR` or `431` |
+| QUIC bytes sent to an unvalidated address | 3 × bytes received | Wait for the client |
+| QUIC handshakes in progress per worker | A quarter of the slots † | Answer with `Retry` |
+| QUIC streams, datagram size | 128 request streams, 1,200 bytes † | The client waits for stream credit |
+| Attempts per request | `proxy_next_upstream_tries` | `502` or `504` |
+| Timers | Every connection has a deadline in every state | Close |
+
+## Load balancing and retries
+
+* **Selection.** Smooth weighted round robin by default, with the position kept per worker. `least_conn` uses the shared in-flight counts, scaled by weight, and breaks ties by round robin. A `backup` backend is used only when no primary is eligible. A `down` backend is never used.
+* **Failure marks.** A failure is a refused or timed-out connect, or an error or timeout before a complete response head. After `max_fails` failures within `fail_timeout`, the backend is ineligible for `fail_timeout`. Then one request probes it. `max_fails=0` disables marking. If every backend is marked, the marks are cleared and the request is tried anyway, since a wrong guess about health is cheaper than refusing all traffic.
+* **Retries.** A request moves to another backend only if no byte of the response has reached the client and no byte of the request body has been sent. After the request head has been sent, only `GET`, `HEAD`, `OPTIONS`, `PUT` and `DELETE` without a body are retried. A reused idle connection that fails before any response byte counts as a retry, not as a backend failure.
+* **Idle connections.** A backend connection returns to the idle set only after a complete response with known framing, and only if neither side asked to close. An unexpected byte or a close while idle discards it.
+
+## Failures
+
+| Event | Client sees | Proxy does |
+| --- | --- | --- |
+| Malformed or ambiguous request | `400`-class response, then close (HTTP/1). Stream reset (HTTP/2, HTTP/3). | Forwards nothing |
+| Slow or stalled client | `408` if the head is incomplete, otherwise close | Releases the slot at the deadline |
+| No location matches | `404` | — |
+| Every backend is `down`, or every attempt failed to connect | `502` | Marks failures |
+| Backend timed out before a response head | `504` | Marks a failure, retries if allowed |
+| Backend fails after the response head was sent | Truncated HTTP/1 body and close, or a stream reset | Discards the backend connection |
+| Client leaves mid-exchange | — | Discards the backend connection, since its state is unknown |
+| Worker out of slots | Connection waits, or the handshake is dropped | Resumes accepting when a slot frees |
+| TLS or QUIC handshake fails | Alert or `CONNECTION_CLOSE` | Releases the slot |
+| `SIGTERM` | `Connection: close`, `GOAWAY`, then orderly close | Closes listeners and idle connections, finishes exchanges up to `worker_shutdown_timeout`, exits 0 |
+| Process abort: a panic, heap or stack exhaustion, or a kill | Every connection drops | Nothing. A supervisor must restart it. See below. |
+
+In Rattle a panic aborts the whole process, and Rattle cannot start a child process, so there is no master to restart a worker. One reachable panic would be a remote kill switch for every client. The central proof goal is therefore that no input can cause one, and the design keeps the other causes of abort outside an attacker's reach: no allocation after startup, no recursion over input, and fixed slot counts.
+
+## Trust
+
+| Party | Trusted for | Not trusted for |
+| --- | --- | --- |
+| Clients | Nothing | Everything. Any byte sequence, any timing, any number of connections up to what the kernel admits. |
+| Backends | The content they serve to their own clients | Framing. A backend's response is validated like a request, and a hostile one cannot crash the proxy or reach another exchange. |
+| Configuration, certificate and key files | Being what the operator meant | — |
+| The kernel, the processor and the Rattle toolchain | See [Rattle's threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) | — |
+
+ratgnix does not limit request rates, authenticate anyone or filter content. A client can still exhaust file descriptors, kernel memory or bandwidth, and a deployment needs the usual limits outside the process.
