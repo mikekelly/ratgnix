@@ -1,5 +1,7 @@
 """Worker invariants under real socket backpressure and connection reuse."""
 
+import socket
+import time
 import unittest
 
 from harness import Client, Proxy, free_port, request
@@ -86,3 +88,69 @@ class Worker(unittest.TestCase):
         with Client(port, timeout=2) as client:
             client.send(b"\r\n" * 8192 + request())
             self.assertEqual(client.response().status, 431)
+
+    def test_blocked_backend_write_uses_proxy_send_timeout(self):
+        # A listening socket with a small receive window accepts the
+        # connection but consumes no body. Do not block on the client send.
+        with socket.socket() as upstream:
+            upstream.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            upstream.bind(("127.0.0.1", 0))
+            upstream.listen()
+            upstream.settimeout(2)
+            port = self.start("""
+                client_max_body_size 0;
+                location / {
+                    proxy_pass http://127.0.0.1:%d;
+                    proxy_send_timeout 250ms;
+                    proxy_read_timeout 20s;
+                }
+            """ % upstream.getsockname()[1])
+            with Client(port, timeout=2) as client:
+                client.send(request("POST", headers=[("Content-Length", "64000000")]))
+                peer, _ = upstream.accept()
+                with peer:
+                    client.sock.setblocking(False)
+                    block = b"x" * 65536
+                    sent = 0
+                    while sent < 16 * 1024 * 1024:
+                        try:
+                            sent += client.sock.send(block)
+                        except BlockingIOError:
+                            break
+                    client.sock.settimeout(3)
+                    started = time.monotonic()
+                    self.assertEqual(client.response().status, 504)
+                    self.assertLess(time.monotonic() - started, 2)
+
+    def test_backend_reads_do_not_refresh_a_stalled_upload(self):
+        # Once an early response starts, status bytes can't be replaced
+        # with a 408. A slow, independent response mustn't extend the time
+        # allowed for missing request body bytes.
+        with socket.socket() as upstream:
+            upstream.bind(("127.0.0.1", 0))
+            upstream.listen()
+            upstream.settimeout(2)
+            port = self.start("""
+                client_body_timeout 200ms;
+                location / { proxy_pass http://127.0.0.1:%d; proxy_read_timeout 5s; }
+            """ % upstream.getsockname()[1])
+            with Client(port, timeout=2) as client:
+                client.send(request("POST", headers=[("Content-Length", "100")]) + b"abc")
+                peer, _ = upstream.accept()
+                with peer:
+                    peer.settimeout(2)
+                    self.assertTrue(peer.recv(1000))
+                    peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                    started = time.monotonic()
+                    closed = False
+                    while time.monotonic() - started < 2:
+                        try:
+                            peer.sendall(b"x")
+                            if not client.sock.recv(4096):
+                                closed = True
+                                break
+                        except (ConnectionResetError, BrokenPipeError):
+                            closed = True
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(closed, "reply progress kept a stalled upload open")

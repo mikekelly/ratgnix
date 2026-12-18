@@ -44,6 +44,35 @@ const ON_BACKEND: u8 = 0;
 const ON_CONNECT: u8 = 1;
 const ON_CLIENT_BODY: u8 = 2;
 const ON_CLIENT_SEND: u8 = 3;
+const ON_BACKEND_SEND: u8 = 4;
+
+/// Full-duplex progress is independent. An early response can be flowing
+/// while the client upload or the write to the backend is stalled.
+struct Deadlines {
+    connect: u64,
+    client_body: u64,
+    client_send: u64,
+    backend_read: u64,
+    backend_send: u64,
+}
+
+impl Deadlines {
+    fn new() -> Deadlines {
+        Deadlines { connect: NEVER, client_body: NEVER, client_send: NEVER, backend_read: NEVER, backend_send: NEVER }
+    }
+}
+
+/// Pause while the other socket applies backpressure. A wakeup, parsing,
+/// copying or IO on the opposite direction does not extend an armed timer.
+fn gap(old: u64, now: u64, timeout: u64, wanted: bool, moved: bool) -> u64 {
+    if !wanted {
+        NEVER
+    } else if moved || old == NEVER {
+        now.saturating_add(timeout)
+    } else {
+        old
+    }
+}
 
 const LISTENER_TOKEN: u64 = 1 << 63;
 const STOP_TOKEN: u64 = u64::MAX;
@@ -158,6 +187,7 @@ struct Conn {
     chunk_out: bool,
     reusable: bool,
     waiting: u8,
+    timers: Deadlines,
     tried: u64,
     attempts: u32,
     /// Whether the last backend failure was a timeout.
@@ -216,6 +246,7 @@ impl Conn {
             chunk_out: false,
             reusable: false,
             waiting: ON_BACKEND,
+            timers: Deadlines::new(),
             tried: 0,
             attempts: 0,
             timed_out: false,
@@ -226,6 +257,33 @@ impl Conn {
             sent: 0,
             counted: false,
         }
+    }
+
+    fn earliest(&mut self) {
+        self.deadline = self.timers.connect;
+        self.waiting = ON_CONNECT;
+        if self.timers.client_send < self.deadline {
+            self.deadline = self.timers.client_send;
+            self.waiting = ON_CLIENT_SEND;
+        }
+        if self.timers.client_body < self.deadline {
+            self.deadline = self.timers.client_body;
+            self.waiting = ON_CLIENT_BODY;
+        }
+        if self.timers.backend_send < self.deadline {
+            self.deadline = self.timers.backend_send;
+            self.waiting = ON_BACKEND_SEND;
+        }
+        if self.timers.backend_read < self.deadline {
+            self.deadline = self.timers.backend_read;
+            self.waiting = ON_BACKEND;
+        }
+    }
+
+    fn client_timers(&mut self, server: &Server, now: u64, can_read: bool, read: bool, wrote: bool) {
+        let want_body = can_read && !self.request_done;
+        self.timers.client_body = gap(self.timers.client_body, now, server.body_timeout_ms, want_body, read);
+        self.timers.client_send = gap(self.timers.client_send, now, server.send_timeout_ms, self.output.len() > 0, wrote);
     }
 }
 
@@ -554,7 +612,8 @@ impl Worker {
             if self.poll_failed {
                 return false;
             }
-            let timeout = if self.ready.is_empty() { 100 } else { 0 };
+            let due = self.next_sweep.min(self.stop_deadline);
+            let timeout = if self.ready.is_empty() { due.saturating_sub(self.now).min(100) as u32 } else { 0 };
             let count = sys::wait(self.poller, &mut events, timeout);
             if count < 0 && count != sys::EINTR {
                 return false;
@@ -600,6 +659,13 @@ impl Worker {
             if !self.stopping && shared.stopping.load(Ordering::Relaxed) {
                 self.begin_stop(shared);
             }
+            if self.stopping && self.now >= self.stop_deadline {
+                return !self.poll_failed;
+            }
+            if self.now >= self.next_sweep {
+                self.sweep(shared);
+                self.next_sweep = self.now.saturating_add(SWEEP_MS);
+            }
             while listeners != 0 && self.accepting && !self.stopping {
                 let index = listeners.trailing_zeros() as usize;
                 listeners &= listeners - 1;
@@ -617,10 +683,6 @@ impl Worker {
             }
             self.current.clear();
 
-            if self.now >= self.next_sweep {
-                self.sweep(shared);
-                self.next_sweep = self.now + SWEEP_MS;
-            }
             if self.stopping && (self.clients == 0 || self.now >= self.stop_deadline) {
                 return !self.poll_failed;
             }
@@ -1221,8 +1283,13 @@ impl Worker {
             client.request_body = Decoder::new(response::request_body(self.request.has_length, self.request.chunked), self.request.length);
             client.request_done = client.request_body.ended();
             client.interims = 0;
-            client.waiting = if connecting { ON_CONNECT } else { ON_BACKEND };
-            client.deadline = self.now + if connecting { location.connect_timeout_ms } else { location.read_timeout_ms };
+            client.timers = Deadlines::new();
+            if connecting {
+                client.timers.connect = self.now.saturating_add(location.connect_timeout_ms);
+            } else {
+                client.timers.backend_send = self.now.saturating_add(location.send_timeout_ms);
+            }
+            client.earliest();
             if status != 0 || full {
                 self.release_backend(shared, c, false);
                 self.fail_exchange(shared, c, 500);
@@ -1345,7 +1412,10 @@ impl Worker {
         let server = &shared.config.servers[self.conns[c].server as usize];
         let location = &server.locations[self.conns[c].location as usize];
         let mut rounds = 0;
-        let mut moved = false;
+        let mut client_read = false;
+        let mut client_wrote = false;
+        let mut backend_read = false;
+        let mut backend_wrote = false;
         loop {
             let b = self.conns[c].peer as usize;
             let mut progress = false;
@@ -1379,6 +1449,7 @@ impl Worker {
                     return;
                 }
                 if filled > 0 {
+                    client_read = true;
                     progress = true;
                 }
                 let mut out = std::mem::replace(&mut self.conns[b].output, Buf::empty());
@@ -1417,6 +1488,7 @@ impl Worker {
                     return;
                 }
                 if wrote > 0 {
+                    backend_wrote = true;
                     progress = true;
                 }
             }
@@ -1428,6 +1500,7 @@ impl Worker {
                 }
                 let filled = self.fill(b);
                 if filled != 0 {
+                    backend_read = true;
                     progress = true;
                 }
                 if filled < 0 && !self.conns[c].response_head {
@@ -1527,11 +1600,12 @@ impl Worker {
                 return;
             }
             if wrote > 0 {
+                client_wrote = true;
                 progress = true;
             }
 
             if self.conns[c].response_done && self.conns[c].output.len() == 0 {
-                if self.conns[c].request_done {
+                if self.conns[c].request_done && self.conns[b].output.len() == 0 {
                     self.finish(shared, c);
                     return;
                 }
@@ -1543,9 +1617,6 @@ impl Worker {
                     return;
                 }
             }
-            if progress {
-                moved = true;
-            }
             if !progress {
                 break;
             }
@@ -1556,36 +1627,21 @@ impl Worker {
             }
         }
 
-        // What is the exchange waiting for now?
+        // Start waiting for a reply once the whole request is sent, or
+        // earlier if the origin has already started a final response.
         let b = self.conns[c].peer as usize;
-        let conn = &self.conns[c];
-        let waiting = if self.conns[b].state == CONNECTING {
-            ON_CONNECT
-        } else if conn.output.len() > 0 && !conn.writable {
-            ON_CLIENT_SEND
-        } else if !conn.request_done
-            && conn.cursor == conn.input.end
-            && self.conns[b].output.len() == 0
-            && (!conn.response_head || conn.response_done)
-        {
-            ON_CLIENT_BODY
-        } else {
-            ON_BACKEND
-        };
-        if moved || waiting != conn.waiting {
-            let wait = match waiting {
-                ON_CONNECT => location.connect_timeout_ms,
-                ON_CLIENT_SEND => server.send_timeout_ms,
-                ON_CLIENT_BODY => server.body_timeout_ms,
-                _ => location.read_timeout_ms,
-            };
-            let conn = &mut self.conns[c];
-            // A connect keeps its first deadline however often it is polled.
-            if !(waiting == ON_CONNECT && conn.waiting == ON_CONNECT) {
-                conn.deadline = self.now + wait;
-            }
-            conn.waiting = waiting;
+        let active = self.conns[b].state == ACTIVE;
+        let send = active && self.conns[b].output.len() > 0;
+        let conn = &mut self.conns[c];
+        let read = active && !conn.response_done && (conn.response_head || (conn.request_done && !send))
+            && (conn.output.len() == 0 || conn.writable);
+        if active {
+            conn.timers.connect = NEVER;
         }
+        conn.timers.backend_send = gap(conn.timers.backend_send, self.now, location.send_timeout_ms, send, backend_wrote);
+        conn.timers.backend_read = gap(conn.timers.backend_read, self.now, location.read_timeout_ms, read, backend_read);
+        conn.client_timers(server, self.now, active && !send, client_read, client_wrote);
+        conn.earliest();
     }
 
     /// Writes the response head in `backend.input[..end]` to the client and
@@ -1690,17 +1746,19 @@ impl Worker {
     /// carry another request.
     fn begin_drain(&mut self, shared: &Shared, c: usize) {
         self.release_backend(shared, c, false);
-        let server = &shared.config.servers[self.conns[c].server as usize];
         let conn = &mut self.conns[c];
         conn.state = DRAIN;
-        conn.deadline = self.now + server.body_timeout_ms;
+        conn.timers.backend_send = NEVER;
+        conn.timers.backend_read = NEVER;
+        conn.timers.connect = NEVER;
         self.drain(shared, c);
     }
 
     fn drain(&mut self, shared: &Shared, c: usize) {
         let server = &shared.config.servers[self.conns[c].server as usize];
         let mut rounds = 0;
-        let mut moved = false;
+        let mut client_read = false;
+        let mut client_wrote = false;
         loop {
             rounds += 1;
             let mut progress = false;
@@ -1710,6 +1768,7 @@ impl Worker {
                 return;
             }
             if wrote > 0 {
+                client_wrote = true;
                 progress = true;
             }
             if !self.conns[c].request_done {
@@ -1726,6 +1785,7 @@ impl Worker {
                     return;
                 }
                 if filled > 0 {
+                    client_read = true;
                     progress = true;
                 }
                 let mut bad = false;
@@ -1755,9 +1815,6 @@ impl Worker {
                 self.settle(shared, c);
                 return;
             }
-            if progress {
-                moved = true;
-            }
             if !progress {
                 break;
             }
@@ -1766,9 +1823,9 @@ impl Worker {
                 break;
             }
         }
-        if moved {
-            self.conns[c].deadline = self.now + server.body_timeout_ms;
-        }
+        let conn = &mut self.conns[c];
+        conn.client_timers(server, self.now, true, client_read, client_wrote);
+        conn.earliest();
     }
 
     /// Returns a client to waiting for a request, and reads one if it is
@@ -1846,6 +1903,10 @@ impl Worker {
             return;
         }
         if self.conns[c].output.len() > 0 {
+            if wrote > 0 {
+                let conn = &mut self.conns[c];
+                conn.deadline = self.now.saturating_add(shared.config.servers[conn.server as usize].send_timeout_ms);
+            }
             return;
         }
         self.conns[c].requests += 1;
@@ -1891,7 +1952,7 @@ impl Worker {
                 }
             }
             EXCHANGE => match conn.waiting {
-                ON_CONNECT | ON_BACKEND => {
+                ON_CONNECT | ON_BACKEND | ON_BACKEND_SEND => {
                     if conn.response_head {
                         self.release_backend(shared, index, false);
                         self.close(index);
