@@ -1,0 +1,42 @@
+//! ratgnix: a minimal nginx-like HTTP reverse proxy. See docs/design.md.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+const VERSION: &str = "ratgnix/0.0.0\n";
+const USAGE: &str = "usage: ratgnix [-c FILE] [-t] [-v]\n";
+
+fn say(text: &str) {
+    let _ = io::stderr().write_all(text.as_bytes());
+}
+
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    let mut config = String::from("ratgnix.conf");
+    let mut check_only = false;
+    while let Some(arg) = args.next() {
+        if arg == "-v" {
+            say(VERSION);
+            return ExitCode::SUCCESS;
+        } else if arg == "-t" {
+            check_only = true;
+        } else if arg == "-c" {
+            match args.next() {
+                Some(path) => config = path,
+                None => {
+                    say(USAGE);
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            say(USAGE);
+            return ExitCode::FAILURE;
+        }
+    }
+    // Nothing reads the configuration yet. Fail loudly rather than pretend.
+    let _ = (config, check_only);
+    say("ratgnix: no server yet, see docs/log.md\n");
+    ExitCode::FAILURE
+}

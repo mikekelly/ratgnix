@@ -12,4 +12,16 @@ The target is a proxy that accepts HTTP/1.1, HTTP/2 and HTTP/3 from untrusted cl
 
 Design stage. There is no working server yet, and no proof or speed claim.
 
+## Building
+
+The compiler runs on x86-64 Linux with AVX2. It is a third-party build of an unaudited preview, so keep it in a sandbox.
+
+```sh
+tools/preview-toolchain.sh ../rattle     # pinned Rattle source and compiler, checked by hash
+make dev RATTLE=../rattle/rattle         # seconds, proves nothing: for iteration only
+make check                               # Bazel: prove every goal, then optimize
+```
+
+`tools/sandbox.sh` runs a command beside the compiler with no network, no capabilities and a memory limit. The [hosted job](.github/workflows/check.yml) runs `make check`'s build on each push and keeps the checked executable.
+
 TLS and QUIC are written in Rattle, with no side-channel guarantees. Do not put this in front of anything that matters.

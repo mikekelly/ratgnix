@@ -1,0 +1,5 @@
+module(name = "ratgnix")
+
+# The Rattle checkout from tools/preview-toolchain.sh, beside this folder.
+bazel_dep(name = "rattle")
+local_path_override(module_name = "rattle", path = "../rattle/rattle")

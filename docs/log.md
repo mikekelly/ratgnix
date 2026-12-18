@@ -50,3 +50,11 @@ The [design](design.md) fixes the command line, a configuration that is a strict
 * **A core that does no IO,** so that parsers and state machines can be total functions with contracts, and a thin shell that makes the system calls.
 
 The [proof plan](properties.md) names fifteen properties and how each will be challenged. All of them are goals.
+
+## 2026-12-18 · Scaffold
+
+The repository now has a Bazel module that points at the pinned Rattle checkout, a `rattle_binary` rule with the optimizer on, a script that fetches the toolchain by hash, a sandbox wrapper, and a hosted job that proves and optimizes on each push. `src/main.rt` only parses the command line and refuses to start.
+
+* **The unproved loop is fast.** Compiling the standard library and the program from source takes under a second on the builder. Iteration will not wait on the compiler.
+* **The proof loop is slower and remote.** ratdis's first hosted run spent nine minutes checking the standard library, then 45 seconds once that was cached. Expect a few minutes per proof attempt.
+* **The builder is too small for the benchmark as written.** It has two cores and 4 GiB, shared with ratdis's work. A proxy, an origin and a load generator cannot each have their own cores there, and a four-worker run means nothing on two. Single-worker comparisons on it will be indicative at best. The published numbers need a machine with at least eight cores, and the workload table stands until then.

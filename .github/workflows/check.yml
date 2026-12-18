@@ -1,0 +1,56 @@
+name: Check Rattle proofs
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '*.md', '*.jpg']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prove:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: ratgnix
+      - name: Fetch pinned research toolchain
+        run: |
+          grep -qw avx2 /proc/cpuinfo
+          ratgnix/tools/preview-toolchain.sh rattle
+          cd ratgnix && bazel --version
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: library
+        with:
+          path: ${{ runner.temp }}/rattle-cache
+          key: rattle-3237c1496-f33002fb-linux-v1
+      - name: Check Rattle's standard library
+        working-directory: ratgnix
+        run: bazel build --jobs=2 --disk_cache="$RUNNER_TEMP/rattle-cache" @rattle//library/std
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.library.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/rattle-cache
+          key: rattle-3237c1496-f33002fb-linux-v1
+      - name: Verify and optimize ratgnix
+        working-directory: ratgnix
+        run: bazel build --jobs=2 --disk_cache="$RUNNER_TEMP/rattle-cache" //:ratgnix
+      - name: Collect the checked executable
+        working-directory: ratgnix
+        run: |
+          mkdir out
+          cp bazel-bin/ratgnix out/
+          cp -r ../rattle/rattle/build/notices out/
+          cd out
+          sha256sum ratgnix | tee SHA256SUMS
+          tar czf ../ratgnix-linux-x86_64.tar.gz ratgnix notices SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ratgnix-checked
+          path: ratgnix/ratgnix-linux-x86_64.tar.gz
+          retention-days: 7
