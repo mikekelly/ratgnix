@@ -225,6 +225,12 @@ pub fn watch_level(poller: u32, fd: u32, token: u64) -> isize {
     linux::epoll_ctl_add(poller, 1, fd, Some(&bytes))
 }
 
+/// A shared signalfd becomes readable once shutdown has been requested.
+pub fn watch_stop(poller: u32, fd: u32, token: u64) -> isize {
+    let bytes = event(READABLE | EDGE, token);
+    linux::epoll_ctl_add(poller, 1, fd, Some(&bytes))
+}
+
 pub fn unwatch(poller: u32, fd: u32) -> isize {
     linux::epoll_ctl_del(poller, 2, fd)
 }

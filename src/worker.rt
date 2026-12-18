@@ -9,7 +9,7 @@
 #![dialect(Rust)]
 
 use crate::balance::{self, Health, Tier};
-use crate::config::{Config, Server, Transport, BUFFER};
+use crate::config::{Config, Server, BUFFER};
 use crate::sys::{self, Address};
 use http::body::{self, Decoder};
 use http::emit::{self, Values, Writer};
@@ -46,6 +46,7 @@ const ON_CLIENT_BODY: u8 = 2;
 const ON_CLIENT_SEND: u8 = 3;
 
 const LISTENER_TOKEN: u64 = 1 << 63;
+const STOP_TOKEN: u64 = u64::MAX;
 const GENERATION: u64 = 0x7fff_ffff;
 const SWEEP_MS: u64 = 250;
 const LINGER_MS: u64 = 2000;
@@ -57,6 +58,7 @@ pub struct Shared {
     pub config: Config,
     /// One counter set per backend, by group.
     pub health: Vec<Vec<Health>>,
+    pub started: AtomicBool,
     pub stopping: AtomicBool,
 }
 
@@ -237,6 +239,7 @@ pub struct Worker {
     poller: u32,
     listeners: Vec<u32>,
     accepting: bool,
+    poll_failed: bool,
     stopping: bool,
     stop_deadline: u64,
     now: u64,
@@ -413,9 +416,14 @@ fn transfer(source: &[u8], cursor: &mut usize, out: &mut Buf, decoder: &mut Deco
 }
 
 impl Worker {
-    pub fn new(shared: &Shared, listeners: Vec<u32>) -> Option<Worker> {
+    pub fn new(shared: &Shared, listeners: Vec<u32>, signals: u32) -> Option<Worker> {
         let poller = sys::poller();
         if poller < 0 {
+            return None;
+        }
+        // Leave the termination signal pending. Edge triggering avoids a
+        // busy loop while the exchanges that were in flight drain.
+        if sys::watch_stop(poller as u32, signals, STOP_TOKEN) < 0 {
             return None;
         }
         let slots = shared.config.connections;
@@ -459,6 +467,7 @@ impl Worker {
             poller: poller as u32,
             listeners,
             accepting: false,
+            poll_failed: false,
             stopping: false,
             stop_deadline: NEVER,
             now,
@@ -478,6 +487,9 @@ impl Worker {
             date_second: NEVER,
         };
         worker.accept_more(true);
+        if worker.poll_failed {
+            return None;
+        }
         Some(worker)
     }
 
@@ -489,29 +501,69 @@ impl Worker {
         }
         let mut i = 0;
         while i < self.listeners.len() {
-            if on {
-                let _ = sys::watch_level(self.poller, self.listeners[i], LISTENER_TOKEN | i as u64);
+            let changed = if on {
+                sys::watch_level(self.poller, self.listeners[i], LISTENER_TOKEN | i as u64)
             } else {
-                let _ = sys::unwatch(self.poller, self.listeners[i]);
+                sys::unwatch(self.poller, self.listeners[i])
+            };
+            if changed < 0 {
+                self.poll_failed = true;
+                return;
             }
             i += 1;
         }
         self.accepting = on;
     }
 
-    pub fn run(&mut self, shared: &Shared) {
+    pub fn run(&mut self, shared: &Shared) -> bool {
+        let ok = self.run_loop(shared);
+        // File descriptors belong to the process, not the worker thread.
+        // A failed worker or a forced stop can leave live slots behind.
+        for &fd in &self.listeners {
+            sys::close(fd);
+        }
+        for conn in &self.conns {
+            if conn.kind != FREE {
+                if conn.kind == BACKEND && conn.counted {
+                    shared.health[conn.group as usize][conn.backend as usize].leave();
+                }
+                sys::close(conn.fd);
+            }
+        }
+        sys::close(self.poller);
+        ok
+    }
+
+    fn run_loop(&mut self, shared: &Shared) -> bool {
+        if shared.stopping.load(Ordering::Relaxed) {
+            return true;
+        }
         let mut events = [0u8; 3072];
         loop {
+            if self.poll_failed {
+                return false;
+            }
             let timeout = if self.ready.is_empty() { 100 } else { 0 };
             let count = sys::wait(self.poller, &mut events, timeout);
+            if count < 0 && count != sys::EINTR {
+                return false;
+            }
             self.now = sys::now_ms();
+            let mut listeners = 0u32;
             let mut i = 0;
             while (i as isize) < count {
                 let token = sys::event_token(&events, i);
                 let mask = sys::event_mask(&events, i);
                 i += 1;
+                if token == STOP_TOKEN {
+                    shared.stopping.store(true, Ordering::Relaxed);
+                    continue;
+                }
                 if token & LISTENER_TOKEN != 0 {
-                    self.accept(shared, (token & 0xffff) as usize);
+                    let index = (token & 0xffff) as usize;
+                    if index < 16 {
+                        listeners |= 1u32 << index;
+                    }
                     continue;
                 }
                 let index = (token & 0xffff_ffff) as usize;
@@ -533,6 +585,15 @@ impl Worker {
                 }
                 self.enqueue(index);
             }
+            // Act on a signal before accepts from the same batch.
+            if !self.stopping && shared.stopping.load(Ordering::Relaxed) {
+                self.begin_stop(shared);
+            }
+            while listeners != 0 && self.accepting && !self.stopping {
+                let index = listeners.trailing_zeros() as usize;
+                listeners &= listeners - 1;
+                self.accept(shared, index);
+            }
             // Each queued slot gets one bounded step, in turn. A slot that
             // wants another goes on the other queue, for the next pass.
             std::mem::swap(&mut self.ready, &mut self.current);
@@ -549,11 +610,8 @@ impl Worker {
                 self.sweep(shared);
                 self.next_sweep = self.now + SWEEP_MS;
             }
-            if !self.stopping && shared.stopping.load(Ordering::Relaxed) {
-                self.begin_stop(shared);
-            }
             if self.stopping && (self.clients == 0 || self.now >= self.stop_deadline) {
-                return;
+                return !self.poll_failed;
             }
         }
     }

@@ -627,8 +627,10 @@ class Stopping(unittest.TestCase):
         proxy = Proxy(CONFIG % {"a": a.port, "b": a.port, "dead": free_port(), "port": port}, port)
         try:
             busy = Client(port)
+            self.addCleanup(busy.close)
             busy.send(request(target="/slow/700"))
             idle = Client(port)
+            self.addCleanup(idle.close)
             idle.send(request(target="/healthz"))
             idle.response()
             time.sleep(0.1)
@@ -652,6 +654,7 @@ class Stopping(unittest.TestCase):
         proxy = Proxy(config, port)
         try:
             busy = Client(port)
+            self.addCleanup(busy.close)
             busy.send(request(target="/hang"))
             time.sleep(0.2)
             started = time.time()

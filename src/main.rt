@@ -8,6 +8,7 @@ mod sys;
 mod worker;
 
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::process::ExitCode;
 use std::signal::{Signal, Signals};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,16 +64,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if check_only {
-        say("ratgnix: configuration is valid\n");
-        return ExitCode::SUCCESS;
-    }
-    serve(parsed)
-}
-
-/// Opens every listener for every worker, then starts the workers and waits
-/// for a signal. Either all listeners bind or nothing is served.
-fn serve(parsed: config::Config) -> ExitCode {
+    // Preflight must reject the same unsupported features as a real start.
     for listener in &parsed.listeners {
         if listener.transport != config::Transport::Plain {
             say("ratgnix: ssl and quic listeners are not implemented yet\n");
@@ -89,6 +81,17 @@ fn serve(parsed: config::Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    if check_only {
+        say("ratgnix: configuration is valid\n");
+        return ExitCode::SUCCESS;
+    }
+    serve(parsed)
+}
+
+/// Open and register every listener and allocate every worker before
+/// allowing any thread to accept. On startup failure the process exits
+/// without serving, releasing all descriptors.
+fn serve(parsed: config::Config) -> ExitCode {
     let workers = if parsed.workers == config::AUTO {
         match std::thread::available_parallelism() {
             Ok(count) => count.get().min(64),
@@ -132,7 +135,12 @@ fn serve(parsed: config::Config) -> ExitCode {
         }
         health.push(counters);
     }
-    let shared = Arc::new(worker::Shared { config: parsed, health, stopping: AtomicBool::new(false) });
+    let shared = Arc::new(worker::Shared {
+        config: parsed,
+        health,
+        started: AtomicBool::new(false),
+        stopping: AtomicBool::new(false),
+    });
 
     // Signals have to be claimed before the first thread starts.
     let signals = match Signals::new(&[Signal::Terminate, Signal::Interrupt]) {
@@ -142,30 +150,57 @@ fn serve(parsed: config::Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut handles = Vec::with_capacity(workers);
+    let mut prepared = Vec::with_capacity(workers);
     for mine in sockets {
-        let shared = shared.clone();
-        handles.push(std::thread::spawn(move || match worker::Worker::new(&shared, mine) {
-            Some(mut worker) => {
-                worker.run(&shared);
-                true
+        match worker::Worker::new(&shared, mine, signals.as_raw_fd() as u32) {
+            Some(worker) => prepared.push(worker),
+            None => {
+                say("ratgnix: cannot initialize worker epoll or register listeners\n");
+                return ExitCode::FAILURE;
             }
-            None => false,
-        }));
+        }
     }
-    let _ = signals.wait();
-    shared.stopping.store(true, Ordering::Relaxed);
+    let mut handles = Vec::with_capacity(workers);
     let mut clean = true;
+    for mut worker in prepared {
+        let state = shared.clone();
+        let handle = std::thread::Builder::new().spawn(move || {
+            // All buffers are ready. Wait only for thread creation.
+            while !state.started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let ok = worker.run(&state);
+            if !ok {
+                state.stopping.store(true, Ordering::Relaxed);
+            }
+            ok
+        });
+        match handle {
+            Ok(handle) => handles.push(handle),
+            Err(_) => {
+                say("ratgnix: cannot create worker thread\n");
+                shared.stopping.store(true, Ordering::Relaxed);
+                clean = false;
+                break;
+            }
+        }
+    }
+    shared.started.store(true, Ordering::Release);
+    // Every worker watches the same signal descriptor. A fatal worker
+    // error tells its siblings to stop even without an external signal.
     for handle in handles {
         match handle.join() {
             Ok(true) => {}
-            _ => clean = false,
+            _ => {
+                say("ratgnix: worker event loop failed\n");
+                clean = false;
+            }
         }
     }
+    drop(signals);
     if clean {
         ExitCode::SUCCESS
     } else {
-        say("ratgnix: a worker could not start\n");
         ExitCode::FAILURE
     }
 }
