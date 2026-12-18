@@ -59,7 +59,7 @@ http {
 | --- | --- | --- | --- |
 | main | `worker_processes N \| auto` | 1 | Worker **threads**, 1–64. `auto` is one per available CPU. |
 | main | `worker_shutdown_timeout T` | 30s | Longest a graceful stop waits for exchanges in flight. |
-| events | `worker_connections N` | 512 | Connection slots per worker, client and upstream together, 16–65,536. |
+| events | `worker_connections N` | 512 | Connection slots per worker, client and upstream together, 16–65,536. Clients take at most half, so each has a slot for its backend. |
 | http | `upstream NAME { … }` | | A named group of 1–64 backends. At most 64 groups. |
 | upstream | `server IP:PORT [weight=N] [max_fails=N] [fail_timeout=T] [backup] [down]` | 1, 1, 10s | A backend by literal IPv4 or IPv6 address. Weight is 1–255. |
 | upstream | `least_conn` | off | Pick the backend with the fewest exchanges in flight per unit of weight. Otherwise smooth weighted round robin. |
@@ -77,7 +77,7 @@ http {
 | server | `location PREFIX { … }`, `location = PATH { … }` | | Longest prefix wins, and an exact match beats any prefix. At most 64 per server. |
 | location | `proxy_pass http://NAME \| http://IP:PORT` | | The backend group, or a single literal backend. No URI part. |
 | location | `proxy_http_version 1.1` | 1.1 | Accepted only with this value. |
-| location | `proxy_set_header NAME VALUE` | `Host $proxy_host` | A literal, the empty string to remove a header, or exactly one of `$host`, `$http_host`, `$proxy_host`, `$remote_addr`, `$proxy_add_x_forwarded_for`, `$scheme`. At most 16. `Connection` is the proxy's own and a setting for it is ignored. |
+| location | `proxy_set_header NAME VALUE` | `Host $proxy_host` | A literal, the empty string to remove a header, or exactly one of `$host`, `$http_host`, `$proxy_host`, `$remote_addr`, `$proxy_add_x_forwarded_for`, `$scheme`. At most 16. `Connection` is the proxy's own and a setting for it is ignored. A backend always gets exactly one `Host`: when the request names none, `$host` and `$http_host` give `$proxy_host`. |
 | location | `proxy_connect_timeout T`, `proxy_read_timeout T`, `proxy_send_timeout T` | 60s | Connecting; gap between reads from the backend; gap between writes to it. |
 | location | `proxy_next_upstream error timeout \| off`, `proxy_next_upstream_tries N` | `error timeout`, 0 | Whether to try another backend, and how many in total. 0 means every backend once. |
 | location | `proxy_buffering off`, `proxy_request_buffering off` | off | Accepted only with `off`. ratgnix always streams. |
@@ -113,8 +113,8 @@ Every transport reduces a request to the same structure: a method, a target, an 
 
 | Element | Accepted | Otherwise |
 | --- | --- | --- |
-| Line endings | CRLF only. No bare LF, bare CR or NUL anywhere in the head. | `400` |
-| Request line | `METHOD SP target SP HTTP/1.x CRLF` with single spaces. A token method of at most 32 bytes. Version 1.0 or 1.1. | `400`, `505` for another major version |
+| Line endings | CRLF only. No bare LF, bare CR or NUL anywhere in the head. A bare LF is refused as soon as it arrives. | `400` |
+| Request line | `METHOD SP target SP HTTP/1.x CRLF` with single spaces. A token method of at most 32 bytes. Version 1.0 or 1.1. | `400`, `505` for any other version |
 | Target | Origin form, or absolute form with the `http` or `https` scheme. Bytes `0x21`–`0x7E` only, at most 8,192. | `400`, `414`, and `405` for `CONNECT` |
 | Field line | `name: value` with a token name, no space before the colon, and a value of HTAB, SP, visible ASCII and `0x80`–`0xFF`. No line folding. | `400` |
 | Head size | 16 KiB and 100 fields in total | `431` |
@@ -141,9 +141,12 @@ All slots and buffers are allocated before the first `accept`. After that the re
 
 | Limit | Value | When reached |
 | --- | ---: | --- |
-| Connections per worker | `worker_connections` | Stop accepting. New TCP connections wait in the kernel's backlog, and new QUIC handshakes are dropped. |
+| Connections per worker | `worker_connections`, half of them clients | Stop accepting. New TCP connections wait in the kernel's backlog, and new QUIC handshakes are dropped. |
+| Memory per worker | `worker_connections` × 64 KiB, allocated at start | — |
+| File descriptors | The process's limit, which Rattle can neither read nor raise. Start with `ulimit -n` above `worker_processes` × `worker_connections`. | Stop accepting until a connection closes, or `503` when a backend socket can't be made |
 | Request or response head | 16 KiB, 100 fields | `431` to a client, `502` for a backend |
-| Relay buffer per direction | 32 KiB † | Stop reading the faster side |
+| Buffers | Two of 32 KiB for each busy connection, one per direction | Stop reading the faster side |
+| Interim responses from a backend | 8 per request | `502` |
 | Declared lengths | Never an allocation size | — |
 | Pipelined HTTP/1 requests | One in flight; later bytes wait in the head buffer | Stop reading the client |
 | HTTP/2 concurrent streams | 128 | `REFUSED_STREAM` |
@@ -168,13 +171,14 @@ All slots and buffers are allocated before the first `accept`. After that the re
 | Event | Client sees | Proxy does |
 | --- | --- | --- |
 | Malformed or ambiguous request | `400`-class response, then close (HTTP/1). Stream reset (HTTP/2, HTTP/3). | Forwards nothing |
-| Slow or stalled client | `408` if the head is incomplete, otherwise close | Releases the slot at the deadline |
+| Slow or stalled client | `408` if the head or the body is late and no response has started, otherwise close | Releases the slot at the deadline |
 | No location matches | `404` | — |
 | Every backend is `down`, or every attempt failed to connect | `502` | Marks failures |
 | Backend timed out before a response head | `504` | Marks a failure, retries if allowed |
 | Backend fails after the response head was sent | Truncated HTTP/1 body and close, or a stream reset | Discards the backend connection |
 | Client leaves mid-exchange | — | Discards the backend connection, since its state is unknown |
 | Worker out of slots | Connection waits, or the handshake is dropped | Resumes accepting when a slot frees |
+| Process out of descriptors, memory or ports | `503` for an exchange that needed a backend socket | Does not blame the backend. Stops accepting until a connection closes or 250 ms pass. |
 | TLS or QUIC handshake fails | Alert or `CONNECTION_CLOSE` | Releases the slot |
 | `SIGTERM` | `Connection: close`, `GOAWAY`, then orderly close | Closes listeners and idle connections, finishes exchanges up to `worker_shutdown_timeout`, exits 0 |
 | Process abort: a panic, heap or stack exhaustion, or a kill | Every connection drops | Nothing. A supervisor must restart it. See below. |

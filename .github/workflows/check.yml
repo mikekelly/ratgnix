@@ -1,7 +1,7 @@
 name: Check Rattle proofs
 on:
   push:
-    branches: [main]
+    branches: [main, try]
     paths-ignore: ['docs/**', '*.md', '*.jpg']
   workflow_dispatch:
 permissions:
@@ -39,7 +39,14 @@ jobs:
           key: rattle-3237c1496-f33002fb-linux-v1
       - name: Verify and optimize ratgnix
         working-directory: ratgnix
-        run: bazel build --jobs=2 --disk_cache="$RUNNER_TEMP/rattle-cache" //:ratgnix
+        run: bazel build --jobs=2 --keep_going --disk_cache="$RUNNER_TEMP/rattle-cache" //:ratgnix //tools/h1check 2>&1 | tee "$RUNNER_TEMP/proof.log"
+        shell: bash -o pipefail {0}
+      - name: Test the checked executables
+        working-directory: ratgnix
+        timeout-minutes: 15
+        run: |
+          RATGNIX="$PWD/bazel-bin/ratgnix" H1CHECK="$PWD/bazel-bin/tools/h1check/h1check" \
+            python3 -m unittest discover -s tests -v
       - name: Collect the checked executable
         working-directory: ratgnix
         run: |

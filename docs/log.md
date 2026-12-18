@@ -58,3 +58,57 @@ The repository now has a Bazel module that points at the pinned Rattle checkout,
 * **The unproved loop is fast.** Compiling the standard library and the program from source takes under a second on the builder. Iteration will not wait on the compiler.
 * **The proof loop is slower and remote.** ratdis's first hosted run spent nine minutes checking the standard library, then 45 seconds once that was cached. Expect a few minutes per proof attempt.
 * **The builder is too small for the benchmark as written.** It has two cores and 4 GiB, shared with ratdis's work. A proxy, an origin and a load generator cannot each have their own cores there, and a four-worker run means nothing on two. Single-worker comparisons on it will be indicative at best. The published numbers need a machine with at least eight cores, and the workload table stands until then.
+
+## 2026-12-18 · HTTP/1.1 proxying
+
+The proxy now forwards HTTP/1.1. This covers milestone 3 and most of milestone 4. The access log is the part of milestone 4 still missing, and a configuration that asks for one is refused at start.
+
+* **`crates/http`** is the part that reads untrusted bytes and does no IO: the request and response head parsers, the body decoder, path normalization and the serializers. `tools/h1check` exposes it to tests.
+* **`src/config.rt`** parses the nginx-syntax subset and refuses anything outside it with a line number.
+* **`src/worker.rt`** is the event loop: one edge-triggered epoll instance per thread, a fixed table of connection slots, two 32 KiB buffers per busy connection, and deadlines checked every 250 ms. `src/balance.rt` picks backends and keeps the failure marks. `src/sys.rt` holds every system call.
+
+A request head stays in the client's buffer until the backend's response head arrives. A retry parses and serializes it again, so no second copy of the request is kept. The request body is streamed and never stored, which is why a request with a body is retried only if nothing was sent.
+
+### What the checked build means so far
+
+The hosted job proves and optimizes the whole program, and it is green. That proves less than it sounds like. This code is in Rattle's Rust dialect, where an out-of-range index or an overflow panics, and nothing yet carries the contract that it never panics. Today's green build shows memory safety and that every system call's precondition holds. It does not show that no input can stop the process. Every property in the [proof plan](properties.md) stays a goal.
+
+The first attempt failed on four system calls. `bind` and `connect` require the address slice's length to equal the length passed with it, and the prover could not see that through an address type with a runtime length. `epoll_wait` requires the buffer to be exactly twelve bytes per event. `setsockopt` needed a literal option. Each fix made a size constant: an address is now both fixed-size forms with a flag, and the event buffer is a fixed array.
+
+### Tests
+
+`make test` runs 68 tests in about 15 seconds: clients on raw sockets, the proxy, and scripted origins that can cut a response short, answer early, stall, reset or send malformed heads. The hosted job runs them against the checked executable.
+
+* A table of 49 requests that must be refused, each with the status it gets, and each followed by a second request that must not be answered or forwarded.
+* Every one-byte change to a seed request, about 21,000 inputs, and 60,000 random mutations of seven seeds, through the parser and serializer. Each accepted input must come out as a head that an independent strict parser reads the same way, with one `Host`, one framing field that matches what was parsed, no hop-by-hop field, and no field that was not in the request.
+* 1,500 mutated requests through the running proxy. The origin parses strictly and counts anything malformed that reaches it. The count stays zero.
+* Chunked bodies with random chunk sizes, extensions and trailers, fed in six fragment sizes, must decode to the same bytes and stop at the same offset.
+* 200 clients against 64 client slots, 48 slow readers of 1.5 MB each, uploads to a slow origin, pipelining, clients that leave mid-transfer, and graceful stop with a request in flight.
+
+### What the tests and a review found
+
+The first run of the suite failed 11 of 52 tests, from five defects:
+
+* A request that timed out on its last backend was answered `502`, not `504`.
+* An HTTP/1.0 request without `Host` was forwarded with no `Host` at all when the configuration set `Host $host`. The backend now gets the upstream's name.
+* `HTTP/1.2` was accepted as HTTP/1.1. Only 1.0 and 1.1 are accepted now.
+* A head with bare LF line endings waited for the header timeout and got `408`. It is now refused with `400` as soon as the bare LF arrives.
+* A response that started before `SIGTERM` did not say `Connection: close`.
+
+A later test found that the trailer limit counted only name and value bytes, so many short trailer lines could exceed it.
+
+A review of the event loop before the suite existed found two defects that the tests would have shown only as rare stalls:
+
+* **Lost wakeups.** The queue of connections with work to do could fill, and a full queue dropped the entry. With edge-triggered epoll that connection would never run again. There are now two queues that swap each pass, and a flag that keeps each slot in the queue at most once.
+* **Token collision.** Epoll tokens used bit 63 for listeners and bits 32–63 for a slot's generation. After about a billion connections on one slot, its events would have been taken for a listener's. Generations are now 31 bits.
+
+It also found that running out of file descriptors was charged to a backend's health, that a failing `accept` would spin, and that an endless stream of interim responses from a backend could hold a worker. All three are fixed, and none of them has a test yet.
+
+### Known gaps
+
+* **No access log.** `SIGHUP` is not handled, so there is no reload.
+* **Memory is `worker_connections` × 64 KiB per worker, taken at start.** That is 256 MiB per worker at 4,096 connections. nginx allocates per request. Whether to shrink the pool is a question for the benchmark.
+* **Rattle's standard library has no call to read or raise the descriptor limit.** The operator has to set `ulimit -n`.
+* **A client that half-closes is served.** A client that vanishes without a reset holds its backend until the read timeout.
+* **`src/worker.rt` is 1,700 lines.** It has to be split before its proofs start.
+* **No comparison with nginx yet,** for behavior or for speed.
