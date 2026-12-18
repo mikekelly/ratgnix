@@ -1,11 +1,14 @@
 //! The configuration file: nginx's syntax and directive names, and only the
 //! directives in docs/design.md. Anything else is an error with a line
-//! number. The file is the operator's, so this code may fail but need not be
-//! fast or proved.
+//! number. Invalid values must be reported without aborting the process.
 #![dialect(Rust)]
 
 use crate::sys::Address;
 use http::emit::{self, Set};
+use http::head;
+
+/// Capacity of each relay buffer, including headers added by the proxy.
+pub const BUFFER: usize = 32768;
 
 pub struct Backend {
     pub address: Address,
@@ -214,10 +217,10 @@ fn time(text: &[u8]) -> Option<u64> {
             _ => 0,
         };
         if scale != 0 {
-            return number(&text[..length - 1]).map(|n| n * scale);
+            return number(&text[..length - 1])?.checked_mul(scale);
         }
     }
-    number(text).map(|n| n * 1000)
+    number(text)?.checked_mul(1000)
 }
 
 /// A size in bytes: `8k`, `1m`, or bare bytes.
@@ -230,7 +233,7 @@ fn size(text: &[u8]) -> Option<u64> {
             _ => 0,
         };
         if scale != 0 {
-            return number(&text[..length - 1]).map(|n| n * scale);
+            return number(&text[..length - 1])?.checked_mul(scale);
         }
     }
     number(text)
@@ -492,6 +495,17 @@ fn header(arguments: &Arguments, block: bool, line: usize, variables: bool) -> R
     if !is_token(name) {
         return fail(line, "invalid header name");
     }
+    // Framing is determined by the decoder and the downstream transport.
+    // Only proxy_set_header Connection is accepted for nginx compatibility,
+    // and the caller discards it.
+    match head::known(name) {
+        head::F_CONTENT_LENGTH | head::F_TRANSFER_ENCODING | head::F_HOP => {
+            return fail(line, "the proxy owns framing and hop-by-hop fields");
+        }
+        head::F_CONNECTION if !variables => return fail(line, "the proxy owns Connection"),
+        head::F_EXPECT if variables => return fail(line, "the proxy handles Expect"),
+        _ => {}
+    }
     let value = &arguments[1].0;
     let mut variable = emit::V_LITERAL;
     let mut text = value.clone();
@@ -512,7 +526,49 @@ fn header(arguments: &Arguments, block: bool, line: usize, variables: bool) -> R
     } else if !is_value(value) {
         return fail(line, "invalid header value");
     }
+    if variables && head::known(name) == head::F_HOST {
+        match variable {
+            emit::V_LITERAL if text.is_empty() || head::valid_host(&text) => {}
+            emit::V_HOST | emit::V_HTTP_HOST | emit::V_PROXY_HOST => {}
+            _ => return fail(line, "expected a valid Host value"),
+        }
+    }
     Ok(Set { name: name.to_vec(), text, variable })
+}
+
+/// Reject configurations that cannot fit their static fields into a relay
+/// buffer. Leave room for the incoming head, normalized whitespace, framing,
+/// the default Host and a pending 100 Continue. Dynamic expansions are also
+/// checked by the writer at request time.
+fn check_fields(fields: &[Set], line: usize) -> Result<(), String> {
+    let mut left = BUFFER - head::MAX_HEAD - 512;
+    for field in fields {
+        let size = field.name.len().saturating_add(field.text.len()).saturating_add(4);
+        if size > left {
+            return fail(line, "configured headers too large");
+        }
+        left -= size;
+    }
+    Ok(())
+}
+
+/// Exercise the actual serializer with the inherited headers and longest
+/// connection option. This is startup-only scratch space.
+fn check_return(location: &Location, buffer: &mut [u8]) -> Result<(), String> {
+    let status = location.status;
+    let text = match &location.text {
+        Some(text) => Some(text.as_slice()),
+        None => None,
+    };
+    if (status == 204 || status == 205 || status == 304) && text.map_or(false, |body| !body.is_empty()) {
+        return fail(location.line, "this status does not allow a response body");
+    }
+    let mut writer = emit::Writer::new(buffer, 0);
+    emit::local(&mut writer, status, text, &[0u8; 29], &location.added, true, true);
+    if writer.full {
+        return fail(location.line, "return response too large");
+    }
+    Ok(())
 }
 
 struct Times {
@@ -524,7 +580,7 @@ struct Times {
 fn location(parser: &mut Parser, path: Vec<u8>, exact: bool, line: usize) -> Result<Location, String> {
     let mut upstream: Option<Vec<u8>> = None;
     let mut local: Option<(u16, Option<Vec<u8>>)> = None;
-    let mut sets = Vec::new();
+    let mut sets: Vec<Set> = Vec::new();
     let mut added = Vec::new();
     let mut times = Times { connect: None, read: None, send: None };
     let mut next: Option<bool> = None;
@@ -558,6 +614,8 @@ fn location(parser: &mut Parser, path: Vec<u8>, exact: bool, line: usize) -> Res
                     // The proxy manages its own connections to a backend.
                 } else if sets.len() == 16 {
                     return fail(at, "too many proxy_set_header directives");
+                } else if head::known(&set.name) == head::F_HOST && sets.iter().any(|s| head::known(&s.name) == head::F_HOST) {
+                    return fail(at, "duplicate proxy_set_header Host");
                 } else {
                     sets.push(set);
                 }
@@ -614,6 +672,8 @@ fn location(parser: &mut Parser, path: Vec<u8>, exact: bool, line: usize) -> Res
         return fail(line, "a location needs exactly one of proxy_pass and return");
     }
     let (status, text) = local.unwrap_or((0, None));
+    check_fields(&sets, line)?;
+    check_fields(&added, line)?;
     Ok(Location {
         path,
         exact,
@@ -661,12 +721,13 @@ fn server(parser: &mut Parser, line: usize) -> Result<Server, String> {
                 };
                 let mut transport = Transport::Plain;
                 let mut default_server = false;
+                let mut reuseport = false;
                 for option in &arguments[1..] {
                     match option.0.as_slice() {
                         b"ssl" if transport == Transport::Plain => transport = Transport::Tls,
                         b"quic" if transport == Transport::Plain => transport = Transport::Quic,
-                        b"default_server" => default_server = true,
-                        b"reuseport" => {}
+                        b"default_server" if !default_server => default_server = true,
+                        b"reuseport" if !reuseport => reuseport = true,
                         _ => return fail(at, "unsupported listen option"),
                     }
                 }
@@ -745,6 +806,7 @@ fn server(parser: &mut Parser, line: usize) -> Result<Server, String> {
     if listens.is_empty() {
         return fail(line, "a server needs a listen directive");
     }
+    check_fields(&added, line)?;
     let secure = listens.iter().any(|l| l.transport != Transport::Plain);
     if secure && (certificate.is_none() || certificate_key.is_none()) {
         return fail(line, "ssl and quic listeners need ssl_certificate and ssl_certificate_key");
@@ -782,19 +844,23 @@ fn upstream(parser: &mut Parser, name: Vec<u8>, line: usize) -> Result<Group, St
                     Some(address) => address,
                     None => return fail(at, "a backend is IP:PORT or [IPV6]:PORT, with no name"),
                 };
-                let mut backend = Backend { address, weight: 1, max_fails: 1, fail_timeout_ms: 10_000, backup: false, down: false };
+                let mut weight = None;
+                let mut max_fails = None;
+                let mut fail_timeout = None;
+                let mut backup = false;
+                let mut down = false;
                 for option in &arguments[1..] {
                     let text = option.0.as_slice();
-                    if text == b"backup" {
-                        backend.backup = true;
-                    } else if text == b"down" {
-                        backend.down = true;
+                    if text == b"backup" && !backup {
+                        backup = true;
+                    } else if text == b"down" && !down {
+                        down = true;
                     } else if text.starts_with(b"weight=") {
-                        backend.weight = in_range(&text[7..], 1, 255, at)? as u32;
+                        once(&mut weight, in_range(&text[7..], 1, 255, at)? as u32, at)?;
                     } else if text.starts_with(b"max_fails=") {
-                        backend.max_fails = in_range(&text[10..], 0, 1_000_000, at)? as u32;
+                        once(&mut max_fails, in_range(&text[10..], 0, 1_000_000, at)? as u32, at)?;
                     } else if text.starts_with(b"fail_timeout=") {
-                        backend.fail_timeout_ms = a_time(&text[13..], at)?;
+                        once(&mut fail_timeout, a_time(&text[13..], at)?, at)?;
                     } else {
                         return fail(at, "unsupported server option");
                     }
@@ -802,7 +868,14 @@ fn upstream(parser: &mut Parser, name: Vec<u8>, line: usize) -> Result<Group, St
                 if backends.len() == 64 {
                     return fail(at, "too many servers in one upstream");
                 }
-                backends.push(backend);
+                backends.push(Backend {
+                    address,
+                    weight: weight.unwrap_or(1),
+                    max_fails: max_fails.unwrap_or(1),
+                    fail_timeout_ms: fail_timeout.unwrap_or(10_000),
+                    backup,
+                    down,
+                });
             }
             b"least_conn" => {
                 if block || !arguments.is_empty() || least_conn {
@@ -828,6 +901,7 @@ pub fn parse(source: &[u8]) -> Result<Config, String> {
     let mut groups: Vec<Group> = Vec::new();
     let mut servers: Vec<Server> = Vec::new();
     let mut seen_http = false;
+    let mut seen_events = false;
     while let Some((name, at)) = parser.directive(true)? {
         let (arguments, block) = parser.arguments()?;
         match name.as_slice() {
@@ -838,9 +912,10 @@ pub fn parse(source: &[u8]) -> Result<Config, String> {
             }
             b"worker_shutdown_timeout" => once(&mut shutdown, a_time(one(&arguments, block, at)?, at)?, at)?,
             b"events" => {
-                if !block || !arguments.is_empty() {
-                    return fail(at, "events takes a block");
+                if !block || !arguments.is_empty() || seen_events {
+                    return fail(at, "events takes a block, once");
                 }
+                seen_events = true;
                 while let Some((inner, inner_at)) = parser.directive(false)? {
                     let (arguments, block) = parser.arguments()?;
                     if inner.as_slice() != b"worker_connections" {
@@ -863,7 +938,7 @@ pub fn parse(source: &[u8]) -> Result<Config, String> {
                                 return fail(inner_at, "upstream takes a name and a block");
                             }
                             let name = plain(&arguments[0], inner_at)?;
-                            if !name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') {
+                            if !head::valid_host(name) || !name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') {
                                 return fail(inner_at, "invalid upstream name");
                             }
                             if groups.iter().any(|g| g.name == name) {
@@ -878,6 +953,10 @@ pub fn parse(source: &[u8]) -> Result<Config, String> {
                         b"server" => {
                             if !block || !arguments.is_empty() {
                                 return fail(inner_at, "server takes a block");
+                            }
+                            // A worker stores the virtual server index as u16.
+                            if servers.len() > u16::MAX as usize {
+                                return fail(inner_at, "too many virtual servers");
                             }
                             let found = server(&mut parser, inner_at)?;
                             servers.push(found);
@@ -894,6 +973,7 @@ pub fn parse(source: &[u8]) -> Result<Config, String> {
     }
 
     // Resolve each proxy_pass to a group. A literal address is a group of one.
+    let mut scratch = vec![0u8; BUFFER];
     for server in servers.iter_mut() {
         for location in server.locations.iter_mut() {
             if location.status != 0 {
@@ -928,6 +1008,9 @@ pub fn parse(source: &[u8]) -> Result<Config, String> {
                     location.added.push(Set { name: set.name.clone(), text: set.text.clone(), variable: set.variable });
                 }
             }
+            if location.status != 0 {
+                check_return(location, &mut scratch)?;
+            }
         }
     }
 
@@ -939,6 +1022,9 @@ pub fn parse(source: &[u8]) -> Result<Config, String> {
             let slot = match found {
                 Some(slot) => slot,
                 None => {
+                    if listeners.len() == 16 {
+                        return fail(listen.line, "too many listeners");
+                    }
                     listeners.push(Listener { address: listen.address, transport: listen.transport, servers: Vec::new() });
                     listeners.len() - 1
                 }
