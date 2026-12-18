@@ -152,7 +152,7 @@ ratgnix is the checked executable from the hosted job for commit `c90efdc`, SHA-
 
 No request failed in any run.
 
-* **Per request, ratgnix used less processor time than nginx on every row:** about 28% less on W1, 20% less on W2, 40% less on downloads and 31% to 59% less on uploads, depending on which nginx.
+* **Per request, ratgnix used less processor time than nginx on every row:** about 28% less on W1, 20% less on W2, 40% to 66% less on downloads and 31% to 59% less on uploads, depending on which nginx.
 * **The request rates on W1 and W2 are within noise of each other.** On W1 ratgnix's median latency is slightly worse than nginx's and its 99th percentile slightly better. With three processes on two cores, neither says much.
 * **nginx's default upload path writes the body to a temporary file** before passing it on, because the body is larger than its buffer. That is its documented default, and it is most of the gap on that row.
 * **ratgnix's resident memory stayed at 4 to 6 MiB.** The 256 MiB of buffers it reserves at start are untouched pages until a connection uses them.
