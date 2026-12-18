@@ -1,0 +1,12 @@
+//! HTTP/1 syntax with no IO: parsing heads, walking bodies and writing heads.
+//! Everything here takes bytes and returns a decision, so that it can be
+//! tested exhaustively and proved never to panic.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod body;
+pub mod chars;
+pub mod emit;
+pub mod head;
+pub mod request;
+pub mod response;

@@ -3,7 +3,10 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 # The verified, optimized executable. Building it checks every proof.
 rattle_binary(
     name = "ratgnix",
-    deps = ["@rattle//library/std"],
+    deps = [
+        "//crates/http",
+        "@rattle//library/std",
+    ],
     o3 = True,
     whole_program = True,
 )

@@ -1,0 +1,205 @@
+//! A test harness for the `http` crate. It reads bytes on standard input and
+//! prints what the crate decides, one fact per line, for tests to compare.
+//!
+//!   h1check request            parse a request head and write it back out
+//!   h1check requests           the same for many length-prefixed requests
+//!   h1check response [head]    parse a response head, to a HEAD request or not
+//!   h1check body KIND N STEP   walk a body fed STEP bytes at a time
+//!   h1check normalize          normalize a path
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use http::body::{Decoder, BAD, DONE};
+use http::emit::{self, Set, Values, Writer};
+use http::head::{self, MAX_HEAD};
+use http::request::{self, Request};
+use http::response::{self, Response};
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+
+fn escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8] = b"0123456789abcdef";
+    for &byte in bytes {
+        if byte >= 0x20 && byte < 0x7f && byte != b'\\' {
+            out.push(byte);
+        } else {
+            out.push(b'\\');
+            out.push(b'x');
+            out.push(HEX[(byte >> 4) as usize]);
+            out.push(HEX[(byte & 15) as usize]);
+        }
+    }
+}
+
+fn line(out: &mut Vec<u8>, key: &str, value: &[u8]) {
+    out.extend_from_slice(key.as_bytes());
+    out.push(b'=');
+    escaped(out, value);
+    out.push(b'\n');
+}
+
+fn number(out: &mut Vec<u8>, key: &str, value: u64) {
+    line(out, key, value.to_string().as_bytes());
+}
+
+fn check_request(input: &[u8], out: &mut Vec<u8>) {
+    let end = match head::find_end(input, 0) {
+        Some(end) if end <= MAX_HEAD => end,
+        Some(_) => return number(out, "status", 431),
+        None if head::bare_lf(input, 0) => return number(out, "status", 400),
+        None => return line(out, "status", if input.len() >= MAX_HEAD { b"431" } else { b"incomplete" }),
+    };
+    let head = &input[..end];
+    let mut parsed = Request::new();
+    let status = request::parse(head, &mut parsed);
+    number(out, "status", status as u64);
+    if status != 0 {
+        return;
+    }
+    number(out, "consumed", end as u64);
+    line(out, "method", parsed.method.of(head));
+    number(out, "method_id", parsed.method_id as u64);
+    line(out, "target", parsed.target.of(head));
+    line(out, "path", &head[parsed.target.start as usize..parsed.path_end as usize]);
+    line(out, "authority", parsed.authority.of(head));
+    number(out, "minor", parsed.minor as u64);
+    number(out, "has_length", parsed.has_length as u64);
+    number(out, "length", parsed.length);
+    number(out, "chunked", parsed.chunked as u64);
+    number(out, "close", parsed.close as u64);
+    number(out, "expect", parsed.expect_continue as u64);
+    for i in 0..parsed.count {
+        let field = &parsed.fields[i];
+        out.extend_from_slice(b"field");
+        out.push(b'0' + field.kind);
+        out.push(b'=');
+        escaped(out, field.name.of(head));
+        out.push(b'=');
+        escaped(out, field.value.of(head));
+        out.push(b'\n');
+    }
+    let sets = vec![
+        Set { name: b"Host".to_vec(), text: Vec::new(), variable: emit::V_HOST },
+        Set { name: b"X-Forwarded-For".to_vec(), text: Vec::new(), variable: emit::V_ADD_FORWARDED_FOR },
+        Set { name: b"X-Fixed".to_vec(), text: b"yes".to_vec(), variable: emit::V_LITERAL },
+    ];
+    let values = Values { proxy_host: b"backend:1", remote_addr: b"192.0.2.7", scheme: b"http" };
+    let framing = response::request_body(parsed.has_length, parsed.chunked);
+    let mut buffer = vec![0u8; 2 * MAX_HEAD];
+    let mut writer = Writer::new(&mut buffer, 0);
+    emit::request(&mut writer, head, &parsed, &sets, &values, framing, false);
+    let (written, full) = (writer.length, writer.full);
+    number(out, "full", full as u64);
+    line(out, "out", &buffer[..written]);
+}
+
+fn check_response(input: &[u8], to_head: bool, out: &mut Vec<u8>) {
+    let end = match head::find_end(input, 0) {
+        Some(end) if end <= MAX_HEAD => end,
+        _ => return line(out, "ok", b"incomplete"),
+    };
+    let head = &input[..end];
+    let mut parsed = Response::new();
+    let ok = response::parse(head, &mut parsed);
+    number(out, "ok", ok as u64);
+    if !ok {
+        return;
+    }
+    number(out, "consumed", end as u64);
+    number(out, "status", parsed.status as u64);
+    line(out, "reason", parsed.reason.of(head));
+    number(out, "minor", parsed.minor as u64);
+    number(out, "has_length", parsed.has_length as u64);
+    number(out, "length", parsed.length);
+    number(out, "chunked", parsed.chunked as u64);
+    number(out, "close", parsed.close as u64);
+    let body = response::response_body(to_head, parsed.status, parsed.has_length, parsed.chunked);
+    number(out, "body", body as u64);
+    let mut buffer = vec![0u8; 2 * MAX_HEAD];
+    let mut writer = Writer::new(&mut buffer, 0);
+    emit::response(&mut writer, head, &parsed, &[], body == response::BY_CHUNKS || body == response::BY_CLOSE, false);
+    let written = writer.length;
+    line(out, "out", &buffer[..written]);
+}
+
+fn check_body(input: &[u8], kind: u8, length: u64, step: usize, out: &mut Vec<u8>) {
+    let mut decoder = Decoder::new(kind, length);
+    let mut data = Vec::new();
+    let mut fed = 0usize;
+    let mut at = 0usize;
+    let mut state = 0u8;
+    let mut limit = 1usize;
+    'feed: loop {
+        // Walk what has been fed, with a limit that changes from run to run.
+        loop {
+            let run = decoder.next(&input[at..fed], limit);
+            limit = limit % 7 + 1;
+            at += run.framing;
+            data.extend_from_slice(&input[at..at + run.data]);
+            at += run.data;
+            state = run.state;
+            if state == DONE || state == BAD {
+                break 'feed;
+            }
+            if run.framing + run.data == 0 {
+                break;
+            }
+        }
+        if fed == input.len() {
+            break;
+        }
+        fed = if input.len() - fed < step { input.len() } else { fed + step };
+    }
+    number(out, "state", state as u64);
+    number(out, "consumed", at as u64);
+    number(out, "total", decoder.total);
+    line(out, "data", &data);
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let mut input = Vec::new();
+    if io::stdin().read_to_end(&mut input).is_err() || args.len() < 2 {
+        return ExitCode::FAILURE;
+    }
+    let mut out = Vec::new();
+    if args[1] == "request" {
+        check_request(&input, &mut out);
+    } else if args[1] == "requests" {
+        // Many requests in one run: each is four bytes of length, low byte
+        // first, and then the request. The answers are separated by `--`.
+        let mut at = 0;
+        while at + 4 <= input.len() {
+            let length = input[at] as usize | (input[at + 1] as usize) << 8 | (input[at + 2] as usize) << 16 | (input[at + 3] as usize) << 24;
+            at += 4;
+            if length > input.len() - at {
+                break;
+            }
+            check_request(&input[at..at + length], &mut out);
+            out.extend_from_slice(b"--\n");
+            at += length;
+        }
+    } else if args[1] == "response" {
+        check_response(&input, args.len() > 2, &mut out);
+    } else if args[1] == "body" && args.len() == 5 {
+        let kind = match args[2].as_str() {
+            "length" => response::BY_LENGTH,
+            "chunked" => response::BY_CHUNKS,
+            "close" => response::BY_CLOSE,
+            _ => response::NO_BODY,
+        };
+        let length = args[3].parse::<u64>().unwrap_or(0);
+        let step = args[4].parse::<usize>().unwrap_or(1).max(1);
+        check_body(&input, kind, length, step, &mut out);
+    } else if args[1] == "normalize" {
+        let mut buffer = vec![0u8; input.len() + 1];
+        match request::normalize(&input, &mut buffer) {
+            Some(length) => line(&mut out, "path", &buffer[..length]),
+            None => line(&mut out, "path", b"refused"),
+        }
+    } else {
+        return ExitCode::FAILURE;
+    }
+    let _ = io::stdout().write_all(&out);
+    ExitCode::SUCCESS
+}

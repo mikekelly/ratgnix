@@ -1,0 +1,408 @@
+//! Writing heads. Every head the proxy sends is built here from parsed and
+//! validated parts. No byte of a peer's framing is copied through.
+#![dialect(Rust)]
+
+use crate::head::{self, DROPPED, FORWARDED_FOR, PLAIN};
+use crate::request::Request;
+use crate::response::{Response, BY_CHUNKS, BY_LENGTH};
+
+/// Appends to a fixed buffer. Once something doesn't fit, `full` is set and
+/// nothing more is written, so a caller can check once at the end.
+pub struct Writer<'a> {
+    pub buffer: &'a mut [u8],
+    pub length: usize,
+    pub full: bool,
+}
+
+impl<'a> Writer<'a> {
+    pub fn new(buffer: &'a mut [u8], length: usize) -> Writer<'a> {
+        Writer { buffer, length, full: false }
+    }
+
+    pub fn put(&mut self, bytes: &[u8]) {
+        let count = bytes.len();
+        if self.full || count > self.buffer.len() - self.length {
+            self.full = true;
+            return;
+        }
+        self.buffer[self.length..self.length + count].copy_from_slice(bytes);
+        self.length += count;
+    }
+
+    pub fn byte(&mut self, byte: u8) {
+        if self.full || self.length == self.buffer.len() {
+            self.full = true;
+            return;
+        }
+        self.buffer[self.length] = byte;
+        self.length += 1;
+    }
+
+    pub fn decimal(&mut self, value: u64) {
+        let mut digits = [0u8; 20];
+        let mut at = 20;
+        let mut rest = value;
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        self.put(&digits[at..]);
+    }
+
+    pub fn hex(&mut self, value: u64) {
+        let mut digits = [0u8; 16];
+        let mut at = 16;
+        let mut rest = value;
+        loop {
+            at -= 1;
+            let digit = (rest & 15) as u8;
+            digits[at] = if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) };
+            rest >>= 4;
+            if rest == 0 {
+                break;
+            }
+        }
+        self.put(&digits[at..]);
+    }
+
+    pub fn field(&mut self, name: &[u8], value: &[u8]) {
+        self.put(name);
+        self.put(b": ");
+        self.put(value);
+        self.put(b"\r\n");
+    }
+}
+
+pub const V_LITERAL: u8 = 0;
+pub const V_HOST: u8 = 1;
+pub const V_HTTP_HOST: u8 = 2;
+pub const V_PROXY_HOST: u8 = 3;
+pub const V_REMOTE_ADDR: u8 = 4;
+pub const V_ADD_FORWARDED_FOR: u8 = 5;
+pub const V_SCHEME: u8 = 6;
+
+/// One `proxy_set_header`, or one `add_header`: a name and a literal, or a
+/// name and a variable.
+pub struct Set {
+    pub name: Vec<u8>,
+    pub text: Vec<u8>,
+    pub variable: u8,
+}
+
+/// The values of the variables, for one request.
+pub struct Values<'a> {
+    pub proxy_host: &'a [u8],
+    pub remote_addr: &'a [u8],
+    pub scheme: &'a [u8],
+}
+
+/// The authority without its port.
+fn host_only(authority: &[u8]) -> &[u8] {
+    let length = authority.len();
+    if length == 0 {
+        return authority;
+    }
+    if authority[0] == b'[' {
+        let mut i = 0;
+        while i < length && authority[i] != b']' {
+            i += 1;
+        }
+        return if i < length { &authority[..i + 1] } else { authority };
+    }
+    let mut i = 0;
+    while i < length && authority[i] != b':' {
+        i += 1;
+    }
+    &authority[..i]
+}
+
+fn lowered(writer: &mut Writer, text: &[u8]) {
+    let mut i = 0;
+    while i < text.len() {
+        writer.byte(crate::chars::lower(text[i]));
+        i += 1;
+    }
+}
+
+fn value_of(writer: &mut Writer, head: &[u8], request: &Request, set: &Set, values: &Values) {
+    match set.variable {
+        V_HOST => lowered(writer, host_only(request.authority.of(head))),
+        V_HTTP_HOST => writer.put(request.host_field.of(head)),
+        V_PROXY_HOST => writer.put(values.proxy_host),
+        V_REMOTE_ADDR => writer.put(values.remote_addr),
+        V_SCHEME => writer.put(values.scheme),
+        V_ADD_FORWARDED_FOR => {
+            let mut i = 0;
+            while i < request.count {
+                if request.fields[i].kind == FORWARDED_FOR {
+                    writer.put(request.fields[i].value.of(head));
+                    writer.put(b", ");
+                }
+                i += 1;
+            }
+            writer.put(values.remote_addr);
+        }
+        _ => writer.put(&set.text),
+    }
+}
+
+/// Whether a variable's value is empty for this request, so that the field
+/// is left out, as an empty literal's is.
+fn is_empty(head: &[u8], request: &Request, set: &Set) -> bool {
+    match set.variable {
+        V_LITERAL => set.text.is_empty(),
+        V_HOST => request.authority.len() == 0,
+        V_HTTP_HOST => request.host_field.len() == 0,
+        _ => false,
+    }
+}
+
+fn overridden(name: &[u8], sets: &[Set]) -> bool {
+    let mut i = 0;
+    while i < sets.len() {
+        if head::same_name(name, &sets[i].name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Writes the request head for a backend. `framing` is the body's, as
+/// `response::request_body` decided it.
+pub fn request(
+    writer: &mut Writer,
+    head: &[u8],
+    request: &Request,
+    sets: &[Set],
+    values: &Values,
+    framing: u8,
+    close: bool,
+) {
+    writer.put(request.method.of(head));
+    writer.byte(b' ');
+    let target = request.target.of(head);
+    if target.is_empty() || target[0] == b'?' {
+        writer.byte(b'/');
+    }
+    writer.put(target);
+    writer.put(b" HTTP/1.1\r\n");
+
+    let mut host_set = false;
+    let mut i = 0;
+    while i < sets.len() {
+        if crate::chars::same(&sets[i].name, b"host") {
+            host_set = true;
+        }
+        i += 1;
+    }
+    if !host_set {
+        writer.field(b"Host", values.proxy_host);
+    }
+    i = 0;
+    while i < request.count {
+        let field = &request.fields[i];
+        let kind = field.kind;
+        if (kind == PLAIN || kind == FORWARDED_FOR) && !overridden(field.name.of(head), sets) {
+            writer.field(field.name.of(head), field.value.of(head));
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < sets.len() {
+        let set = &sets[i];
+        if !is_empty(head, request, set) {
+            writer.put(&set.name);
+            writer.put(b": ");
+            value_of(writer, head, request, set, values);
+            writer.put(b"\r\n");
+        } else if crate::chars::same(&set.name, b"host") {
+            // An HTTP/1.0 request may name no host. The backend still gets
+            // exactly one.
+            writer.field(b"Host", values.proxy_host);
+        }
+        i += 1;
+    }
+    if framing == BY_LENGTH {
+        writer.put(b"Content-Length: ");
+        writer.decimal(request.length);
+        writer.put(b"\r\n");
+    } else if framing == BY_CHUNKS {
+        writer.put(b"Transfer-Encoding: chunked\r\n");
+    }
+    if close {
+        writer.put(b"Connection: close\r\n");
+    }
+    writer.put(b"\r\n");
+}
+
+/// Writes a backend's response head for an HTTP/1 client. `chunked` says
+/// that the proxy will frame the body in chunks. Otherwise the backend's
+/// `Content-Length` passes through when it sent one.
+pub fn response(
+    writer: &mut Writer,
+    head: &[u8],
+    response: &Response,
+    added: &[Set],
+    chunked: bool,
+    close: bool,
+) {
+    writer.put(b"HTTP/1.1 ");
+    writer.decimal(response.status as u64);
+    writer.byte(b' ');
+    writer.put(response.reason.of(head));
+    writer.put(b"\r\n");
+    let mut i = 0;
+    while i < response.count {
+        let field = &response.fields[i];
+        if field.kind != DROPPED {
+            writer.field(field.name.of(head), field.value.of(head));
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < added.len() {
+        writer.field(&added[i].name, &added[i].text);
+        i += 1;
+    }
+    if chunked {
+        writer.put(b"Transfer-Encoding: chunked\r\n");
+    } else if response.has_length && response.status != 204 && response.status >= 200 {
+        writer.put(b"Content-Length: ");
+        writer.decimal(response.length);
+        writer.put(b"\r\n");
+    }
+    if close {
+        writer.put(b"Connection: close\r\n");
+    }
+    writer.put(b"\r\n");
+}
+
+pub fn reason(status: u16) -> &'static [u8] {
+    match status {
+        200 => b"OK",
+        201 => b"Created",
+        204 => b"No Content",
+        301 => b"Moved Permanently",
+        302 => b"Found",
+        304 => b"Not Modified",
+        400 => b"Bad Request",
+        403 => b"Forbidden",
+        404 => b"Not Found",
+        405 => b"Method Not Allowed",
+        408 => b"Request Timeout",
+        413 => b"Content Too Large",
+        414 => b"URI Too Long",
+        417 => b"Expectation Failed",
+        431 => b"Request Header Fields Too Large",
+        500 => b"Internal Server Error",
+        501 => b"Not Implemented",
+        502 => b"Bad Gateway",
+        503 => b"Service Unavailable",
+        504 => b"Gateway Timeout",
+        505 => b"HTTP Version Not Supported",
+        _ => b"Status",
+    }
+}
+
+/// Writes a whole response that the proxy makes itself. With no `text`, the
+/// body is the status line's reason. `date` is an IMF-fixdate.
+pub fn local(
+    writer: &mut Writer,
+    status: u16,
+    text: Option<&[u8]>,
+    date: &[u8],
+    added: &[Set],
+    close: bool,
+    with_body: bool,
+) {
+    let phrase = reason(status);
+    writer.put(b"HTTP/1.1 ");
+    writer.decimal(status as u64);
+    writer.byte(b' ');
+    writer.put(phrase);
+    writer.put(b"\r\nServer: ratgnix\r\nDate: ");
+    writer.put(date);
+    writer.put(b"\r\nContent-Type: text/plain\r\n");
+    let mut i = 0;
+    while i < added.len() {
+        writer.field(&added[i].name, &added[i].text);
+        i += 1;
+    }
+    let length = match text {
+        Some(body) => body.len(),
+        None => phrase.len() + 1,
+    };
+    writer.put(b"Content-Length: ");
+    writer.decimal(length as u64);
+    writer.put(b"\r\n");
+    if close {
+        writer.put(b"Connection: close\r\n");
+    }
+    writer.put(b"\r\n");
+    if with_body {
+        match text {
+            Some(body) => writer.put(body),
+            None => {
+                writer.put(phrase);
+                writer.byte(b'\n');
+            }
+        }
+    }
+}
+
+const DAYS: [&[u8]; 7] = [b"Thu", b"Fri", b"Sat", b"Sun", b"Mon", b"Tue", b"Wed"];
+const MONTHS: [&[u8]; 12] =
+    [b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec"];
+
+fn two(out: &mut [u8; 29], at: usize, value: u64) {
+    out[at] = b'0' + (value / 10 % 10) as u8;
+    out[at + 1] = b'0' + (value % 10) as u8;
+}
+
+/// Formats seconds since 1970 as an IMF-fixdate, such as
+/// `Sun, 06 Nov 1994 08:49:37 GMT`. Years past 9999 wrap.
+pub fn date(seconds: u64, out: &mut [u8; 29]) {
+    let days = seconds / 86400;
+    let rest = seconds % 86400;
+    // Civil date from a day count, after Howard Hinnant's algorithm.
+    let z = days + 719468;
+    let era = z / 146097;
+    let doe = z % 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (yoe + era * 400 + if month <= 2 { 1 } else { 0 }) % 10000;
+
+    let name = DAYS[(days % 7) as usize];
+    out[0] = name[0];
+    out[1] = name[1];
+    out[2] = name[2];
+    out[3] = b',';
+    out[4] = b' ';
+    two(out, 5, day);
+    out[7] = b' ';
+    let name = MONTHS[(month - 1) as usize];
+    out[8] = name[0];
+    out[9] = name[1];
+    out[10] = name[2];
+    out[11] = b' ';
+    two(out, 12, year / 100);
+    two(out, 14, year);
+    out[16] = b' ';
+    two(out, 17, rest / 3600);
+    out[19] = b':';
+    two(out, 20, rest / 60 % 60);
+    out[22] = b':';
+    two(out, 23, rest % 60);
+    out[25] = b' ';
+    out[26] = b'G';
+    out[27] = b'M';
+    out[28] = b'T';
+}

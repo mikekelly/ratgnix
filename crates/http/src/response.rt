@@ -1,0 +1,169 @@
+//! The HTTP/1 response head from a backend, held to the same field rules as
+//! a request, and the rule that decides where a message body ends.
+#![dialect(Rust)]
+
+use crate::chars::{self, DIGIT, VALUE};
+use crate::head::{self, Field, Hops, Span, MAX_FIELDS};
+
+pub struct Response {
+    pub status: u16,
+    pub reason: Span,
+    pub minor: u8,
+    pub fields: [Field; MAX_FIELDS],
+    pub count: usize,
+    pub length: u64,
+    pub has_length: bool,
+    pub chunked: bool,
+    /// The backend asked to close, or speaks HTTP/1.0.
+    pub close: bool,
+}
+
+impl Response {
+    pub fn new() -> Response {
+        Response {
+            status: 0,
+            reason: Span::EMPTY,
+            minor: 1,
+            fields: [Field::EMPTY; MAX_FIELDS],
+            count: 0,
+            length: 0,
+            has_length: false,
+            chunked: false,
+            close: false,
+        }
+    }
+}
+
+/// Parses a complete head: `head` ends with its empty line. Returns whether
+/// it is one this proxy will relay.
+pub fn parse(head: &[u8], out: &mut Response) -> bool {
+    let length = head.len();
+
+    // HTTP/1.x SP 3DIGIT [SP reason] CRLF
+    if length < 14 || head[0] != b'H' || head[1] != b'T' || head[2] != b'T' || head[3] != b'P' {
+        return false;
+    }
+    if head[4] != b'/' || head[5] != b'1' || head[6] != b'.' || !chars::is(head[7], DIGIT) {
+        return false;
+    }
+    out.minor = if head[7] == b'0' { 0 } else { 1 };
+    if head[8] != b' ' {
+        return false;
+    }
+    if !chars::is(head[9], DIGIT) || !chars::is(head[10], DIGIT) || !chars::is(head[11], DIGIT) {
+        return false;
+    }
+    let status = (head[9] - b'0') as u16 * 100 + (head[10] - b'0') as u16 * 10 + (head[11] - b'0') as u16;
+    if status < 100 || status > 599 {
+        return false;
+    }
+    out.status = status;
+    let mut i = 12;
+    if head[i] == b' ' {
+        i += 1;
+        let start = i;
+        while i < length && chars::is(head[i], VALUE) {
+            i += 1;
+        }
+        out.reason = Span::new(start, i);
+    } else {
+        out.reason = Span::EMPTY;
+    }
+    if i + 1 >= length || head[i] != b'\r' || head[i + 1] != b'\n' {
+        return false;
+    }
+    i += 2;
+
+    let mut count = 0usize;
+    let mut codings = 0usize;
+    let mut hops = Hops::NONE;
+    out.has_length = false;
+    out.length = 0;
+    out.chunked = false;
+    loop {
+        if i + 1 < length && head[i] == b'\r' && head[i + 1] == b'\n' {
+            i += 2;
+            break;
+        }
+        if count == MAX_FIELDS {
+            return false;
+        }
+        let mut field = Field::EMPTY;
+        match head::field_line(head, i, &mut field) {
+            Some(next) => i = next,
+            None => return false,
+        }
+        let value = field.value.of(head);
+        match head::known(field.name.of(head)) {
+            head::F_CONTENT_LENGTH => {
+                if out.has_length {
+                    return false;
+                }
+                match head::length_value(value) {
+                    Some(n) => out.length = n,
+                    None => return false,
+                }
+                out.has_length = true;
+                field.kind = head::DROPPED;
+            }
+            head::F_TRANSFER_ENCODING => {
+                codings += 1;
+                if codings > 1 || !chars::same(value, b"chunked") {
+                    return false;
+                }
+                out.chunked = true;
+                field.kind = head::DROPPED;
+            }
+            head::F_CONNECTION => {
+                if !hops.read(head, field.value) {
+                    return false;
+                }
+                field.kind = head::DROPPED;
+            }
+            head::F_HOP => field.kind = head::DROPPED,
+            _ => {}
+        }
+        out.fields[count] = field;
+        count += 1;
+    }
+    if i != length {
+        return false;
+    }
+    out.count = count;
+    if out.chunked && (out.has_length || out.minor == 0) {
+        return false;
+    }
+    hops.apply(head, &mut out.fields, count);
+    out.close = hops.close || out.minor == 0;
+    true
+}
+
+pub const NO_BODY: u8 = 0;
+pub const BY_LENGTH: u8 = 1;
+pub const BY_CHUNKS: u8 = 2;
+pub const BY_CLOSE: u8 = 3;
+
+/// Where a request's body ends, by RFC 9112 section 6.3. A request never
+/// ends by closing.
+pub fn request_body(has_length: bool, chunked: bool) -> u8 {
+    if chunked {
+        BY_CHUNKS
+    } else if has_length {
+        BY_LENGTH
+    } else {
+        NO_BODY
+    }
+}
+
+/// Where a response's body ends, by RFC 9112 section 6.3.
+pub fn response_body(to_head: bool, status: u16, has_length: bool, chunked: bool) -> u8 {
+    if to_head || status < 200 || status == 204 || status == 304 {
+        NO_BODY
+    } else if chunked {
+        BY_CHUNKS
+    } else if has_length {
+        BY_LENGTH
+    } else {
+        BY_CLOSE
+    }
+}

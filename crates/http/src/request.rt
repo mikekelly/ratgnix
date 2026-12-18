@@ -1,0 +1,348 @@
+//! The HTTP/1 request head, as docs/design.md accepts it. A head that could be
+//! read two ways is refused with the status to send, and never repaired.
+#![dialect(Rust)]
+
+use crate::chars::{self, TARGET, TOKEN};
+use crate::head::{self, Field, Hops, Span, MAX_FIELDS};
+
+pub const MAX_METHOD: usize = 32;
+pub const MAX_TARGET: usize = 8192;
+
+pub const M_OTHER: u8 = 0;
+pub const M_GET: u8 = 1;
+pub const M_HEAD: u8 = 2;
+pub const M_POST: u8 = 3;
+pub const M_PUT: u8 = 4;
+pub const M_DELETE: u8 = 5;
+pub const M_OPTIONS: u8 = 6;
+
+pub struct Request {
+    pub method: Span,
+    pub method_id: u8,
+    /// The path and query in origin form. Empty, or starting with `?`, when
+    /// an absolute-form target had no path: the path is then `/`.
+    pub target: Span,
+    /// Where the path ends and the query, if any, begins.
+    pub path_end: u16,
+    /// The host and optional port, from the target or else the `Host` field.
+    pub authority: Span,
+    /// The `Host` field as sent, or empty.
+    pub host_field: Span,
+    pub minor: u8,
+    pub fields: [Field; MAX_FIELDS],
+    pub count: usize,
+    pub length: u64,
+    pub has_length: bool,
+    pub chunked: bool,
+    /// The client asked to close, or speaks HTTP/1.0.
+    pub close: bool,
+    pub expect_continue: bool,
+}
+
+impl Request {
+    pub fn new() -> Request {
+        Request {
+            method: Span::EMPTY,
+            method_id: M_OTHER,
+            target: Span::EMPTY,
+            path_end: 0,
+            authority: Span::EMPTY,
+            host_field: Span::EMPTY,
+            minor: 1,
+            fields: [Field::EMPTY; MAX_FIELDS],
+            count: 0,
+            length: 0,
+            has_length: false,
+            chunked: false,
+            close: false,
+            expect_continue: false,
+        }
+    }
+
+    pub fn has_body(&self) -> bool {
+        self.chunked || self.has_length
+    }
+}
+
+fn method_id(method: &[u8]) -> u8 {
+    // Methods are case-sensitive.
+    match method.len() {
+        3 if method[0] == b'G' && method[1] == b'E' && method[2] == b'T' => M_GET,
+        3 if method[0] == b'P' && method[1] == b'U' && method[2] == b'T' => M_PUT,
+        4 if exact(method, b"HEAD") => M_HEAD,
+        4 if exact(method, b"POST") => M_POST,
+        6 if exact(method, b"DELETE") => M_DELETE,
+        7 if exact(method, b"OPTIONS") => M_OPTIONS,
+        _ => M_OTHER,
+    }
+}
+
+fn exact(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Parses a complete head: `head` ends with its empty line. Returns 0 and
+/// fills `out`, or returns the status that refuses the request.
+pub fn parse(head: &[u8], out: &mut Request) -> u16 {
+    let length = head.len();
+
+    // METHOD SP target SP HTTP/1.x CRLF
+    let mut i = 0;
+    while i < length && chars::is(head[i], TOKEN) {
+        i += 1;
+    }
+    if i == 0 || i > MAX_METHOD || i >= length || head[i] != b' ' {
+        return 400;
+    }
+    out.method = Span::new(0, i);
+    out.method_id = method_id(&head[..i]);
+    i += 1;
+    let target_start = i;
+    while i < length && chars::is(head[i], TARGET) {
+        i += 1;
+    }
+    let target_end = i;
+    if target_end == target_start || i >= length || head[i] != b' ' {
+        return 400;
+    }
+    if target_end - target_start > MAX_TARGET {
+        return 414;
+    }
+    i += 1;
+    if i + 10 > length || !exact(&head[i..i + 5], b"HTTP/") {
+        return 400;
+    }
+    let major = head[i + 5];
+    let minor = head[i + 7];
+    if !chars::is(major, chars::DIGIT) || head[i + 6] != b'.' || !chars::is(minor, chars::DIGIT) {
+        return 400;
+    }
+    if head[i + 8] != b'\r' || head[i + 9] != b'\n' {
+        return 400;
+    }
+    if major != b'1' {
+        return 505;
+    }
+    if minor != b'0' && minor != b'1' {
+        return 505;
+    }
+    out.minor = minor - b'0';
+    i += 10;
+
+    // The target: origin form, or absolute form with http or https.
+    let mut absolute = false;
+    let mut path_start = target_start;
+    if head[target_start] != b'/' {
+        let target = &head[target_start..target_end];
+        let scheme = if target.len() >= 7 && chars::same(&target[..7], b"http://") {
+            7
+        } else if target.len() >= 8 && chars::same(&target[..8], b"https://") {
+            8
+        } else {
+            0
+        };
+        if scheme == 0 {
+            return if exact(&head[..out.method.len()], b"CONNECT") { 405 } else { 400 };
+        }
+        let authority_start = target_start + scheme;
+        let mut j = authority_start;
+        while j < target_end && head[j] != b'/' && head[j] != b'?' {
+            j += 1;
+        }
+        if !head::valid_host(&head[authority_start..j]) {
+            return 400;
+        }
+        out.authority = Span::new(authority_start, j);
+        absolute = true;
+        path_start = j;
+    }
+    let mut path_end = path_start;
+    while path_end < target_end && head[path_end] != b'?' {
+        if head[path_end] == b'#' {
+            return 400;
+        }
+        path_end += 1;
+    }
+    let mut j = path_end;
+    while j < target_end {
+        if head[j] == b'#' {
+            return 400;
+        }
+        j += 1;
+    }
+    out.target = Span::new(path_start, target_end);
+    out.path_end = path_end as u16;
+
+    // The fields.
+    let mut count = 0usize;
+    let mut hosts = 0usize;
+    let mut codings = 0usize;
+    let mut hops = Hops::NONE;
+    out.has_length = false;
+    out.length = 0;
+    out.chunked = false;
+    out.expect_continue = false;
+    out.host_field = Span::EMPTY;
+    loop {
+        if i + 1 < length && head[i] == b'\r' && head[i + 1] == b'\n' {
+            i += 2;
+            break;
+        }
+        if count == MAX_FIELDS {
+            return 431;
+        }
+        let mut field = Field::EMPTY;
+        match head::field_line(head, i, &mut field) {
+            Some(next) => i = next,
+            None => return 400,
+        }
+        let value = field.value.of(head);
+        match head::known(field.name.of(head)) {
+            head::F_HOST => {
+                hosts += 1;
+                if hosts > 1 || !head::valid_host(value) {
+                    return 400;
+                }
+                out.host_field = field.value;
+                field.kind = head::HOST;
+            }
+            head::F_CONTENT_LENGTH => {
+                if out.has_length {
+                    return 400;
+                }
+                match head::length_value(value) {
+                    Some(n) => out.length = n,
+                    None => return 400,
+                }
+                out.has_length = true;
+                field.kind = head::DROPPED;
+            }
+            head::F_TRANSFER_ENCODING => {
+                codings += 1;
+                if codings > 1 {
+                    return 400;
+                }
+                if !chars::same(value, b"chunked") {
+                    return 501;
+                }
+                out.chunked = true;
+                field.kind = head::DROPPED;
+            }
+            head::F_CONNECTION => {
+                if !hops.read(head, field.value) {
+                    return 400;
+                }
+                field.kind = head::DROPPED;
+            }
+            head::F_EXPECT => {
+                if !chars::same(value, b"100-continue") {
+                    return 417;
+                }
+                out.expect_continue = true;
+                field.kind = head::DROPPED;
+            }
+            head::F_HOP => field.kind = head::DROPPED,
+            head::F_FORWARDED_FOR => field.kind = head::FORWARDED_FOR,
+            _ => {}
+        }
+        out.fields[count] = field;
+        count += 1;
+    }
+    if i != length {
+        return 400;
+    }
+    out.count = count;
+
+    if out.chunked && (out.has_length || out.minor == 0) {
+        return 400;
+    }
+    if out.minor == 1 && hosts == 0 {
+        return 400;
+    }
+    if !absolute {
+        out.authority = out.host_field;
+    }
+    hops.apply(head, &mut out.fields, count);
+    out.close = hops.close || out.minor == 0;
+    0
+}
+
+/// Writes the path that routing sees: percent escapes decoded, `.` and `..`
+/// segments resolved and repeated slashes merged. Returns its length, or
+/// `None` for a malformed escape, an encoded NUL, or a path that climbs above
+/// the root. `out` must be at least as long as `path`, plus one.
+pub fn normalize(path: &[u8], out: &mut [u8]) -> Option<usize> {
+    let length = path.len();
+    let mut used = 0usize;
+    out[0] = b'/';
+    used += 1;
+    // `path` is empty or starts with a slash.
+    let mut i = 0;
+    while i < length {
+        let mut byte = path[i];
+        i += 1;
+        if byte == b'%' {
+            if i + 2 > length {
+                return None;
+            }
+            let high = path[i];
+            let low = path[i + 1];
+            if !chars::is(high, chars::HEX) || !chars::is(low, chars::HEX) {
+                return None;
+            }
+            byte = chars::hex_value(high) * 16 + chars::hex_value(low);
+            if byte == 0 {
+                return None;
+            }
+            i += 2;
+        }
+        if byte == b'/' {
+            // Close the segment that just ended.
+            used = close_segment(out, used)?;
+            if out[used - 1] != b'/' {
+                out[used] = b'/';
+                used += 1;
+            }
+        } else {
+            out[used] = byte;
+            used += 1;
+        }
+    }
+    used = close_segment(out, used)?;
+    Some(used)
+}
+
+/// Resolves a trailing `.` or `..` segment of `out[..used]`.
+fn close_segment(out: &mut [u8], used: usize) -> Option<usize> {
+    // Find the start of the last segment.
+    let mut start = used;
+    while start > 0 && out[start - 1] != b'/' {
+        start -= 1;
+    }
+    let size = used - start;
+    if size == 1 && out[start] == b'.' {
+        return Some(start);
+    }
+    if size == 2 && out[start] == b'.' && out[start + 1] == b'.' {
+        // Remove this segment and the one before it.
+        if start <= 1 {
+            return None;
+        }
+        let mut parent = start - 1;
+        while parent > 0 && out[parent - 1] != b'/' {
+            parent -= 1;
+        }
+        return Some(parent);
+    }
+    Some(used)
+}

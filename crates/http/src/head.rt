@@ -1,0 +1,292 @@
+//! What a request head and a response head share: field lines, the fields
+//! that decide framing, and the list a `Connection` field names.
+#![dialect(Rust)]
+
+use crate::chars::{self, DIGIT, TOKEN, VALUE};
+
+/// The largest head, in bytes, including its final empty line.
+pub const MAX_HEAD: usize = 16384;
+pub const MAX_FIELDS: usize = 100;
+/// How many other fields a `Connection` field may name.
+pub const MAX_NAMED: usize = 8;
+
+/// A range of bytes within a head. A head is at most `MAX_HEAD` long.
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub start: u16,
+    pub end: u16,
+}
+
+impl Span {
+    pub const EMPTY: Span = Span { start: 0, end: 0 };
+
+    pub fn new(start: usize, end: usize) -> Span {
+        Span { start: start as u16, end: end as u16 }
+    }
+
+    pub fn of<'a>(&self, head: &'a [u8]) -> &'a [u8] {
+        &head[self.start as usize..self.end as usize]
+    }
+
+    pub fn len(&self) -> usize {
+        (self.end - self.start) as usize
+    }
+}
+
+/// Forwarded as it came.
+pub const PLAIN: u8 = 0;
+/// Hop-by-hop or framing. The proxy writes its own or none.
+pub const DROPPED: u8 = 1;
+pub const HOST: u8 = 2;
+pub const FORWARDED_FOR: u8 = 3;
+
+#[derive(Clone, Copy)]
+pub struct Field {
+    pub name: Span,
+    pub value: Span,
+    pub kind: u8,
+}
+
+impl Field {
+    pub const EMPTY: Field = Field { name: Span::EMPTY, value: Span::EMPTY, kind: PLAIN };
+}
+
+pub const OTHER: u8 = 0;
+pub const F_HOST: u8 = 1;
+pub const F_CONTENT_LENGTH: u8 = 2;
+pub const F_TRANSFER_ENCODING: u8 = 3;
+pub const F_CONNECTION: u8 = 4;
+pub const F_HOP: u8 = 5;
+pub const F_EXPECT: u8 = 6;
+pub const F_FORWARDED_FOR: u8 = 7;
+
+/// Which field a name is, of those the proxy acts on.
+pub fn known(name: &[u8]) -> u8 {
+    match name.len() {
+        2 if chars::same(name, b"te") => F_HOP,
+        4 if chars::same(name, b"host") => F_HOST,
+        6 if chars::same(name, b"expect") => F_EXPECT,
+        7 if chars::same(name, b"trailer") || chars::same(name, b"upgrade") => F_HOP,
+        10 if chars::same(name, b"connection") => F_CONNECTION,
+        10 if chars::same(name, b"keep-alive") => F_HOP,
+        14 if chars::same(name, b"content-length") => F_CONTENT_LENGTH,
+        15 if chars::same(name, b"x-forwarded-for") => F_FORWARDED_FOR,
+        16 if chars::same(name, b"proxy-connection") => F_HOP,
+        17 if chars::same(name, b"transfer-encoding") => F_TRANSFER_ENCODING,
+        _ => OTHER,
+    }
+}
+
+/// The index just after the first empty line at or after `from`, if the
+/// buffer holds one. A caller that found none can resume three bytes before
+/// the buffer's old end, so each byte is examined a bounded number of times.
+pub fn find_end(buffer: &[u8], from: usize) -> Option<usize> {
+    let length = buffer.len();
+    let mut i = from;
+    while i + 3 < length {
+        // The last byte of the pattern is LF, so skip ahead on anything else.
+        if buffer[i + 3] != b'\n' {
+            i += if buffer[i + 3] == b'\r' { 1 } else { 4 };
+            continue;
+        }
+        if buffer[i] == b'\r' && buffer[i + 1] == b'\n' && buffer[i + 2] == b'\r' {
+            return Some(i + 4);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether a line feed without a carriage return before it lies at or after
+/// `from`. No head may hold one, so a caller still waiting for the end of a
+/// head can refuse at once instead of waiting for more.
+pub fn bare_lf(buffer: &[u8], from: usize) -> bool {
+    let mut i = from;
+    while i < buffer.len() {
+        if buffer[i] == b'\n' && (i == 0 || buffer[i - 1] != b'\r') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parses the field line at `at`: a token, a colon, optional whitespace, a
+/// value and CRLF. Returns the index after the CRLF. Anything else is refused,
+/// including a space before the colon and a folded line.
+pub fn field_line(head: &[u8], at: usize, field: &mut Field) -> Option<usize> {
+    let length = head.len();
+    let mut i = at;
+    while i < length && chars::is(head[i], TOKEN) {
+        i += 1;
+    }
+    if i == at || i >= length || head[i] != b':' {
+        return None;
+    }
+    let name = Span::new(at, i);
+    i += 1;
+    while i < length && (head[i] == b' ' || head[i] == b'\t') {
+        i += 1;
+    }
+    let start = i;
+    while i < length && chars::is(head[i], VALUE) {
+        i += 1;
+    }
+    if i + 1 >= length || head[i] != b'\r' || head[i + 1] != b'\n' {
+        return None;
+    }
+    let mut end = i;
+    while end > start && (head[end - 1] == b' ' || head[end - 1] == b'\t') {
+        end -= 1;
+    }
+    field.name = name;
+    field.value = Span::new(start, end);
+    field.kind = PLAIN;
+    Some(i + 2)
+}
+
+/// A `Content-Length` value: 1 to 19 decimal digits and nothing else.
+pub fn length_value(value: &[u8]) -> Option<u64> {
+    if value.is_empty() || value.len() > 19 {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut i = 0;
+    while i < value.len() {
+        if !chars::is(value[i], DIGIT) {
+            return None;
+        }
+        total = total * 10 + (value[i] - b'0') as u64;
+        i += 1;
+    }
+    Some(total)
+}
+
+/// What the `Connection` fields of one head said.
+#[derive(Clone, Copy)]
+pub struct Hops {
+    pub close: bool,
+    pub named: [Span; MAX_NAMED],
+    pub count: usize,
+}
+
+impl Hops {
+    pub const NONE: Hops = Hops { close: false, named: [Span::EMPTY; MAX_NAMED], count: 0 };
+
+    /// Reads one `Connection` value: a comma-separated list of tokens.
+    /// Returns false for a member that isn't a token, or for too many names.
+    pub fn read(&mut self, head: &[u8], value: Span) -> bool {
+        let end = value.end as usize;
+        let mut i = value.start as usize;
+        while i < end {
+            while i < end && (head[i] == b' ' || head[i] == b'\t' || head[i] == b',') {
+                i += 1;
+            }
+            let start = i;
+            while i < end && chars::is(head[i], TOKEN) {
+                i += 1;
+            }
+            if i == start {
+                if i < end {
+                    return false;
+                }
+                break;
+            }
+            let member = &head[start..i];
+            if chars::same(member, b"close") {
+                self.close = true;
+            } else if !chars::same(member, b"keep-alive") {
+                if self.count == MAX_NAMED {
+                    return false;
+                }
+                self.named[self.count] = Span::new(start, i);
+                self.count += 1;
+            }
+            while i < end && (head[i] == b' ' || head[i] == b'\t') {
+                i += 1;
+            }
+            if i < end && head[i] != b',' {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Marks every plain field that a `Connection` field named as dropped.
+    pub fn apply(&self, head: &[u8], fields: &mut [Field], count: usize) {
+        if self.count == 0 {
+            return;
+        }
+        let mut i = 0;
+        while i < count {
+            if fields[i].kind == PLAIN || fields[i].kind == FORWARDED_FOR {
+                let name = fields[i].name.of(head);
+                let mut j = 0;
+                while j < self.count {
+                    if same_name(name, self.named[j].of(head)) {
+                        fields[i].kind = DROPPED;
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Whether two field names are equal, ignoring ASCII case.
+pub fn same_name(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if chars::lower(a[i]) != chars::lower(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A host with an optional port: a name or an IPv4 address, or an IPv6
+/// literal in brackets, then optionally a colon and up to five digits.
+pub fn valid_host(host: &[u8]) -> bool {
+    let length = host.len();
+    if length == 0 || length > 255 {
+        return false;
+    }
+    let mut i = 0;
+    if host[0] == b'[' {
+        i = 1;
+        while i < length && (chars::is(host[i], chars::HEX) || host[i] == b':' || host[i] == b'.') {
+            i += 1;
+        }
+        if i == 1 || i >= length || host[i] != b']' {
+            return false;
+        }
+        i += 1;
+    } else {
+        while i < length && chars::is(host[i], chars::HOST) {
+            i += 1;
+        }
+        if i == 0 {
+            return false;
+        }
+    }
+    if i == length {
+        return true;
+    }
+    if host[i] != b':' || length - i > 6 {
+        return false;
+    }
+    i += 1;
+    while i < length {
+        if !chars::is(host[i], DIGIT) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

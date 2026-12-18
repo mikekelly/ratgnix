@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "http",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)

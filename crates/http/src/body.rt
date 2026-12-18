@@ -1,0 +1,216 @@
+//! Walking a message body: how many of the next bytes are framing and how
+//! many are payload. The decoder never looks at payload bytes.
+#![dialect(Rust)]
+
+use crate::chars::{self, HEX, TARGET, TOKEN, VALUE};
+use crate::response::{BY_CHUNKS, BY_CLOSE, BY_LENGTH, NO_BODY};
+
+/// The longest chunk extension accepted, in bytes.
+pub const MAX_EXTENSION: u8 = 64;
+/// The most trailer bytes accepted after the last chunk.
+pub const MAX_TRAILER: u16 = 4096;
+
+pub const MORE: u8 = 0;
+pub const DONE: u8 = 1;
+pub const BAD: u8 = 2;
+
+/// The next step through a body: drop `framing` bytes, then pass on `data`
+/// bytes of payload. `state` says whether the body has ended or is malformed.
+pub struct Run {
+    pub framing: usize,
+    pub data: usize,
+    pub state: u8,
+}
+
+const SIZE: u8 = 0;
+const EXTENSION: u8 = 1;
+const SIZE_LF: u8 = 2;
+const DATA: u8 = 3;
+const DATA_CR: u8 = 4;
+const DATA_LF: u8 = 5;
+const TRAILER: u8 = 6;
+const TRAILER_NAME: u8 = 7;
+const TRAILER_VALUE: u8 = 8;
+const TRAILER_LF: u8 = 9;
+const END_LF: u8 = 10;
+const ENDED: u8 = 11;
+
+#[derive(Clone, Copy)]
+pub struct Decoder {
+    pub kind: u8,
+    state: u8,
+    remaining: u64,
+    count: u8,
+    trailer: u16,
+    /// Payload bytes passed on so far, saturating.
+    pub total: u64,
+}
+
+impl Decoder {
+    pub fn new(kind: u8, length: u64) -> Decoder {
+        let state = if kind == NO_BODY || (kind == BY_LENGTH && length == 0) { ENDED } else { SIZE };
+        Decoder { kind, state, remaining: length, count: 0, trailer: 0, total: 0 }
+    }
+
+    pub fn ended(&self) -> bool {
+        self.state == ENDED
+    }
+
+    /// Whether the body has begun and not ended, so a close now truncates it.
+    pub fn ends_by_close(&self) -> bool {
+        self.kind == BY_CLOSE
+    }
+
+    /// Examines the start of `input` and returns the next run, with at most
+    /// `limit` bytes of payload. A run of no bytes at all means that more
+    /// input is needed, or that `limit` is 0.
+    pub fn next(&mut self, input: &[u8], limit: usize) -> Run {
+        if self.state == ENDED {
+            return Run { framing: 0, data: 0, state: DONE };
+        }
+        if self.kind == BY_LENGTH {
+            let data = least(self.remaining, input.len(), limit);
+            self.remaining -= data as u64;
+            self.total = self.total.saturating_add(data as u64);
+            if self.remaining == 0 {
+                self.state = ENDED;
+                return Run { framing: 0, data, state: DONE };
+            }
+            return Run { framing: 0, data, state: MORE };
+        }
+        if self.kind == BY_CLOSE {
+            let data = if input.len() < limit { input.len() } else { limit };
+            self.total = self.total.saturating_add(data as u64);
+            return Run { framing: 0, data, state: MORE };
+        }
+        if self.kind != BY_CHUNKS {
+            self.state = ENDED;
+            return Run { framing: 0, data: 0, state: DONE };
+        }
+        let length = input.len();
+        let mut i = 0;
+        while i < length {
+            let byte = input[i];
+            match self.state {
+                SIZE => {
+                    if chars::is(byte, HEX) {
+                        if self.count == 16 {
+                            return bad(i);
+                        }
+                        self.remaining = (self.remaining << 4) | chars::hex_value(byte) as u64;
+                        self.count += 1;
+                    } else if self.count == 0 {
+                        return bad(i);
+                    } else if byte == b'\r' {
+                        self.state = SIZE_LF;
+                    } else if byte == b';' {
+                        self.state = EXTENSION;
+                        self.count = 0;
+                    } else {
+                        return bad(i);
+                    }
+                }
+                EXTENSION => {
+                    if byte == b'\r' {
+                        self.state = SIZE_LF;
+                    } else if (chars::is(byte, TARGET) || byte == b' ' || byte == b'\t') && self.count < MAX_EXTENSION {
+                        self.count += 1;
+                    } else {
+                        return bad(i);
+                    }
+                }
+                SIZE_LF => {
+                    if byte != b'\n' {
+                        return bad(i);
+                    }
+                    self.count = 0;
+                    self.state = if self.remaining == 0 { TRAILER } else { DATA };
+                }
+                DATA => {
+                    let data = least(self.remaining, length - i, limit);
+                    self.remaining -= data as u64;
+                    self.total = self.total.saturating_add(data as u64);
+                    if self.remaining == 0 {
+                        self.state = DATA_CR;
+                    }
+                    return Run { framing: i, data, state: MORE };
+                }
+                DATA_CR => {
+                    if byte != b'\r' {
+                        return bad(i);
+                    }
+                    self.state = DATA_LF;
+                }
+                DATA_LF => {
+                    if byte != b'\n' {
+                        return bad(i);
+                    }
+                    self.state = SIZE;
+                }
+                TRAILER => {
+                    if byte == b'\r' {
+                        self.state = END_LF;
+                    } else if chars::is(byte, TOKEN) && self.trailer < MAX_TRAILER {
+                        self.trailer += 1;
+                        self.state = TRAILER_NAME;
+                    } else {
+                        return bad(i);
+                    }
+                }
+                TRAILER_NAME => {
+                    if self.trailer >= MAX_TRAILER {
+                        return bad(i);
+                    }
+                    self.trailer += 1;
+                    if byte == b':' {
+                        self.state = TRAILER_VALUE;
+                    } else if !chars::is(byte, TOKEN) {
+                        return bad(i);
+                    }
+                }
+                TRAILER_VALUE => {
+                    if self.trailer >= MAX_TRAILER {
+                        return bad(i);
+                    }
+                    self.trailer += 1;
+                    if byte == b'\r' {
+                        self.state = TRAILER_LF;
+                    } else if !chars::is(byte, VALUE) {
+                        return bad(i);
+                    }
+                }
+                TRAILER_LF => {
+                    // Every byte of a trailer line counts toward the limit,
+                    // so short lines can't stretch it.
+                    if byte != b'\n' || self.trailer >= MAX_TRAILER {
+                        return bad(i);
+                    }
+                    self.trailer += 1;
+                    self.state = TRAILER;
+                }
+                END_LF => {
+                    if byte != b'\n' {
+                        return bad(i);
+                    }
+                    self.state = ENDED;
+                    return Run { framing: i + 1, data: 0, state: DONE };
+                }
+                _ => return bad(i),
+            }
+            i += 1;
+        }
+        Run { framing: length, data: 0, state: MORE }
+    }
+}
+
+fn bad(framing: usize) -> Run {
+    Run { framing, data: 0, state: BAD }
+}
+
+fn least(remaining: u64, available: usize, limit: usize) -> usize {
+    let mut data = if available < limit { available } else { limit };
+    if (data as u64) > remaining {
+        data = remaining as usize;
+    }
+    data
+}
