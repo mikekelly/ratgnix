@@ -3,6 +3,7 @@
 //! tested exhaustively and proved never to panic.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
+#![never_panics]
 
 pub mod body;
 pub mod chars;
