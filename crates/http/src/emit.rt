@@ -131,6 +131,9 @@ fn lowered(writer: &mut Writer, text: &[u8]) {
 fn value_of(writer: &mut Writer, head: &[u8], request: &Request, set: &Set, values: &Values) {
     match set.variable {
         V_HOST => lowered(writer, host_only(request.authority.of(head))),
+        // An absolute target supersedes the received Host even when
+        // preserving the spelling and port (RFC 9112 section 3.2.2).
+        V_HTTP_HOST if crate::chars::same(&set.name, b"host") => writer.put(request.authority.of(head)),
         V_HTTP_HOST => writer.put(request.host_field.of(head)),
         V_PROXY_HOST => writer.put(values.proxy_host),
         V_REMOTE_ADDR => writer.put(values.remote_addr),
@@ -156,6 +159,7 @@ fn is_empty(head: &[u8], request: &Request, set: &Set) -> bool {
     match set.variable {
         V_LITERAL => set.text.is_empty(),
         V_HOST => request.authority.len() == 0,
+        V_HTTP_HOST if crate::chars::same(&set.name, b"host") => request.authority.len() == 0,
         V_HTTP_HOST => request.host_field.len() == 0,
         _ => false,
     }
@@ -287,6 +291,7 @@ pub fn reason(status: u16) -> &'static [u8] {
         200 => b"OK",
         201 => b"Created",
         204 => b"No Content",
+        205 => b"Reset Content",
         301 => b"Moved Permanently",
         302 => b"Found",
         304 => b"Not Modified",
@@ -337,14 +342,20 @@ pub fn local(
         Some(body) => body.len(),
         None => phrase.len() + 1,
     };
-    writer.put(b"Content-Length: ");
-    writer.decimal(length as u64);
-    writer.put(b"\r\n");
+    // A 304 may only advertise the length of a selected representation,
+    // which a local return doesn't have. A 204 forbids the field outright.
+    if status == 205 {
+        writer.put(b"Content-Length: 0\r\n");
+    } else if status != 204 && status != 304 {
+        writer.put(b"Content-Length: ");
+        writer.decimal(length as u64);
+        writer.put(b"\r\n");
+    }
     if close {
         writer.put(b"Connection: close\r\n");
     }
     writer.put(b"\r\n");
-    if with_body {
+    if with_body && status != 204 && status != 205 && status != 304 {
         match text {
             Some(body) => writer.put(body),
             None => {
