@@ -134,6 +134,8 @@ struct Conn {
     requests: u32,
     /// Whether any byte of the next request's head has come.
     head_started: bool,
+    /// Leading empty lines already consumed count towards the head limit.
+    leading: usize,
     /// Where the search for the head's end resumes.
     scanned: usize,
     /// The first byte of the request that hasn't been moved to the backend.
@@ -195,6 +197,7 @@ impl Conn {
             remote_len: 0,
             requests: 0,
             head_started: false,
+            leading: 0,
             scanned: 0,
             cursor: 0,
             head_len: 0,
@@ -293,8 +296,8 @@ fn remote_text(address: &Address, out: &mut [u8; 40]) -> u8 {
     length as u8
 }
 
-/// The server for a request on a listener: the first whose names match the
-/// host, and otherwise the listener's default.
+/// Match exact names first, then the longest wildcard suffix, then the
+/// listener's default. A DNS root dot does not change the host.
 fn select_server(config: &Config, listener: usize, authority: &[u8]) -> usize {
     let servers = &config.listeners[listener].servers;
     // Drop the port.
@@ -314,7 +317,12 @@ fn select_server(config: &Config, listener: usize, authority: &[u8]) -> usize {
         }
         end = i;
     }
+    if end > 0 && authority[end - 1] == b'.' {
+        end -= 1;
+    }
     let host = &authority[..end];
+    let mut selected = servers[0];
+    let mut longest = 0;
     let mut s = 0;
     while s < servers.len() {
         let names = &config.servers[servers[s]].names;
@@ -323,8 +331,11 @@ fn select_server(config: &Config, listener: usize, authority: &[u8]) -> usize {
             let name = &names[n];
             if name.len() > 2 && name[0] == b'*' {
                 let suffix = &name[1..];
-                if host.len() > suffix.len() && http::chars::same(&host[host.len() - suffix.len()..], suffix) {
-                    return servers[s];
+                if suffix.len() > longest && host.len() > suffix.len()
+                    && http::chars::same(&host[host.len() - suffix.len()..], suffix)
+                {
+                    selected = servers[s];
+                    longest = suffix.len();
                 }
             } else if http::chars::same(host, name) {
                 return servers[s];
@@ -333,7 +344,7 @@ fn select_server(config: &Config, listener: usize, authority: &[u8]) -> usize {
         }
         s += 1;
     }
-    servers[0]
+    selected
 }
 
 /// The location for a normalized path: an exact match, and otherwise the
@@ -619,7 +630,9 @@ impl Worker {
     /// Whether another client fits: half the slots are for clients, so each
     /// has one left for its backend.
     fn has_room(&self) -> bool {
-        self.free.len() >= 2 && 2 * self.clients + 2 <= self.conns.len()
+        // Every non-idle backend belongs to one client. Idle sockets are
+        // evictable, so they cannot reduce the documented client capacity.
+        2 * self.clients + 2 <= self.conns.len()
     }
 
     fn enqueue(&mut self, index: usize) {
@@ -677,7 +690,18 @@ impl Worker {
                 self.paused = true;
                 return;
             }
-            let index = self.free.pop().unwrap_or(0) as usize;
+            if self.free.is_empty() {
+                self.evict_idle();
+            }
+            let index = match self.free.pop() {
+                Some(index) => index as usize,
+                None => {
+                    sys::close(made as u32);
+                    self.accept_more(false);
+                    self.paused = true;
+                    return;
+                }
+            };
             let generation = self.conns[index].generation;
             let mut conn = Conn::new();
             // A slot may be reused while its last turn is still queued.
@@ -690,13 +714,16 @@ impl Worker {
             conn.readable = true;
             conn.writable = true;
             let server = shared.config.listeners[listener].servers[0];
+            conn.server = server as u16;
             conn.deadline = self.now + shared.config.servers[server].header_timeout_ms;
             self.conns[index] = conn;
             self.clients += 1;
             let token = ((generation as u64) << 32) | index as u64;
             if sys::watch(self.poller, made as u32, token) < 0 {
                 self.close(index);
-                continue;
+                self.accept_more(false);
+                self.paused = true;
+                return;
             }
             self.enqueue(index);
         }
@@ -775,8 +802,13 @@ impl Worker {
             conn.eof = true;
             return 1;
         }
+        if got == sys::EINTR {
+            // An interrupt does not consume the readiness edge.
+            self.enqueue(index);
+            return 0;
+        }
         conn.readable = false;
-        if got == sys::EAGAIN || got == sys::EINTR {
+        if got == sys::EAGAIN {
             return 0;
         }
         conn.eof = true;
@@ -793,15 +825,19 @@ impl Worker {
         }
         let wrote = sys::write(conn.fd, &conn.output.mem[conn.output.start..conn.output.end]);
         if wrote > 0 {
-            conn.sent += wrote as u64;
+            conn.sent = conn.sent.saturating_add(wrote as u64);
             if (wrote as usize) < conn.output.len() {
                 conn.writable = false;
             }
             conn.output.consume(wrote as usize);
             return 1;
         }
+        if wrote == sys::EINTR {
+            self.enqueue(index);
+            return 0;
+        }
         conn.writable = false;
-        if wrote == sys::EAGAIN || wrote == sys::EINTR || wrote == 0 {
+        if wrote == sys::EAGAIN || wrote == 0 {
             return 0;
         }
         -1
@@ -848,6 +884,11 @@ impl Worker {
             let input = &mut self.conns[c].input;
             if input.len() >= 2 && input.mem[input.start] == b'\r' && input.mem[input.start + 1] == b'\n' {
                 input.consume(2);
+                self.conns[c].leading += 2;
+                if self.conns[c].leading >= MAX_HEAD {
+                    self.refuse(shared, c, 431);
+                    return;
+                }
                 self.conns[c].scanned = 0;
             } else {
                 break;
@@ -857,6 +898,8 @@ impl Worker {
         if conn.input.len() == 0 {
             if conn.eof {
                 self.close(c);
+            } else if conn.readable {
+                self.enqueue(c);
             } else {
                 // Nothing of a request yet: an idle connection holds no buffer.
                 self.detach(c);
@@ -876,13 +919,13 @@ impl Worker {
         }
         let found = head::find_end(&conn.input.mem[..conn.input.end], conn.scanned);
         match found {
-            Some(end) if end <= MAX_HEAD => self.begin(shared, c, end),
+            Some(end) if end <= MAX_HEAD - conn.leading => self.begin(shared, c, end),
             Some(_) => self.refuse(shared, c, 431),
             None => {
                 let length = conn.input.end;
                 if head::bare_lf(&conn.input.mem[..length], conn.scanned) {
                     self.refuse(shared, c, 400);
-                } else if length >= MAX_HEAD {
+                } else if length >= MAX_HEAD - conn.leading {
                     self.refuse(shared, c, 431);
                 } else if conn.eof {
                     self.close(c);
@@ -972,6 +1015,10 @@ impl Worker {
                 || request.method_id == request::M_PUT
                 || request.method_id == request::M_DELETE);
         conn.close_after = request.close || conn.requests + 1 >= server.keepalive_requests || self.stopping;
+        if server.max_body != 0 && request.has_length && request.length > server.max_body {
+            self.refuse(shared, c, 413);
+            return;
+        }
 
         let path = &head[request.target.start as usize..request.path_end as usize];
         let location = match request::normalize(path, &mut self.path) {
@@ -998,13 +1045,8 @@ impl Worker {
             self.local(shared, c, found.status, location, close);
             return;
         }
-        if server.max_body != 0 && request.has_length && request.length > server.max_body {
-            self.refuse(shared, c, 413);
-            return;
-        }
-
         let framing = response::request_body(request.has_length, request.chunked);
-        let expects = request.expect_continue && framing != response::NO_BODY;
+        let expects = request.minor == 1 && request.expect_continue && request.has_body();
         conn.location = location as u16;
         conn.head_len = end;
         conn.cursor = end;
@@ -1105,7 +1147,14 @@ impl Worker {
                     shared.health[group_index][chosen].failed(self.now, backend.max_fails, backend.fail_timeout_ms);
                     continue;
                 }
-                let index = self.free.pop().unwrap_or(0) as usize;
+                let index = match self.free.pop() {
+                    Some(index) => index as usize,
+                    None => {
+                        sys::close(made as u32);
+                        self.fail_exchange(shared, c, 503);
+                        return;
+                    }
+                };
                 let generation = self.conns[index].generation;
                 let mut conn = Conn::new();
                 conn.queued = self.conns[index].queued;
@@ -1118,7 +1167,8 @@ impl Worker {
                 let token = ((generation as u64) << 32) | index as u64;
                 if sys::watch(self.poller, made as u32, token) < 0 {
                     self.close(index);
-                    continue;
+                    self.fail_exchange(shared, c, 503);
+                    return;
                 }
                 b = index as u32;
             }
@@ -1726,9 +1776,12 @@ impl Worker {
     fn next_request(&mut self, shared: &Shared, c: usize) {
         let server = &shared.config.servers[self.conns[c].server as usize];
         let keepalive = server.keepalive_timeout_ms;
-        let header = server.header_timeout_ms;
         let conn = &mut self.conns[c];
+        conn.server = shared.config.listeners[conn.listener as usize].servers[0] as u16;
+        let header = shared.config.servers[conn.server as usize].header_timeout_ms;
         conn.state = HEAD;
+        conn.to_head = false;
+        conn.leading = 0;
         conn.peer = NONE;
         conn.scanned = 0;
         conn.head_len = 0;
