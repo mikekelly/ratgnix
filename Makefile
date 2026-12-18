@@ -4,7 +4,7 @@ RATTLE ?= ../rattle/rattle
 OUT ?= build
 BAZEL ?= bazel
 
-.PHONY: all check dev fast h1check test
+.PHONY: all check dev fast h1check test loadgen
 all: check
 
 check:
@@ -40,3 +40,8 @@ h1check:
 test: dev h1check
 	RATGNIX=$(abspath $(OUT))/ratgnix-dev H1CHECK=$(abspath $(OUT))/h1check \
 		python3 -m unittest discover -s tests $(TESTFLAGS)
+
+# A small load generator for tools/bench.py. See its first lines.
+loadgen:
+	mkdir -p $(OUT)
+	$(CC) -O2 -Wall -o $(OUT)/loadgen tools/loadgen/loadgen.c

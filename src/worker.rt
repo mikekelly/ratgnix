@@ -39,6 +39,8 @@ const LINGER: u8 = 3;
 const CONNECTING: u8 = 4;
 const ACTIVE: u8 = 5;
 const IDLE: u8 = 6;
+// A client whose response is sent and whose request body is still coming.
+const DRAIN: u8 = 7;
 
 // What an exchange is waiting for, which decides what a timeout means.
 const ON_BACKEND: u8 = 0;
@@ -773,6 +775,7 @@ impl Worker {
             HEAD => self.read_head(shared, c),
             EXCHANGE => self.pump(shared, c),
             FLUSH => self.flush_client(shared, c),
+            DRAIN => self.drain(shared, c),
             LINGER => self.linger(c),
             _ => {}
         }
@@ -1293,6 +1296,11 @@ impl Worker {
             }
             if self.conns[b].state == ACTIVE {
                 let wrote = self.flush(b);
+                if wrote < 0 && self.conns[c].response_done {
+                    // The backend answered and stopped listening.
+                    self.begin_drain(shared, c);
+                    return;
+                }
                 if wrote < 0 {
                     self.backend_failed(shared, c, false);
                     return;
@@ -1412,8 +1420,17 @@ impl Worker {
             }
 
             if self.conns[c].response_done && self.conns[c].output.len() == 0 {
-                self.finish(shared, c);
-                return;
+                if self.conns[c].request_done {
+                    self.finish(shared, c);
+                    return;
+                }
+                // The backend answered before the request ended. While it
+                // keeps its connection, it is owed the rest of the body.
+                // Otherwise the rest is read and dropped here.
+                if !self.conns[c].reusable || self.conns[b].eof {
+                    self.begin_drain(shared, c);
+                    return;
+                }
             }
             if progress {
                 moved = true;
@@ -1435,7 +1452,11 @@ impl Worker {
             ON_CONNECT
         } else if conn.output.len() > 0 && !conn.writable {
             ON_CLIENT_SEND
-        } else if !conn.request_done && conn.cursor == conn.input.end && self.conns[b].output.len() == 0 && !conn.response_head {
+        } else if !conn.request_done
+            && conn.cursor == conn.input.end
+            && self.conns[b].output.len() == 0
+            && (!conn.response_head || conn.response_done)
+        {
             ON_CLIENT_BODY
         } else {
             ON_BACKEND
@@ -1473,11 +1494,6 @@ impl Worker {
             conn.close_after = true;
         }
         if self.stopping {
-            conn.close_after = true;
-        }
-        if !conn.request_done {
-            // The backend answered early. The rest of the request is not
-            // worth sending, and its bytes can't be told from a new request.
             conn.close_after = true;
         }
         conn.response_head = true;
@@ -1536,6 +1552,12 @@ impl Worker {
         let backend = &self.conns[b];
         let keep = conn.reusable && conn.request_done && backend.input.len() == 0 && !backend.eof && backend.output.len() == 0;
         self.release_backend(shared, c, keep);
+        self.settle(shared, c);
+    }
+
+    /// The exchange is over for the client: the response is written and the
+    /// request has been read to its end.
+    fn settle(&mut self, shared: &Shared, c: usize) {
         let conn = &mut self.conns[c];
         conn.requests += 1;
         // Everything up to the cursor was this request.
@@ -1550,6 +1572,92 @@ impl Worker {
             return;
         }
         self.next_request(shared, c);
+    }
+
+    /// Gives up the backend, which has answered, and reads the rest of the
+    /// request body only to drop it, so that the client's connection can
+    /// carry another request.
+    fn begin_drain(&mut self, shared: &Shared, c: usize) {
+        self.release_backend(shared, c, false);
+        let server = &shared.config.servers[self.conns[c].server as usize];
+        let conn = &mut self.conns[c];
+        conn.state = DRAIN;
+        conn.deadline = self.now + server.body_timeout_ms;
+        self.drain(shared, c);
+    }
+
+    fn drain(&mut self, shared: &Shared, c: usize) {
+        let server = &shared.config.servers[self.conns[c].server as usize];
+        let mut rounds = 0;
+        let mut moved = false;
+        loop {
+            rounds += 1;
+            let mut progress = false;
+            let wrote = self.flush(c);
+            if wrote < 0 {
+                self.close(c);
+                return;
+            }
+            if wrote > 0 {
+                progress = true;
+            }
+            if !self.conns[c].request_done {
+                let conn = &mut self.conns[c];
+                if conn.cursor == conn.input.end {
+                    conn.input.start = 0;
+                    conn.input.end = 0;
+                    conn.cursor = 0;
+                }
+                let filled = self.fill(c);
+                let conn = &mut self.conns[c];
+                if filled < 0 || (conn.eof && conn.cursor == conn.input.end) {
+                    self.close(c);
+                    return;
+                }
+                if filled > 0 {
+                    progress = true;
+                }
+                let mut bad = false;
+                loop {
+                    let end = conn.input.end;
+                    let run = conn.request_body.next(&conn.input.mem[conn.cursor..end], BUFFER);
+                    conn.cursor += run.framing + run.data;
+                    if run.state == body::DONE {
+                        conn.request_done = true;
+                        break;
+                    }
+                    if run.state == body::BAD {
+                        bad = true;
+                        break;
+                    }
+                    if run.framing + run.data == 0 {
+                        break;
+                    }
+                    progress = true;
+                }
+                if bad || (server.max_body != 0 && conn.request_body.total > server.max_body) {
+                    self.close(c);
+                    return;
+                }
+            }
+            if self.conns[c].request_done && self.conns[c].output.len() == 0 {
+                self.settle(shared, c);
+                return;
+            }
+            if progress {
+                moved = true;
+            }
+            if !progress {
+                break;
+            }
+            if rounds == 8 {
+                self.enqueue(c);
+                break;
+            }
+        }
+        if moved {
+            self.conns[c].deadline = self.now + server.body_timeout_ms;
+        }
     }
 
     /// Returns a client to waiting for a request, and reads one if it is
@@ -1677,7 +1785,14 @@ impl Worker {
                         self.backend_failed(shared, index, true);
                     }
                 }
-                ON_CLIENT_BODY => self.fail_exchange(shared, index, 408),
+                ON_CLIENT_BODY => {
+                    if conn.response_head {
+                        self.release_backend(shared, index, false);
+                        self.close(index);
+                    } else {
+                        self.fail_exchange(shared, index, 408);
+                    }
+                }
                 _ => {
                     self.release_backend(shared, index, false);
                     self.close(index);

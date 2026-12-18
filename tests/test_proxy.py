@@ -285,13 +285,44 @@ class Bodies(ProxyCase):
         found = self.exchange(request("POST", "/echo", headers=[("Expect", "something-else"), ("Content-Length", "5")]))
         self.assertEqual(found.status, 417)
 
-    def test_early_response(self):
+    def test_early_response_from_a_backend_that_closes(self):
+        # The rest of the upload is read and dropped, and the connection
+        # goes on to carry another request.
         with Client(self.port) as client:
-            client.send(request("POST", "/early", headers=[("Content-Length", "5000000")]) + b"x" * 1000)
+            client.send(request("POST", "/early", headers=[("Content-Length", "500000")]) + b"x" * 1000)
             found = client.response()
             self.assertEqual((found.status, found.body), (403, b"early\n"))
-            self.assertEqual(found.get("Connection"), "close")
-            self.assertTrue(client.ended())
+            client.send(b"x" * 499000 + request(target="/bytes/10"))
+            self.assertEqual(client.response().body, pattern(10))
+
+    def test_early_response_from_a_backend_that_stays(self):
+        # The backend is sent the rest of the upload, and both connections
+        # go on to carry another request.
+        before = self.a.connections
+        with Client(self.port) as client:
+            for _ in range(3):
+                client.send(request("POST", "/early-keep", headers=[("Content-Length", "500000")]) + b"x" * 1000)
+                found = client.response()
+                self.assertEqual((found.status, found.body), (200, b"early\n"))
+                client.send(b"x" * 499000 + request(target="/echo"))
+                seen = json.loads(client.response().body)
+                self.assertEqual(seen["body_length"], 0)
+        self.assertLessEqual(self.a.connections - before, 1)
+
+    def test_early_response_to_a_client_that_stalls(self):
+        with Client(self.port) as client:
+            client.send(request("POST", "/early", headers=[("Content-Length", "500000")]) + b"x" * 1000)
+            self.assertEqual(client.response().status, 403)
+            started = time.time()
+            self.assertTrue(client.ended(timeout=4))
+            self.assertGreater(time.time() - started, 0.5)
+
+    def test_early_response_to_a_chunked_upload(self):
+        with Client(self.port) as client:
+            client.send(request("POST", "/early", headers=[("Transfer-Encoding", "chunked")]) + b"5\r\nhello\r\n")
+            self.assertEqual(client.response().status, 403)
+            client.send(chunked(b"y" * 100000, 4096) + request(target="/bytes/10"))
+            self.assertEqual(client.response().body, pattern(10))
 
     def test_body_limits(self):
         big = request("POST", "/small/echo", host="other.test", headers=[("Content-Length", "1025")])

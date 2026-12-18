@@ -199,10 +199,15 @@ class Origin:
                     while conn.recv(65536):
                         pass
                     return
+                if action == "early-keep":
+                    # Answer before reading the body, and keep the connection.
+                    self._reply(conn, 200, [("X-Origin", self.name)], b"early\n")
                 body, buffer = self._body(conn, framing, length, buffer, action == "slow-read")
                 if body is None:
                     return
                 served += 1
+                if action == "early-keep":
+                    continue
                 request = {
                     "origin": self.name,
                     "connection": number,

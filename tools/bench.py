@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Runs the HTTP/1.1 workloads of docs/log.md against ratgnix and nginx.
+
+    tools/bench.py --ratgnix build/ratgnix-fast --nginx REF/nginx/sbin/nginx \\
+        --loadgen build/loadgen --work /tmp/bench [--seconds 5] [--rounds 3]
+
+Both proxies read the same configuration file, and nginx is also run with
+its buffering off, which is how ratgnix always works. The origin is another nginx
+that serves a 1 KiB and a 1 MiB file and reads uploads to their end. Each workload runs
+`rounds` times against each proxy, in turn, and the table gives the median.
+
+Besides the request rate it reports the proxy's own processor time per
+request, from /proc. On a machine where the load generator, the proxy and the
+origin share cores, that is the steadier figure of the two.
+"""
+
+import argparse
+import os
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import time
+
+ORIGIN_CONF = """
+worker_processes 1;
+events { worker_connections 4096; }
+http {
+    access_log off;
+    keepalive_requests 1000000000;
+    keepalive_timeout 3600s;
+    client_max_body_size 0;
+    client_body_buffer_size 2m;
+    server {
+        listen 127.0.0.1:%(origin)d reuseport backlog=4096;
+        root %(root)s;
+        # An upload is read to its end before it is answered, as an
+        # application would: nginx reads the body in order to pass it on.
+        location /upload { proxy_pass http://127.0.0.1:%(origin)d/sink; }
+        location /sink { return 200 "ok\\n"; }
+    }
+}
+"""
+
+PROXY_CONF = """
+worker_processes %(workers)d;
+events { worker_connections 4096; }
+http {
+    upstream origin {
+        server 127.0.0.1:%(origin)d;
+        keepalive 256;
+    }
+    server {
+        listen 127.0.0.1:%(port)d;
+        access_log off;
+        client_max_body_size 16m;
+        keepalive_requests 1000000000;
+        location / {
+            proxy_pass http://origin;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";%(extra)s
+        }
+    }
+}
+"""
+
+# ratgnix always passes bodies on as they arrive. nginx by default reads a
+# whole request body, and as much of a response as fits its buffers, before
+# passing them on. These two lines make nginx do what ratgnix does.
+UNBUFFERED = """
+            proxy_buffering off;
+            proxy_request_buffering off;"""
+
+WORKLOADS = [
+    # (name, path, connections, extra arguments)
+    ("W1 keep-alive, 1 KiB", "/1k", 64, []),
+    ("W2 one request per connection, 1 KiB", "/1k", 64, ["close"]),
+    ("W5 download, 1 MiB", "/1m", 16, []),
+    ("W5 upload, 1 MiB", "/upload", 16, ["post", str(1 << 20)]),
+]
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def wait_for(port, process):
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if process.poll() is not None:
+            sys.exit("a server exited with %s" % process.returncode)
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return
+        except OSError:
+            time.sleep(0.02)
+    sys.exit("a server never listened on %d" % port)
+
+
+def start_nginx(binary, prefix, conf):
+    os.makedirs(os.path.join(prefix, "logs"), exist_ok=True)
+    path = os.path.join(prefix, "nginx.conf")
+    with open(path, "w") as out:
+        out.write(conf)
+    return subprocess.Popen(
+        [binary, "-p", prefix, "-c", path, "-g", "daemon off; pid nginx.pid; error_log stderr crit;"],
+        stdout=subprocess.DEVNULL,
+        stderr=open(os.path.join(prefix, "stderr"), "w"),
+    )
+
+
+def start_ratgnix(binary, prefix, conf):
+    os.makedirs(prefix, exist_ok=True)
+    path = os.path.join(prefix, "ratgnix.conf")
+    with open(path, "w") as out:
+        out.write(conf)
+    return subprocess.Popen([binary, "-c", path], stdout=subprocess.DEVNULL, stderr=open(os.path.join(prefix, "stderr"), "w"))
+
+
+def family(pid):
+    """A process and its children: nginx's master and its workers."""
+    found = [pid]
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                with open("/proc/%s/stat" % entry) as stat:
+                    fields = stat.read().rsplit(")", 1)[1].split()
+                if int(fields[1]) == pid:
+                    found.append(int(entry))
+            except OSError:
+                pass
+    return found
+
+
+def cpu_seconds(pids):
+    total = 0
+    for pid in pids:
+        with open("/proc/%d/stat" % pid) as stat:
+            fields = stat.read().rsplit(")", 1)[1].split()
+        total += int(fields[11]) + int(fields[12])
+    return total / os.sysconf("SC_CLK_TCK")
+
+
+def resident_mib(pids):
+    total = 0
+    for pid in pids:
+        with open("/proc/%d/status" % pid) as status:
+            for line in status:
+                if line.startswith("VmRSS:"):
+                    total += int(line.split()[1])
+    return total / 1024
+
+
+def load(loadgen, port, path, connections, seconds, extra):
+    done = subprocess.run([loadgen, str(port), path, str(connections), str(seconds)] + extra, capture_output=True, text=True)
+    if done.returncode != 0:
+        sys.exit("loadgen failed: " + done.stderr)
+    return {key: value for key, value in (pair.split("=") for pair in done.stdout.split())}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ratgnix", required=True)
+    parser.add_argument("--nginx", required=True)
+    parser.add_argument("--loadgen", required=True)
+    parser.add_argument("--work", required=True)
+    parser.add_argument("--seconds", type=float, default=5)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--only", default="")
+    args = parser.parse_args()
+
+    shutil.rmtree(args.work, ignore_errors=True)
+    root = os.path.join(args.work, "root")
+    os.makedirs(root)
+    with open(os.path.join(root, "1k"), "wb") as out:
+        out.write(b"x" * 1024)
+    with open(os.path.join(root, "1m"), "wb") as out:
+        out.write(b"x" * (1 << 20))
+
+    origin_port = free_port()
+    origin = start_nginx(args.nginx, os.path.join(args.work, "origin"), ORIGIN_CONF % {"origin": origin_port, "root": root})
+    wait_for(origin_port, origin)
+
+    proxies = {}
+    for name, starter, binary, extra in (
+        ("ratgnix", start_ratgnix, args.ratgnix, UNBUFFERED),
+        ("nginx", start_nginx, args.nginx, ""),
+        ("nginx, unbuffered", start_nginx, args.nginx, UNBUFFERED),
+    ):
+        port = free_port()
+        conf = PROXY_CONF % {"workers": args.workers, "origin": origin_port, "port": port, "extra": extra}
+        process = starter(binary, os.path.join(args.work, name.replace(", ", "-")), conf)
+        wait_for(port, process)
+        proxies[name] = (port, process)
+
+    results = {}
+    try:
+        for workload, path, connections, extra in WORKLOADS:
+            if args.only and args.only not in workload:
+                continue
+            for name, (port, process) in proxies.items():
+                load(args.loadgen, port, path, connections, 1, extra)
+            for round in range(args.rounds):
+                targets = [("direct", origin_port, None)] + [(name, port, process) for name, (port, process) in proxies.items()]
+                for name, port, process in targets:
+                    pids = family(process.pid) if process else []
+                    before = cpu_seconds(pids)
+                    found = load(args.loadgen, port, path, connections, args.seconds, extra)
+                    spent = cpu_seconds(pids) - before
+                    requests = int(found["requests"])
+                    results.setdefault((workload, name), []).append(
+                        {
+                            "rate": float(found["rate"]),
+                            "p50": int(found["p50_us"]),
+                            "p99": int(found["p99_us"]),
+                            "failed": int(found["failed"]),
+                            "cpu": spent * 1e6 / requests if requests else 0,
+                            "rss": resident_mib(pids),
+                        }
+                    )
+                    if process and process.poll() is not None:
+                        sys.exit("%s exited with %s during %s" % (name, process.returncode, workload))
+    finally:
+        for port, process in proxies.values():
+            process.terminate()
+        origin.terminate()
+        for port, process in proxies.values():
+            process.wait()
+        origin.wait()
+
+    print("| Workload | Through | Requests/s | p50 ms | p99 ms | Proxy CPU µs/request | Proxy RSS MiB | Failed |")
+    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for (workload, name), runs in results.items():
+        middle = lambda key: statistics.median(run[key] for run in runs)
+        print(
+            "| %s | %s | %.0f | %.2f | %.2f | %s | %s | %d |"
+            % (
+                workload,
+                name,
+                middle("rate"),
+                middle("p50") / 1000,
+                middle("p99") / 1000,
+                "—" if name == "direct" else "%.1f" % middle("cpu"),
+                "—" if name == "direct" else "%.0f" % middle("rss"),
+                sum(run["failed"] for run in runs),
+            )
+        )
+
+
+if __name__ == "__main__":
+    main()
