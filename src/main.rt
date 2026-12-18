@@ -2,8 +2,16 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
+mod balance;
+mod config;
+mod sys;
+mod worker;
+
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::signal::{Signal, Signals};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 const VERSION: &str = "ratgnix/0.0.0\n";
 const USAGE: &str = "usage: ratgnix [-c FILE] [-t] [-v]\n";
@@ -35,8 +43,129 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    // Nothing reads the configuration yet. Fail loudly rather than pretend.
-    let _ = (config, check_only);
-    say("ratgnix: no server yet, see docs/log.md\n");
-    ExitCode::FAILURE
+    let source = match std::fs::read(&config) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            say("ratgnix: cannot read ");
+            say(&config);
+            say("\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let parsed = match config::parse(&source) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            say("ratgnix: ");
+            say(&config);
+            say(": ");
+            say(&message);
+            say("\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    if check_only {
+        say("ratgnix: configuration is valid\n");
+        return ExitCode::SUCCESS;
+    }
+    serve(parsed)
+}
+
+/// Opens every listener for every worker, then starts the workers and waits
+/// for a signal. Either all listeners bind or nothing is served.
+fn serve(parsed: config::Config) -> ExitCode {
+    for listener in &parsed.listeners {
+        if listener.transport != config::Transport::Plain {
+            say("ratgnix: ssl and quic listeners are not implemented yet\n");
+            return ExitCode::FAILURE;
+        }
+    }
+    for server in &parsed.servers {
+        if server.http2 {
+            say("ratgnix: http2 is not implemented yet\n");
+            return ExitCode::FAILURE;
+        }
+        if server.access_log.is_some() {
+            say("ratgnix: access_log is not implemented yet\n");
+            return ExitCode::FAILURE;
+        }
+    }
+    let workers = if parsed.workers == config::AUTO {
+        match std::thread::available_parallelism() {
+            Ok(count) => count.get().min(64),
+            Err(_) => 1,
+        }
+    } else {
+        parsed.workers
+    };
+    let mut sockets: Vec<Vec<u32>> = Vec::with_capacity(workers);
+    let mut failed = false;
+    for _ in 0..workers {
+        let mut mine = Vec::with_capacity(parsed.listeners.len());
+        for listener in &parsed.listeners {
+            let made = sys::listen(&listener.address, 4096);
+            if made < 0 {
+                failed = true;
+                break;
+            }
+            mine.push(made as u32);
+        }
+        sockets.push(mine);
+        if failed {
+            break;
+        }
+    }
+    if failed {
+        for mine in &sockets {
+            for &fd in mine {
+                sys::close(fd);
+            }
+        }
+        say("ratgnix: cannot listen on every configured address\n");
+        return ExitCode::FAILURE;
+    }
+
+    let mut health = Vec::with_capacity(parsed.groups.len());
+    for group in &parsed.groups {
+        let mut counters = Vec::with_capacity(group.backends.len());
+        for _ in &group.backends {
+            counters.push(balance::Health::new());
+        }
+        health.push(counters);
+    }
+    let shared = Arc::new(worker::Shared { config: parsed, health, stopping: AtomicBool::new(false) });
+
+    // Signals have to be claimed before the first thread starts.
+    let signals = match Signals::new(&[Signal::Terminate, Signal::Interrupt]) {
+        Ok(signals) => signals,
+        Err(_) => {
+            say("ratgnix: cannot wait for signals\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut handles = Vec::with_capacity(workers);
+    for mine in sockets {
+        let shared = shared.clone();
+        handles.push(std::thread::spawn(move || match worker::Worker::new(&shared, mine) {
+            Some(mut worker) => {
+                worker.run(&shared);
+                true
+            }
+            None => false,
+        }));
+    }
+    let _ = signals.wait();
+    shared.stopping.store(true, Ordering::Relaxed);
+    let mut clean = true;
+    for handle in handles {
+        match handle.join() {
+            Ok(true) => {}
+            _ => clean = false,
+        }
+    }
+    if clean {
+        ExitCode::SUCCESS
+    } else {
+        say("ratgnix: a worker could not start\n");
+        ExitCode::FAILURE
+    }
 }

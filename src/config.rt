@@ -1,0 +1,974 @@
+//! The configuration file: nginx's syntax and directive names, and only the
+//! directives in docs/design.md. Anything else is an error with a line
+//! number. The file is the operator's, so this code may fail but need not be
+//! fast or proved.
+#![dialect(Rust)]
+
+use crate::sys::Address;
+use http::emit::{self, Set};
+
+pub struct Backend {
+    pub address: Address,
+    pub weight: u32,
+    pub max_fails: u32,
+    pub fail_timeout_ms: u64,
+    pub backup: bool,
+    pub down: bool,
+}
+
+pub struct Group {
+    pub name: Vec<u8>,
+    pub line: usize,
+    pub backends: Vec<Backend>,
+    pub least_conn: bool,
+    pub keepalive: usize,
+}
+
+pub struct Location {
+    pub path: Vec<u8>,
+    pub exact: bool,
+    /// The group to proxy to, or `usize::MAX` for a local response.
+    pub group: usize,
+    pub upstream: Vec<u8>,
+    pub status: u16,
+    pub text: Option<Vec<u8>>,
+    pub sets: Vec<Set>,
+    pub added: Vec<Set>,
+    pub connect_timeout_ms: u64,
+    pub read_timeout_ms: u64,
+    pub send_timeout_ms: u64,
+    pub next_upstream: bool,
+    pub tries: u32,
+    line: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Transport {
+    Plain,
+    Tls,
+    Quic,
+}
+
+pub struct Listen {
+    pub address: Address,
+    pub transport: Transport,
+    pub default_server: bool,
+    pub line: usize,
+}
+
+pub struct Server {
+    pub listens: Vec<Listen>,
+    pub names: Vec<Vec<u8>>,
+    pub locations: Vec<Location>,
+    pub added: Vec<Set>,
+    pub http2: bool,
+    pub certificate: Option<Vec<u8>>,
+    pub certificate_key: Option<Vec<u8>>,
+    pub max_body: u64,
+    pub header_timeout_ms: u64,
+    pub body_timeout_ms: u64,
+    pub send_timeout_ms: u64,
+    pub keepalive_timeout_ms: u64,
+    pub keepalive_requests: u32,
+    pub access_log: Option<Vec<u8>>,
+}
+
+/// One socket to open, and the servers that share it. The first is the
+/// default for a request that names none of them.
+pub struct Listener {
+    pub address: Address,
+    pub transport: Transport,
+    pub servers: Vec<usize>,
+}
+
+pub struct Config {
+    pub workers: usize,
+    pub connections: usize,
+    pub shutdown_timeout_ms: u64,
+    pub groups: Vec<Group>,
+    pub servers: Vec<Server>,
+    pub listeners: Vec<Listener>,
+}
+
+pub const AUTO: usize = 0;
+
+#[derive(PartialEq)]
+enum Kind {
+    Word,
+    Quoted,
+    Semicolon,
+    Open,
+    Close,
+    End,
+}
+
+struct Token {
+    kind: Kind,
+    text: Vec<u8>,
+    line: usize,
+}
+
+fn fail<T>(line: usize, message: &str) -> Result<T, String> {
+    Err(format!("line {}: {}", line, message))
+}
+
+fn tokens(source: &[u8]) -> Result<Vec<Token>, String> {
+    let mut list = Vec::new();
+    let mut line = 1usize;
+    let mut i = 0usize;
+    let length = source.len();
+    while i < length {
+        let byte = source[i];
+        if byte == b'\n' {
+            line += 1;
+            i += 1;
+        } else if byte == b' ' || byte == b'\t' || byte == b'\r' {
+            i += 1;
+        } else if byte == b'#' {
+            while i < length && source[i] != b'\n' {
+                i += 1;
+            }
+        } else if byte == b';' || byte == b'{' || byte == b'}' {
+            let kind = if byte == b';' { Kind::Semicolon } else if byte == b'{' { Kind::Open } else { Kind::Close };
+            list.push(Token { kind, text: Vec::new(), line });
+            i += 1;
+        } else if byte == b'"' || byte == b'\'' {
+            let start_line = line;
+            let mut text = Vec::new();
+            i += 1;
+            loop {
+                if i >= length {
+                    return fail(start_line, "unterminated string");
+                }
+                let next = source[i];
+                i += 1;
+                if next == byte {
+                    break;
+                }
+                if next == b'\n' {
+                    line += 1;
+                }
+                if next == b'\\' && i < length {
+                    let escaped = source[i];
+                    i += 1;
+                    text.push(match escaped {
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        other => other,
+                    });
+                } else {
+                    text.push(next);
+                }
+            }
+            list.push(Token { kind: Kind::Quoted, text, line: start_line });
+        } else {
+            let start = i;
+            while i < length {
+                let next = source[i];
+                if next == b' ' || next == b'\t' || next == b'\r' || next == b'\n' || next == b';' || next == b'{' || next == b'}' {
+                    break;
+                }
+                if next < 0x21 || next > 0x7e {
+                    return fail(line, "unexpected byte");
+                }
+                i += 1;
+            }
+            list.push(Token { kind: Kind::Word, text: source[start..i].to_vec(), line });
+        }
+    }
+    list.push(Token { kind: Kind::End, text: Vec::new(), line });
+    Ok(list)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    at: usize,
+}
+
+fn number(text: &[u8]) -> Option<u64> {
+    if text.is_empty() || text.len() > 15 {
+        return None;
+    }
+    let mut total = 0u64;
+    for &byte in text {
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        total = total * 10 + (byte - b'0') as u64;
+    }
+    Some(total)
+}
+
+/// A time in milliseconds: `500ms`, `10s`, `2m`, `1h`, or bare seconds.
+fn time(text: &[u8]) -> Option<u64> {
+    let length = text.len();
+    if length > 2 && text[length - 2] == b'm' && text[length - 1] == b's' {
+        return number(&text[..length - 2]);
+    }
+    if length > 1 {
+        let scale = match text[length - 1] {
+            b's' => 1000,
+            b'm' => 60_000,
+            b'h' => 3_600_000,
+            _ => 0,
+        };
+        if scale != 0 {
+            return number(&text[..length - 1]).map(|n| n * scale);
+        }
+    }
+    number(text).map(|n| n * 1000)
+}
+
+/// A size in bytes: `8k`, `1m`, or bare bytes.
+fn size(text: &[u8]) -> Option<u64> {
+    let length = text.len();
+    if length > 1 {
+        let scale = match text[length - 1] {
+            b'k' | b'K' => 1024,
+            b'm' | b'M' => 1024 * 1024,
+            _ => 0,
+        };
+        if scale != 0 {
+            return number(&text[..length - 1]).map(|n| n * scale);
+        }
+    }
+    number(text)
+}
+
+fn port(text: &[u8]) -> Option<u16> {
+    match number(text) {
+        Some(n) if n >= 1 && n <= 65535 => Some(n as u16),
+        _ => None,
+    }
+}
+
+fn ipv4(text: &[u8]) -> Option<[u8; 4]> {
+    let mut ip = [0u8; 4];
+    let mut part = 0usize;
+    let mut digits = 0usize;
+    let mut value = 0u32;
+    for &byte in text {
+        if byte == b'.' {
+            if digits == 0 || part == 3 {
+                return None;
+            }
+            ip[part] = value as u8;
+            part += 1;
+            digits = 0;
+            value = 0;
+        } else if byte >= b'0' && byte <= b'9' && digits < 3 {
+            value = value * 10 + (byte - b'0') as u32;
+            digits += 1;
+            if value > 255 {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    if part != 3 || digits == 0 {
+        return None;
+    }
+    ip[3] = value as u8;
+    Some(ip)
+}
+
+fn hex(byte: u8) -> Option<u16> {
+    match byte {
+        b'0'..=b'9' => Some((byte - b'0') as u16),
+        b'a'..=b'f' => Some((byte - b'a') as u16 + 10),
+        b'A'..=b'F' => Some((byte - b'A') as u16 + 10),
+        _ => None,
+    }
+}
+
+/// An IPv6 address in text, with at most one `::` and no embedded IPv4.
+fn ipv6(text: &[u8]) -> Option<[u8; 16]> {
+    let mut groups = [0u16; 8];
+    let mut count = 0usize;
+    let mut gap = usize::MAX;
+    let length = text.len();
+    let mut i = 0usize;
+    if length >= 2 && text[0] == b':' && text[1] == b':' {
+        gap = 0;
+        i = 2;
+    }
+    while i < length {
+        if count == 8 {
+            return None;
+        }
+        let mut value = 0u16;
+        let mut digits = 0usize;
+        while i < length && digits < 4 {
+            match hex(text[i]) {
+                Some(digit) => value = (value << 4) | digit,
+                None => break,
+            }
+            digits += 1;
+            i += 1;
+        }
+        if digits == 0 {
+            return None;
+        }
+        groups[count] = value;
+        count += 1;
+        if i == length {
+            break;
+        }
+        if text[i] != b':' {
+            return None;
+        }
+        i += 1;
+        if i < length && text[i] == b':' {
+            if gap != usize::MAX {
+                return None;
+            }
+            gap = count;
+            i += 1;
+        } else if i == length {
+            return None;
+        }
+    }
+    if gap == usize::MAX && count != 8 {
+        return None;
+    }
+    if gap != usize::MAX && count == 8 {
+        return None;
+    }
+    let mut ip = [0u8; 16];
+    let tail = if gap == usize::MAX { 0 } else { count - gap };
+    for index in 0..count {
+        let position = if gap == usize::MAX || index < gap { index } else { 8 - tail + (index - gap) };
+        ip[2 * position] = (groups[index] >> 8) as u8;
+        ip[2 * position + 1] = groups[index] as u8;
+    }
+    Some(ip)
+}
+
+/// `PORT`, `IP:PORT`, `*:PORT` or `[IPV6]:PORT`. A bare address takes
+/// `default_port`, if there is one.
+fn address(text: &[u8], default_port: Option<u16>, port_only: bool) -> Option<Address> {
+    if port_only {
+        if let Some(p) = port(text) {
+            return Some(Address::v4([0, 0, 0, 0], p));
+        }
+    }
+    if !text.is_empty() && text[0] == b'[' {
+        let close = text.iter().position(|&b| b == b']')?;
+        let ip = ipv6(&text[1..close])?;
+        let rest = &text[close + 1..];
+        let p = if rest.is_empty() { default_port? } else if rest[0] == b':' { port(&rest[1..])? } else { return None };
+        return Some(Address::v6(ip, p));
+    }
+    let (host, p) = match text.iter().position(|&b| b == b':') {
+        Some(colon) => (&text[..colon], port(&text[colon + 1..])?),
+        None => (text, default_port?),
+    };
+    let ip = if host == b"*" && port_only { [0, 0, 0, 0] } else { ipv4(host)? };
+    Some(Address::v4(ip, p))
+}
+
+fn is_token(text: &[u8]) -> bool {
+    !text.is_empty() && text.iter().all(|&b| http::chars::is(b, http::chars::TOKEN))
+}
+
+fn is_value(text: &[u8]) -> bool {
+    text.iter().all(|&b| http::chars::is(b, http::chars::VALUE))
+        && text.first().map_or(true, |&b| b != b' ' && b != b'\t')
+        && text.last().map_or(true, |&b| b != b' ' && b != b'\t')
+}
+
+impl Parser {
+    fn peek(&self) -> &Token {
+        &self.tokens[self.at]
+    }
+
+    fn line(&self) -> usize {
+        self.tokens[self.at].line
+    }
+
+    /// The arguments of a directive, up to its `;` or `{`, which is consumed.
+    /// Returns them with whether a block follows.
+    fn arguments(&mut self) -> Result<(Vec<(Vec<u8>, bool)>, bool), String> {
+        let mut list = Vec::new();
+        loop {
+            let token = &self.tokens[self.at];
+            match token.kind {
+                Kind::Word => list.push((token.text.clone(), false)),
+                Kind::Quoted => list.push((token.text.clone(), true)),
+                Kind::Semicolon => {
+                    self.at += 1;
+                    return Ok((list, false));
+                }
+                Kind::Open => {
+                    self.at += 1;
+                    return Ok((list, true));
+                }
+                _ => return fail(token.line, "expected ';'"),
+            }
+            self.at += 1;
+        }
+    }
+
+    /// The next directive's name, or `None` at the end of the block.
+    fn directive(&mut self, top: bool) -> Result<Option<(Vec<u8>, usize)>, String> {
+        let token = &self.tokens[self.at];
+        match token.kind {
+            Kind::Word => {
+                let found = (token.text.clone(), token.line);
+                self.at += 1;
+                Ok(Some(found))
+            }
+            Kind::Close if !top => {
+                self.at += 1;
+                Ok(None)
+            }
+            Kind::End if top => Ok(None),
+            Kind::End => fail(token.line, "missing '}'"),
+            _ => fail(token.line, "expected a directive"),
+        }
+    }
+}
+
+type Arguments = Vec<(Vec<u8>, bool)>;
+
+/// Checks the shape of a simple directive and returns its only argument.
+fn one(arguments: &Arguments, block: bool, line: usize) -> Result<&[u8], String> {
+    if block {
+        return fail(line, "unexpected '{'");
+    }
+    if arguments.len() != 1 {
+        return fail(line, "expected one argument");
+    }
+    plain(&arguments[0], line)
+}
+
+/// An argument that holds no variable.
+fn plain(argument: &(Vec<u8>, bool), line: usize) -> Result<&[u8], String> {
+    if argument.0.contains(&b'$') {
+        return fail(line, "variables are not supported here");
+    }
+    Ok(&argument.0)
+}
+
+fn once<T>(slot: &mut Option<T>, value: T, line: usize) -> Result<(), String> {
+    if slot.is_some() {
+        return fail(line, "duplicate directive");
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn in_range(text: &[u8], low: u64, high: u64, line: usize) -> Result<u64, String> {
+    match number(text) {
+        Some(n) if n >= low && n <= high => Ok(n),
+        _ => fail(line, "value out of range"),
+    }
+}
+
+fn a_time(text: &[u8], line: usize) -> Result<u64, String> {
+    match time(text) {
+        Some(ms) if ms >= 1 && ms <= 86_400_000 => Ok(ms),
+        _ => fail(line, "expected a time from 1ms to 24h"),
+    }
+}
+
+fn switch(text: &[u8], line: usize) -> Result<bool, String> {
+    if text == b"on" {
+        Ok(true)
+    } else if text == b"off" {
+        Ok(false)
+    } else {
+        fail(line, "expected on or off")
+    }
+}
+
+fn header(arguments: &Arguments, block: bool, line: usize, variables: bool) -> Result<Set, String> {
+    if block || arguments.len() != 2 {
+        return fail(line, "expected a name and a value");
+    }
+    let name = plain(&arguments[0], line)?;
+    if !is_token(name) {
+        return fail(line, "invalid header name");
+    }
+    let value = &arguments[1].0;
+    let mut variable = emit::V_LITERAL;
+    let mut text = value.clone();
+    if value.contains(&b'$') {
+        if !variables {
+            return fail(line, "variables are not supported here");
+        }
+        variable = match value.as_slice() {
+            b"$host" => emit::V_HOST,
+            b"$http_host" => emit::V_HTTP_HOST,
+            b"$proxy_host" => emit::V_PROXY_HOST,
+            b"$remote_addr" => emit::V_REMOTE_ADDR,
+            b"$proxy_add_x_forwarded_for" => emit::V_ADD_FORWARDED_FOR,
+            b"$scheme" => emit::V_SCHEME,
+            _ => return fail(line, "unsupported variable, or a variable mixed with text"),
+        };
+        text = Vec::new();
+    } else if !is_value(value) {
+        return fail(line, "invalid header value");
+    }
+    Ok(Set { name: name.to_vec(), text, variable })
+}
+
+struct Times {
+    connect: Option<u64>,
+    read: Option<u64>,
+    send: Option<u64>,
+}
+
+fn location(parser: &mut Parser, path: Vec<u8>, exact: bool, line: usize) -> Result<Location, String> {
+    let mut upstream: Option<Vec<u8>> = None;
+    let mut local: Option<(u16, Option<Vec<u8>>)> = None;
+    let mut sets = Vec::new();
+    let mut added = Vec::new();
+    let mut times = Times { connect: None, read: None, send: None };
+    let mut next: Option<bool> = None;
+    let mut tries: Option<u32> = None;
+    let mut version: Option<()> = None;
+    let mut buffering: Option<()> = None;
+    let mut request_buffering: Option<()> = None;
+    while let Some((name, at)) = parser.directive(false)? {
+        let (arguments, block) = parser.arguments()?;
+        match name.as_slice() {
+            b"proxy_pass" => {
+                let target = one(&arguments, block, at)?;
+                if target.len() <= 7 || &target[..7] != b"http://" {
+                    return fail(at, "proxy_pass takes http://NAME or http://IP:PORT");
+                }
+                let rest = &target[7..];
+                if rest.contains(&b'/') || rest.contains(&b'?') {
+                    return fail(at, "proxy_pass with a URI part is not supported");
+                }
+                once(&mut upstream, rest.to_vec(), at)?;
+            }
+            b"proxy_http_version" => {
+                if one(&arguments, block, at)? != b"1.1" {
+                    return fail(at, "only proxy_http_version 1.1 is supported");
+                }
+                once(&mut version, (), at)?;
+            }
+            b"proxy_set_header" => {
+                let set = header(&arguments, block, at, true)?;
+                if http::chars::same(&set.name, b"connection") {
+                    // The proxy manages its own connections to a backend.
+                } else if sets.len() == 16 {
+                    return fail(at, "too many proxy_set_header directives");
+                } else {
+                    sets.push(set);
+                }
+            }
+            b"add_header" => {
+                if added.len() == 8 {
+                    return fail(at, "too many add_header directives");
+                }
+                added.push(header(&arguments, block, at, false)?);
+            }
+            b"proxy_connect_timeout" => once(&mut times.connect, a_time(one(&arguments, block, at)?, at)?, at)?,
+            b"proxy_read_timeout" => once(&mut times.read, a_time(one(&arguments, block, at)?, at)?, at)?,
+            b"proxy_send_timeout" => once(&mut times.send, a_time(one(&arguments, block, at)?, at)?, at)?,
+            b"proxy_next_upstream" => {
+                if block {
+                    return fail(at, "unexpected '{'");
+                }
+                let on = if arguments.len() == 1 && arguments[0].0 == b"off" {
+                    false
+                } else if arguments.len() == 2 && arguments[0].0 == b"error" && arguments[1].0 == b"timeout" {
+                    true
+                } else {
+                    return fail(at, "proxy_next_upstream takes 'error timeout' or 'off'");
+                };
+                once(&mut next, on, at)?;
+            }
+            b"proxy_next_upstream_tries" => {
+                once(&mut tries, in_range(one(&arguments, block, at)?, 0, 64, at)? as u32, at)?
+            }
+            b"proxy_buffering" => {
+                if one(&arguments, block, at)? != b"off" {
+                    return fail(at, "only proxy_buffering off is supported");
+                }
+                once(&mut buffering, (), at)?;
+            }
+            b"proxy_request_buffering" => {
+                if one(&arguments, block, at)? != b"off" {
+                    return fail(at, "only proxy_request_buffering off is supported");
+                }
+                once(&mut request_buffering, (), at)?;
+            }
+            b"return" => {
+                if block || arguments.is_empty() || arguments.len() > 2 {
+                    return fail(at, "return takes a status and an optional text");
+                }
+                let status = in_range(plain(&arguments[0], at)?, 200, 599, at)? as u16;
+                let text = if arguments.len() == 2 { Some(plain(&arguments[1], at)?.to_vec()) } else { None };
+                once(&mut local, (status, text), at)?;
+            }
+            _ => return fail(at, "unknown directive in location"),
+        }
+    }
+    if upstream.is_some() == local.is_some() {
+        return fail(line, "a location needs exactly one of proxy_pass and return");
+    }
+    let (status, text) = local.unwrap_or((0, None));
+    Ok(Location {
+        path,
+        exact,
+        group: usize::MAX,
+        upstream: upstream.unwrap_or_default(),
+        status,
+        text,
+        sets,
+        added,
+        connect_timeout_ms: times.connect.unwrap_or(60_000),
+        read_timeout_ms: times.read.unwrap_or(60_000),
+        send_timeout_ms: times.send.unwrap_or(60_000),
+        next_upstream: next.unwrap_or(true),
+        tries: tries.unwrap_or(0),
+        line,
+    })
+}
+
+fn server(parser: &mut Parser, line: usize) -> Result<Server, String> {
+    let mut listens: Vec<Listen> = Vec::new();
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut locations: Vec<Location> = Vec::new();
+    let mut added = Vec::new();
+    let mut http2: Option<bool> = None;
+    let mut certificate: Option<Vec<u8>> = None;
+    let mut certificate_key: Option<Vec<u8>> = None;
+    let mut protocols: Option<()> = None;
+    let mut max_body: Option<u64> = None;
+    let mut header_timeout: Option<u64> = None;
+    let mut body_timeout: Option<u64> = None;
+    let mut send_timeout: Option<u64> = None;
+    let mut keepalive_timeout: Option<u64> = None;
+    let mut keepalive_requests: Option<u32> = None;
+    let mut access_log: Option<Option<Vec<u8>>> = None;
+    while let Some((name, at)) = parser.directive(false)? {
+        let (arguments, block) = parser.arguments()?;
+        match name.as_slice() {
+            b"listen" => {
+                if block || arguments.is_empty() {
+                    return fail(at, "listen takes an address");
+                }
+                let address = match address(plain(&arguments[0], at)?, None, true) {
+                    Some(address) => address,
+                    None => return fail(at, "listen takes PORT, IP:PORT or [IPV6]:PORT"),
+                };
+                let mut transport = Transport::Plain;
+                let mut default_server = false;
+                for option in &arguments[1..] {
+                    match option.0.as_slice() {
+                        b"ssl" if transport == Transport::Plain => transport = Transport::Tls,
+                        b"quic" if transport == Transport::Plain => transport = Transport::Quic,
+                        b"default_server" => default_server = true,
+                        b"reuseport" => {}
+                        _ => return fail(at, "unsupported listen option"),
+                    }
+                }
+                if listens.len() == 16 {
+                    return fail(at, "too many listen directives");
+                }
+                listens.push(Listen { address, transport, default_server, line: at });
+            }
+            b"server_name" => {
+                if block || arguments.is_empty() {
+                    return fail(at, "server_name takes names");
+                }
+                for argument in &arguments {
+                    let text = plain(argument, at)?;
+                    let name = if text.len() > 2 && text[0] == b'*' && text[1] == b'.' { &text[1..] } else { text };
+                    if name.is_empty() || !name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') {
+                        return fail(at, "server_name takes exact names and *.suffix wildcards");
+                    }
+                    names.push(text.to_ascii_lowercase());
+                }
+            }
+            b"http2" => once(&mut http2, switch(one(&arguments, block, at)?, at)?, at)?,
+            b"ssl_certificate" => once(&mut certificate, one(&arguments, block, at)?.to_vec(), at)?,
+            b"ssl_certificate_key" => once(&mut certificate_key, one(&arguments, block, at)?.to_vec(), at)?,
+            b"ssl_protocols" => {
+                if one(&arguments, block, at)? != b"TLSv1.3" {
+                    return fail(at, "only ssl_protocols TLSv1.3 is supported");
+                }
+                once(&mut protocols, (), at)?;
+            }
+            b"client_max_body_size" => match size(one(&arguments, block, at)?) {
+                Some(bytes) => once(&mut max_body, bytes, at)?,
+                None => return fail(at, "expected a size"),
+            },
+            b"client_header_timeout" => once(&mut header_timeout, a_time(one(&arguments, block, at)?, at)?, at)?,
+            b"client_body_timeout" => once(&mut body_timeout, a_time(one(&arguments, block, at)?, at)?, at)?,
+            b"send_timeout" => once(&mut send_timeout, a_time(one(&arguments, block, at)?, at)?, at)?,
+            b"keepalive_timeout" => once(&mut keepalive_timeout, a_time(one(&arguments, block, at)?, at)?, at)?,
+            b"keepalive_requests" => {
+                once(&mut keepalive_requests, in_range(one(&arguments, block, at)?, 1, 1_000_000_000, at)? as u32, at)?
+            }
+            b"access_log" => {
+                let target = one(&arguments, block, at)?;
+                once(&mut access_log, if target == b"off" { None } else { Some(target.to_vec()) }, at)?;
+            }
+            b"add_header" => {
+                if added.len() == 8 {
+                    return fail(at, "too many add_header directives");
+                }
+                added.push(header(&arguments, block, at, false)?);
+            }
+            b"location" => {
+                if !block || arguments.is_empty() || arguments.len() > 2 {
+                    return fail(at, "location takes a prefix, or '=' and a path, and a block");
+                }
+                let exact = arguments.len() == 2;
+                if exact && arguments[0].0 != b"=" {
+                    return fail(at, "only prefix and '=' locations are supported");
+                }
+                let path = plain(&arguments[arguments.len() - 1], at)?;
+                if path.is_empty() || path[0] != b'/' {
+                    return fail(at, "a location starts with '/'");
+                }
+                if locations.iter().any(|l| l.exact == exact && l.path == path) {
+                    return fail(at, "duplicate location");
+                }
+                if locations.len() == 64 {
+                    return fail(at, "too many locations");
+                }
+                let found = location(parser, path.to_vec(), exact, at)?;
+                locations.push(found);
+            }
+            _ => return fail(at, "unknown directive in server"),
+        }
+    }
+    if listens.is_empty() {
+        return fail(line, "a server needs a listen directive");
+    }
+    let secure = listens.iter().any(|l| l.transport != Transport::Plain);
+    if secure && (certificate.is_none() || certificate_key.is_none()) {
+        return fail(line, "ssl and quic listeners need ssl_certificate and ssl_certificate_key");
+    }
+    Ok(Server {
+        listens,
+        names,
+        locations,
+        added,
+        http2: http2.unwrap_or(false),
+        certificate,
+        certificate_key,
+        max_body: max_body.unwrap_or(1024 * 1024),
+        header_timeout_ms: header_timeout.unwrap_or(60_000),
+        body_timeout_ms: body_timeout.unwrap_or(60_000),
+        send_timeout_ms: send_timeout.unwrap_or(60_000),
+        keepalive_timeout_ms: keepalive_timeout.unwrap_or(75_000),
+        keepalive_requests: keepalive_requests.unwrap_or(1000),
+        access_log: access_log.unwrap_or(None),
+    })
+}
+
+fn upstream(parser: &mut Parser, name: Vec<u8>, line: usize) -> Result<Group, String> {
+    let mut backends: Vec<Backend> = Vec::new();
+    let mut least_conn = false;
+    let mut keepalive: Option<usize> = None;
+    while let Some((directive, at)) = parser.directive(false)? {
+        let (arguments, block) = parser.arguments()?;
+        match directive.as_slice() {
+            b"server" => {
+                if block || arguments.is_empty() {
+                    return fail(at, "server takes an address");
+                }
+                let address = match address(plain(&arguments[0], at)?, Some(80), false) {
+                    Some(address) => address,
+                    None => return fail(at, "a backend is IP:PORT or [IPV6]:PORT, with no name"),
+                };
+                let mut backend = Backend { address, weight: 1, max_fails: 1, fail_timeout_ms: 10_000, backup: false, down: false };
+                for option in &arguments[1..] {
+                    let text = option.0.as_slice();
+                    if text == b"backup" {
+                        backend.backup = true;
+                    } else if text == b"down" {
+                        backend.down = true;
+                    } else if text.starts_with(b"weight=") {
+                        backend.weight = in_range(&text[7..], 1, 255, at)? as u32;
+                    } else if text.starts_with(b"max_fails=") {
+                        backend.max_fails = in_range(&text[10..], 0, 1_000_000, at)? as u32;
+                    } else if text.starts_with(b"fail_timeout=") {
+                        backend.fail_timeout_ms = a_time(&text[13..], at)?;
+                    } else {
+                        return fail(at, "unsupported server option");
+                    }
+                }
+                if backends.len() == 64 {
+                    return fail(at, "too many servers in one upstream");
+                }
+                backends.push(backend);
+            }
+            b"least_conn" => {
+                if block || !arguments.is_empty() || least_conn {
+                    return fail(at, "least_conn takes no argument, once");
+                }
+                least_conn = true;
+            }
+            b"keepalive" => once(&mut keepalive, in_range(one(&arguments, block, at)?, 0, 1024, at)? as usize, at)?,
+            _ => return fail(at, "unknown directive in upstream"),
+        }
+    }
+    if backends.is_empty() {
+        return fail(line, "an upstream needs a server");
+    }
+    Ok(Group { name, line, backends, least_conn, keepalive: keepalive.unwrap_or(0) })
+}
+
+pub fn parse(source: &[u8]) -> Result<Config, String> {
+    let mut parser = Parser { tokens: tokens(source)?, at: 0 };
+    let mut workers: Option<usize> = None;
+    let mut connections: Option<usize> = None;
+    let mut shutdown: Option<u64> = None;
+    let mut groups: Vec<Group> = Vec::new();
+    let mut servers: Vec<Server> = Vec::new();
+    let mut seen_http = false;
+    while let Some((name, at)) = parser.directive(true)? {
+        let (arguments, block) = parser.arguments()?;
+        match name.as_slice() {
+            b"worker_processes" => {
+                let text = one(&arguments, block, at)?;
+                let count = if text == b"auto" { AUTO } else { in_range(text, 1, 64, at)? as usize };
+                once(&mut workers, count, at)?;
+            }
+            b"worker_shutdown_timeout" => once(&mut shutdown, a_time(one(&arguments, block, at)?, at)?, at)?,
+            b"events" => {
+                if !block || !arguments.is_empty() {
+                    return fail(at, "events takes a block");
+                }
+                while let Some((inner, inner_at)) = parser.directive(false)? {
+                    let (arguments, block) = parser.arguments()?;
+                    if inner.as_slice() != b"worker_connections" {
+                        return fail(inner_at, "unknown directive in events");
+                    }
+                    let count = in_range(one(&arguments, block, inner_at)?, 16, 65536, inner_at)? as usize;
+                    once(&mut connections, count, inner_at)?;
+                }
+            }
+            b"http" => {
+                if !block || !arguments.is_empty() || seen_http {
+                    return fail(at, "http takes a block, once");
+                }
+                seen_http = true;
+                while let Some((inner, inner_at)) = parser.directive(false)? {
+                    let (arguments, block) = parser.arguments()?;
+                    match inner.as_slice() {
+                        b"upstream" => {
+                            if !block || arguments.len() != 1 {
+                                return fail(inner_at, "upstream takes a name and a block");
+                            }
+                            let name = plain(&arguments[0], inner_at)?;
+                            if !name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') {
+                                return fail(inner_at, "invalid upstream name");
+                            }
+                            if groups.iter().any(|g| g.name == name) {
+                                return fail(inner_at, "duplicate upstream");
+                            }
+                            if groups.len() == 64 {
+                                return fail(inner_at, "too many upstreams");
+                            }
+                            let group = upstream(&mut parser, name.to_vec(), inner_at)?;
+                            groups.push(group);
+                        }
+                        b"server" => {
+                            if !block || !arguments.is_empty() {
+                                return fail(inner_at, "server takes a block");
+                            }
+                            let found = server(&mut parser, inner_at)?;
+                            servers.push(found);
+                        }
+                        _ => return fail(inner_at, "unknown directive in http"),
+                    }
+                }
+            }
+            _ => return fail(at, "unknown directive"),
+        }
+    }
+    if servers.is_empty() {
+        return fail(parser.line(), "no server is configured");
+    }
+
+    // Resolve each proxy_pass to a group. A literal address is a group of one.
+    for server in servers.iter_mut() {
+        for location in server.locations.iter_mut() {
+            if location.status != 0 {
+                continue;
+            }
+            let found = groups.iter().position(|g| g.name == location.upstream);
+            location.group = match found {
+                Some(index) => index,
+                None => match address(&location.upstream, Some(80), false) {
+                    Some(address) => {
+                        if groups.len() == 128 {
+                            return fail(location.line, "too many backends named by address");
+                        }
+                        let backend = Backend { address, weight: 1, max_fails: 1, fail_timeout_ms: 10_000, backup: false, down: false };
+                        groups.push(Group {
+                            name: location.upstream.clone(),
+                            line: location.line,
+                            backends: vec![backend],
+                            least_conn: false,
+                            keepalive: 0,
+                        });
+                        groups.len() - 1
+                    }
+                    None => return fail(location.line, "proxy_pass names no upstream and is not an address"),
+                },
+            };
+        }
+        // A location's own add_header directives replace the server's.
+        for location in server.locations.iter_mut() {
+            if location.added.is_empty() {
+                for set in &server.added {
+                    location.added.push(Set { name: set.name.clone(), text: set.text.clone(), variable: set.variable });
+                }
+            }
+        }
+    }
+
+    // Group the servers by the sockets they listen on.
+    let mut listeners: Vec<Listener> = Vec::new();
+    for (index, server) in servers.iter().enumerate() {
+        for listen in &server.listens {
+            let found = listeners.iter().position(|l| l.transport == listen.transport && l.address.same(&listen.address));
+            let slot = match found {
+                Some(slot) => slot,
+                None => {
+                    listeners.push(Listener { address: listen.address, transport: listen.transport, servers: Vec::new() });
+                    listeners.len() - 1
+                }
+            };
+            if listeners[slot].servers.contains(&index) {
+                return fail(listen.line, "duplicate listen");
+            }
+            if listen.default_server {
+                let first = listeners[slot].servers.first().copied();
+                if let Some(first) = first {
+                    let taken = servers[first]
+                        .listens
+                        .iter()
+                        .any(|l| l.default_server && l.transport == listen.transport && l.address.same(&listen.address));
+                    if taken {
+                        return fail(listen.line, "duplicate default_server");
+                    }
+                }
+                listeners[slot].servers.insert(0, index);
+            } else {
+                listeners[slot].servers.push(index);
+            }
+        }
+    }
+    Ok(Config {
+        workers: workers.unwrap_or(1),
+        connections: connections.unwrap_or(512),
+        shutdown_timeout_ms: shutdown.unwrap_or(30_000),
+        groups,
+        servers,
+        listeners,
+    })
+}

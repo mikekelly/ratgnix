@@ -1,0 +1,1689 @@
+//! One worker: an epoll loop over its own listeners, connection slots,
+//! buffers and timers. Workers share only the backends' counters.
+//!
+//! An exchange pairs a client slot with a backend slot. Each has an input
+//! buffer for what its socket sent and an output buffer for what is waiting
+//! to be written to it. `pump` moves bytes as far as they will go in both
+//! directions and returns. Nothing blocks, and nothing is allocated after
+//! `Worker::new`.
+#![dialect(Rust)]
+
+use crate::balance::{self, Health, Tier};
+use crate::config::{Config, Server, Transport};
+use crate::sys::{self, Address};
+use http::body::{self, Decoder};
+use http::emit::{self, Values, Writer};
+use http::head::{self, MAX_HEAD};
+use http::request::{self, Request};
+use http::response::{self, Response};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The size of every buffer. A head must fit in one with room to spare for
+/// the fields the proxy adds.
+const BUFFER: usize = 32768;
+/// The least free space worth moving payload into.
+const ROOM: usize = 64;
+const NONE: u32 = u32::MAX;
+const NEVER: u64 = u64::MAX;
+
+const FREE: u8 = 0;
+const CLIENT: u8 = 1;
+const BACKEND: u8 = 2;
+
+// A client's states.
+const HEAD: u8 = 0;
+const EXCHANGE: u8 = 1;
+const FLUSH: u8 = 2;
+const LINGER: u8 = 3;
+// A backend's states.
+const CONNECTING: u8 = 4;
+const ACTIVE: u8 = 5;
+const IDLE: u8 = 6;
+
+// What an exchange is waiting for, which decides what a timeout means.
+const ON_BACKEND: u8 = 0;
+const ON_CONNECT: u8 = 1;
+const ON_CLIENT_BODY: u8 = 2;
+const ON_CLIENT_SEND: u8 = 3;
+
+const LISTENER_TOKEN: u64 = 1 << 63;
+const GENERATION: u64 = 0x7fff_ffff;
+const SWEEP_MS: u64 = 250;
+const LINGER_MS: u64 = 2000;
+const IDLE_BACKEND_MS: u64 = 60_000;
+/// Interim responses a backend may send before the final one.
+const MAX_INTERIMS: u8 = 8;
+
+pub struct Shared {
+    pub config: Config,
+    /// One counter set per backend, by group.
+    pub health: Vec<Vec<Health>>,
+    pub stopping: AtomicBool,
+}
+
+struct Buf {
+    mem: Vec<u8>,
+    start: usize,
+    end: usize,
+}
+
+impl Buf {
+    fn empty() -> Buf {
+        Buf { mem: Vec::new(), start: 0, end: 0 }
+    }
+
+    fn attached(&self) -> bool {
+        self.mem.len() != 0
+    }
+
+    fn len(&self) -> usize {
+        self.end - self.start
+    }
+
+    fn space(&self) -> usize {
+        self.mem.len() - self.end
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.start += count;
+        if self.start == self.end {
+            self.start = 0;
+            self.end = 0;
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.start > 0 {
+            self.mem.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
+            self.start = 0;
+        }
+    }
+
+    fn put(&mut self, bytes: &[u8]) {
+        let end = self.end + bytes.len();
+        self.mem[self.end..end].copy_from_slice(bytes);
+        self.end = end;
+    }
+}
+
+struct Conn {
+    kind: u8,
+    state: u8,
+    generation: u32,
+    fd: u32,
+    readable: bool,
+    writable: bool,
+    eof: bool,
+    /// The peer closed or the socket failed, so a read will not block.
+    hup: bool,
+    /// A read failed, so what was read may be cut short.
+    failed: bool,
+    queued: bool,
+    /// The other slot of the exchange, or `NONE`.
+    peer: u32,
+    deadline: u64,
+    input: Buf,
+    output: Buf,
+
+    // A client.
+    listener: u16,
+    remote: [u8; 40],
+    remote_len: u8,
+    requests: u32,
+    /// Whether any byte of the next request's head has come.
+    head_started: bool,
+    /// Where the search for the head's end resumes.
+    scanned: usize,
+    /// The first byte of the request that hasn't been moved to the backend.
+    cursor: usize,
+    /// While `retained`, the head is `input[..head_len]` and the body bytes
+    /// moved so far follow it, so the request can be sent again.
+    head_len: usize,
+    retained: bool,
+    server: u16,
+    location: u16,
+    close_after: bool,
+    minor: u8,
+    to_head: bool,
+    idempotent: bool,
+    request_body: Decoder,
+    request_done: bool,
+    response_head: bool,
+    response_body: Decoder,
+    response_done: bool,
+    chunk_out: bool,
+    reusable: bool,
+    waiting: u8,
+    tried: u64,
+    attempts: u32,
+    /// Whether the last backend failure was a timeout.
+    timed_out: bool,
+    /// Interim responses the backend has sent for this request.
+    interims: u8,
+
+    // A backend.
+    group: u16,
+    backend: u16,
+    reused: bool,
+    /// Bytes written to this backend for the current exchange.
+    sent: u64,
+    /// Whether the current exchange is counted in the backend's `active`.
+    counted: bool,
+}
+
+impl Conn {
+    fn new() -> Conn {
+        Conn {
+            kind: FREE,
+            state: HEAD,
+            generation: 0,
+            fd: 0,
+            readable: false,
+            writable: false,
+            eof: false,
+            hup: false,
+            failed: false,
+            queued: false,
+            peer: NONE,
+            deadline: NEVER,
+            input: Buf::empty(),
+            output: Buf::empty(),
+            listener: 0,
+            remote: [0u8; 40],
+            remote_len: 0,
+            requests: 0,
+            head_started: false,
+            scanned: 0,
+            cursor: 0,
+            head_len: 0,
+            retained: false,
+            server: 0,
+            location: 0,
+            close_after: false,
+            minor: 1,
+            to_head: false,
+            idempotent: false,
+            request_body: Decoder::new(response::NO_BODY, 0),
+            request_done: false,
+            response_head: false,
+            response_body: Decoder::new(response::NO_BODY, 0),
+            response_done: false,
+            chunk_out: false,
+            reusable: false,
+            waiting: ON_BACKEND,
+            tried: 0,
+            attempts: 0,
+            timed_out: false,
+            interims: 0,
+            group: 0,
+            backend: 0,
+            reused: false,
+            sent: 0,
+            counted: false,
+        }
+    }
+}
+
+/// What a worker keeps for one group: the round-robin position and the idle
+/// connections to each backend.
+struct Pool {
+    tier: Tier,
+    current: Vec<i64>,
+    idle: Vec<Vec<u32>>,
+    idle_count: usize,
+}
+
+pub struct Worker {
+    poller: u32,
+    listeners: Vec<u32>,
+    accepting: bool,
+    stopping: bool,
+    stop_deadline: u64,
+    now: u64,
+    next_sweep: u64,
+    conns: Vec<Conn>,
+    free: Vec<u32>,
+    clients: usize,
+    buffers: Vec<Vec<u8>>,
+    /// Slots with work to do, each listed once: `queued` says which.
+    ready: Vec<u32>,
+    /// The slots being stepped in this pass.
+    current: Vec<u32>,
+    paused: bool,
+    pools: Vec<Pool>,
+    request: Request,
+    response: Response,
+    path: Vec<u8>,
+    date: [u8; 29],
+    date_second: u64,
+}
+
+fn remote_text(address: &Address, out: &mut [u8; 40]) -> u8 {
+    let mut buffer = [0u8; 80];
+    let mut writer = Writer::new(&mut buffer, 0);
+    if address.is_v6 {
+        let mut group = 0;
+        while group < 8 {
+            if group > 0 {
+                writer.byte(b':');
+            }
+            let value = ((address.v6[8 + 2 * group] as u64) << 8) | address.v6[9 + 2 * group] as u64;
+            writer.hex(value);
+            group += 1;
+        }
+    } else {
+        let mut part = 0;
+        while part < 4 {
+            if part > 0 {
+                writer.byte(b'.');
+            }
+            writer.decimal(address.v4[4 + part] as u64);
+            part += 1;
+        }
+    }
+    let length = if writer.length < 40 { writer.length } else { 39 };
+    let mut i = 0;
+    while i < length {
+        out[i] = buffer[i];
+        i += 1;
+    }
+    length as u8
+}
+
+/// The server for a request on a listener: the first whose names match the
+/// host, and otherwise the listener's default.
+fn select_server(config: &Config, listener: usize, authority: &[u8]) -> usize {
+    let servers = &config.listeners[listener].servers;
+    // Drop the port.
+    let mut end = authority.len();
+    if end > 0 && authority[0] == b'[' {
+        let mut i = 0;
+        while i < end && authority[i] != b']' {
+            i += 1;
+        }
+        if i < end {
+            end = i + 1;
+        }
+    } else {
+        let mut i = 0;
+        while i < end && authority[i] != b':' {
+            i += 1;
+        }
+        end = i;
+    }
+    let host = &authority[..end];
+    let mut s = 0;
+    while s < servers.len() {
+        let names = &config.servers[servers[s]].names;
+        let mut n = 0;
+        while n < names.len() {
+            let name = &names[n];
+            if name.len() > 2 && name[0] == b'*' {
+                let suffix = &name[1..];
+                if host.len() > suffix.len() && http::chars::same(&host[host.len() - suffix.len()..], suffix) {
+                    return servers[s];
+                }
+            } else if http::chars::same(host, name) {
+                return servers[s];
+            }
+            n += 1;
+        }
+        s += 1;
+    }
+    servers[0]
+}
+
+/// The location for a normalized path: an exact match, and otherwise the
+/// longest prefix.
+fn select_location(server: &Server, path: &[u8]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut best_len = 0usize;
+    let mut i = 0;
+    while i < server.locations.len() {
+        let location = &server.locations[i];
+        let prefix = &location.path;
+        if location.exact {
+            if prefix.len() == path.len() && starts_with(path, prefix) {
+                return Some(i);
+            }
+        } else if starts_with(path, prefix) && (best.is_none() || prefix.len() > best_len) {
+            best = Some(i);
+            best_len = prefix.len();
+        }
+        i += 1;
+    }
+    best
+}
+
+fn starts_with(text: &[u8], prefix: &[u8]) -> bool {
+    if prefix.len() > text.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if text[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Moves a body from `source[*cursor..]` into `out`, in the framing the
+/// receiver was promised. Returns the decoder's state.
+fn transfer(source: &[u8], cursor: &mut usize, out: &mut Buf, decoder: &mut Decoder, chunked: bool) -> u8 {
+    loop {
+        if out.space() < ROOM {
+            out.compact();
+            if out.space() < ROOM {
+                return body::MORE;
+            }
+        }
+        // Leave room for a chunk's size line, its CRLF and the last chunk.
+        let limit = out.space() - 32;
+        let run = decoder.next(&source[*cursor..], limit);
+        *cursor += run.framing;
+        if run.data > 0 {
+            if chunked {
+                let end = out.end;
+                let mut writer = Writer::new(&mut out.mem, end);
+                writer.hex(run.data as u64);
+                writer.put(b"\r\n");
+                out.end = writer.length;
+            }
+            out.put(&source[*cursor..*cursor + run.data]);
+            *cursor += run.data;
+            if chunked {
+                out.put(b"\r\n");
+            }
+        }
+        if run.state == body::DONE {
+            if chunked {
+                out.put(b"0\r\n\r\n");
+            }
+            return body::DONE;
+        }
+        if run.state == body::BAD {
+            return body::BAD;
+        }
+        if run.framing + run.data == 0 {
+            return body::MORE;
+        }
+    }
+}
+
+impl Worker {
+    pub fn new(shared: &Shared, listeners: Vec<u32>) -> Option<Worker> {
+        let poller = sys::poller();
+        if poller < 0 {
+            return None;
+        }
+        let slots = shared.config.connections;
+        let mut conns = Vec::with_capacity(slots);
+        let mut free = Vec::with_capacity(slots);
+        let mut buffers = Vec::with_capacity(2 * slots);
+        let mut i = 0;
+        while i < slots {
+            conns.push(Conn::new());
+            free.push((slots - 1 - i) as u32);
+            buffers.push(vec![0u8; BUFFER]);
+            buffers.push(vec![0u8; BUFFER]);
+            i += 1;
+        }
+        let mut pools = Vec::with_capacity(shared.config.groups.len());
+        for group in &shared.config.groups {
+            let mut weights = Vec::with_capacity(group.backends.len());
+            let mut idle = Vec::with_capacity(group.backends.len());
+            let mut primary = 0u64;
+            let mut backup = 0u64;
+            for (index, backend) in group.backends.iter().enumerate() {
+                weights.push(backend.weight);
+                idle.push(Vec::with_capacity(group.keepalive));
+                if !backend.down {
+                    if backend.backup {
+                        backup |= 1u64 << index;
+                    } else {
+                        primary |= 1u64 << index;
+                    }
+                }
+            }
+            pools.push(Pool {
+                tier: Tier { weights, primary, backup, least_conn: group.least_conn },
+                current: vec![0i64; group.backends.len()],
+                idle,
+                idle_count: 0,
+            });
+        }
+        let now = sys::now_ms();
+        let mut worker = Worker {
+            poller: poller as u32,
+            listeners,
+            accepting: false,
+            stopping: false,
+            stop_deadline: NEVER,
+            now,
+            next_sweep: now + SWEEP_MS,
+            conns,
+            free,
+            clients: 0,
+            buffers,
+            ready: Vec::with_capacity(slots),
+            current: Vec::with_capacity(slots),
+            paused: false,
+            pools,
+            request: Request::new(),
+            response: Response::new(),
+            path: vec![0u8; request::MAX_TARGET + 1],
+            date: [0u8; 29],
+            date_second: NEVER,
+        };
+        worker.accept_more(true);
+        Some(worker)
+    }
+
+    /// Starts or stops watching the listeners. A full worker stops, so that
+    /// new connections wait in the kernel's backlog.
+    fn accept_more(&mut self, on: bool) {
+        if on == self.accepting {
+            return;
+        }
+        let mut i = 0;
+        while i < self.listeners.len() {
+            if on {
+                let _ = sys::watch_level(self.poller, self.listeners[i], LISTENER_TOKEN | i as u64);
+            } else {
+                let _ = sys::unwatch(self.poller, self.listeners[i]);
+            }
+            i += 1;
+        }
+        self.accepting = on;
+    }
+
+    pub fn run(&mut self, shared: &Shared) {
+        let mut events = [0u8; 3072];
+        loop {
+            let timeout = if self.ready.is_empty() { 100 } else { 0 };
+            let count = sys::wait(self.poller, &mut events, timeout);
+            self.now = sys::now_ms();
+            let mut i = 0;
+            while (i as isize) < count {
+                let token = sys::event_token(&events, i);
+                let mask = sys::event_mask(&events, i);
+                i += 1;
+                if token & LISTENER_TOKEN != 0 {
+                    self.accept(shared, (token & 0xffff) as usize);
+                    continue;
+                }
+                let index = (token & 0xffff_ffff) as usize;
+                if index >= self.conns.len() || self.conns[index].kind == FREE {
+                    continue;
+                }
+                if self.conns[index].generation != ((token >> 32) & GENERATION) as u32 {
+                    continue;
+                }
+                let conn = &mut self.conns[index];
+                if mask & (sys::PEER_CLOSED | sys::HUNG_UP | sys::FAILED) != 0 {
+                    conn.hup = true;
+                }
+                if mask & (sys::READABLE | sys::PEER_CLOSED | sys::HUNG_UP | sys::FAILED) != 0 {
+                    conn.readable = true;
+                }
+                if mask & (sys::WRITABLE | sys::HUNG_UP | sys::FAILED) != 0 {
+                    conn.writable = true;
+                }
+                self.enqueue(index);
+            }
+            // Each queued slot gets one bounded step, in turn. A slot that
+            // wants another goes on the other queue, for the next pass.
+            std::mem::swap(&mut self.ready, &mut self.current);
+            let mut at = 0;
+            while at < self.current.len() {
+                let index = self.current[at] as usize;
+                at += 1;
+                self.conns[index].queued = false;
+                self.step(shared, index);
+            }
+            self.current.clear();
+
+            if self.now >= self.next_sweep {
+                self.sweep(shared);
+                self.next_sweep = self.now + SWEEP_MS;
+            }
+            if !self.stopping && shared.stopping.load(Ordering::Relaxed) {
+                self.begin_stop(shared);
+            }
+            if self.stopping && (self.clients == 0 || self.now >= self.stop_deadline) {
+                return;
+            }
+        }
+    }
+
+    /// Whether another client fits: half the slots are for clients, so each
+    /// has one left for its backend.
+    fn has_room(&self) -> bool {
+        self.free.len() >= 2 && 2 * self.clients + 2 <= self.conns.len()
+    }
+
+    fn enqueue(&mut self, index: usize) {
+        if !self.conns[index].queued {
+            self.conns[index].queued = true;
+            self.ready.push(index as u32);
+        }
+    }
+
+    fn begin_stop(&mut self, shared: &Shared) {
+        self.stopping = true;
+        self.stop_deadline = self.now + shared.config.shutdown_timeout_ms;
+        self.accept_more(false);
+        let mut i = 0;
+        while i < self.listeners.len() {
+            sys::close(self.listeners[i]);
+            i += 1;
+        }
+        self.listeners.clear();
+        i = 0;
+        while i < self.conns.len() {
+            let conn = &self.conns[i];
+            if conn.kind == CLIENT && conn.state == HEAD && conn.input.len() == 0 {
+                self.close(i);
+            } else if conn.kind == BACKEND && conn.state == IDLE {
+                self.drop_idle(i);
+            }
+            i += 1;
+        }
+    }
+
+    fn accept(&mut self, shared: &Shared, listener: usize) {
+        if listener >= self.listeners.len() {
+            return;
+        }
+        let mut count = 0;
+        while count < 64 {
+            count += 1;
+            if !self.has_room() {
+                self.accept_more(false);
+                return;
+            }
+            let mut peer = Address::v4([0, 0, 0, 0], 0);
+            let made = sys::accept(self.listeners[listener], &mut peer);
+            if made == sys::EAGAIN {
+                return;
+            }
+            if made == sys::EINTR || made == sys::ECONNABORTED {
+                continue;
+            }
+            if made < 0 {
+                // Out of descriptors or memory. Asking again at once would
+                // spin, so wait for the next sweep or the next close.
+                self.accept_more(false);
+                self.paused = true;
+                return;
+            }
+            let index = self.free.pop().unwrap_or(0) as usize;
+            let generation = self.conns[index].generation;
+            let mut conn = Conn::new();
+            // A slot may be reused while its last turn is still queued.
+            conn.queued = self.conns[index].queued;
+            conn.kind = CLIENT;
+            conn.generation = generation;
+            conn.fd = made as u32;
+            conn.listener = listener as u16;
+            conn.remote_len = remote_text(&peer, &mut conn.remote);
+            conn.readable = true;
+            conn.writable = true;
+            let server = shared.config.listeners[listener].servers[0];
+            conn.deadline = self.now + shared.config.servers[server].header_timeout_ms;
+            self.conns[index] = conn;
+            self.clients += 1;
+            let token = ((generation as u64) << 32) | index as u64;
+            if sys::watch(self.poller, made as u32, token) < 0 {
+                self.close(index);
+                continue;
+            }
+            self.enqueue(index);
+        }
+    }
+
+    fn attach(&mut self, index: usize) {
+        if !self.conns[index].input.attached() {
+            if let Some(mem) = self.buffers.pop() {
+                self.conns[index].input = Buf { mem, start: 0, end: 0 };
+            }
+        }
+        if !self.conns[index].output.attached() {
+            if let Some(mem) = self.buffers.pop() {
+                self.conns[index].output = Buf { mem, start: 0, end: 0 };
+            }
+        }
+    }
+
+    fn detach(&mut self, index: usize) {
+        let conn = &mut self.conns[index];
+        if conn.input.attached() {
+            let buffer = std::mem::replace(&mut conn.input, Buf::empty());
+            self.buffers.push(buffer.mem);
+        }
+        let conn = &mut self.conns[index];
+        if conn.output.attached() {
+            let buffer = std::mem::replace(&mut conn.output, Buf::empty());
+            self.buffers.push(buffer.mem);
+        }
+    }
+
+    /// Closes a slot's socket and frees the slot. The caller has already
+    /// unlinked it from its peer.
+    fn close(&mut self, index: usize) {
+        if self.conns[index].kind == FREE {
+            return;
+        }
+        if self.conns[index].kind == CLIENT {
+            self.clients -= 1;
+        }
+        sys::close(self.conns[index].fd);
+        self.detach(index);
+        let conn = &mut self.conns[index];
+        conn.kind = FREE;
+        conn.peer = NONE;
+        conn.deadline = NEVER;
+        conn.generation = ((conn.generation as u64 + 1) & GENERATION) as u32;
+        self.free.push(index as u32);
+        if !self.stopping && !self.accepting && self.has_room() {
+            self.paused = false;
+            self.accept_more(true);
+        }
+    }
+
+    /// Reads into a slot's input. Returns 1 for bytes, 0 for none, and -1
+    /// for an error. An orderly close sets `eof`.
+    fn fill(&mut self, index: usize) -> i8 {
+        let conn = &mut self.conns[index];
+        if !conn.readable || conn.eof {
+            return 0;
+        }
+        if conn.input.space() == 0 {
+            return 0;
+        }
+        let end = conn.input.end;
+        let got = sys::read(conn.fd, &mut conn.input.mem[end..]);
+        if got > 0 {
+            conn.input.end += got as usize;
+            if conn.input.space() > 0 {
+                // A short read drains a stream, unless its end is waiting.
+                conn.readable = conn.hup;
+            }
+            return 1;
+        }
+        if got == 0 {
+            conn.eof = true;
+            return 1;
+        }
+        conn.readable = false;
+        if got == sys::EAGAIN || got == sys::EINTR {
+            return 0;
+        }
+        conn.eof = true;
+        conn.failed = true;
+        -1
+    }
+
+    /// Writes a slot's output. Returns 1 for bytes, 0 for none and -1 for an
+    /// error.
+    fn flush(&mut self, index: usize) -> i8 {
+        let conn = &mut self.conns[index];
+        if conn.output.len() == 0 || !conn.writable {
+            return 0;
+        }
+        let wrote = sys::write(conn.fd, &conn.output.mem[conn.output.start..conn.output.end]);
+        if wrote > 0 {
+            conn.sent += wrote as u64;
+            if (wrote as usize) < conn.output.len() {
+                conn.writable = false;
+            }
+            conn.output.consume(wrote as usize);
+            return 1;
+        }
+        conn.writable = false;
+        if wrote == sys::EAGAIN || wrote == sys::EINTR || wrote == 0 {
+            return 0;
+        }
+        -1
+    }
+
+    fn step(&mut self, shared: &Shared, index: usize) {
+        match self.conns[index].kind {
+            CLIENT => self.client_step(shared, index),
+            BACKEND => {
+                if self.conns[index].state == IDLE {
+                    // An idle backend has nothing to say. Any event ends it.
+                    self.drop_idle(index);
+                } else {
+                    let client = self.conns[index].peer;
+                    if client != NONE {
+                        self.client_step(shared, client as usize);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn client_step(&mut self, shared: &Shared, c: usize) {
+        match self.conns[c].state {
+            HEAD => self.read_head(shared, c),
+            EXCHANGE => self.pump(shared, c),
+            FLUSH => self.flush_client(shared, c),
+            LINGER => self.linger(c),
+            _ => {}
+        }
+    }
+
+    fn read_head(&mut self, shared: &Shared, c: usize) {
+        self.attach(c);
+        let filled = self.fill(c);
+        if filled < 0 {
+            self.close(c);
+            return;
+        }
+        // An empty line before a request line is ignored.
+        loop {
+            let input = &mut self.conns[c].input;
+            if input.len() >= 2 && input.mem[input.start] == b'\r' && input.mem[input.start + 1] == b'\n' {
+                input.consume(2);
+                self.conns[c].scanned = 0;
+            } else {
+                break;
+            }
+        }
+        let conn = &mut self.conns[c];
+        if conn.input.len() == 0 {
+            if conn.eof {
+                self.close(c);
+            } else {
+                // Nothing of a request yet: an idle connection holds no buffer.
+                self.detach(c);
+            }
+            return;
+        }
+        if conn.input.start > 0 {
+            conn.input.compact();
+            conn.scanned = 0;
+        }
+        if !conn.head_started {
+            // The whole head is due within one timeout of its first byte,
+            // however slowly the rest arrives.
+            conn.head_started = true;
+            let server = shared.config.listeners[conn.listener as usize].servers[0];
+            conn.deadline = self.now + shared.config.servers[server].header_timeout_ms;
+        }
+        let found = head::find_end(&conn.input.mem[..conn.input.end], conn.scanned);
+        match found {
+            Some(end) if end <= MAX_HEAD => self.begin(shared, c, end),
+            Some(_) => self.refuse(shared, c, 431),
+            None => {
+                let length = conn.input.end;
+                if head::bare_lf(&conn.input.mem[..length], conn.scanned) {
+                    self.refuse(shared, c, 400);
+                } else if length >= MAX_HEAD {
+                    self.refuse(shared, c, 431);
+                } else if conn.eof {
+                    self.close(c);
+                } else {
+                    conn.scanned = if length > 3 { length - 3 } else { 0 };
+                    if conn.readable {
+                        self.enqueue(c);
+                    }
+                }
+            }
+        }
+    }
+
+    fn today(&mut self) {
+        let seconds = sys::unix_seconds();
+        if seconds != self.date_second {
+            self.date_second = seconds;
+            emit::date(seconds, &mut self.date);
+        }
+    }
+
+    /// Answers with a response of the proxy's own and then closes. Used when
+    /// the request can't be trusted to have ended where it seems to.
+    fn refuse(&mut self, shared: &Shared, c: usize, status: u16) {
+        self.local(shared, c, status, usize::MAX, true);
+    }
+
+    /// Queues a local response. `location` supplies the text and the added
+    /// headers of a `return`, or is `usize::MAX`.
+    fn local(&mut self, shared: &Shared, c: usize, status: u16, location: usize, close: bool) {
+        self.today();
+        self.attach(c);
+        let conn = &mut self.conns[c];
+        let server = &shared.config.servers[conn.server as usize];
+        let close_after = close || conn.close_after || self.stopping;
+        conn.close_after = close_after;
+        let end = conn.output.end;
+        let mut writer = Writer::new(&mut conn.output.mem, end);
+        if location != usize::MAX {
+            let found = &server.locations[location];
+            let text = match &found.text {
+                Some(text) => Some(text.as_slice()),
+                None => None,
+            };
+            emit::local(&mut writer, status, text, &self.date, &found.added, close_after, !conn.to_head);
+        } else {
+            emit::local(&mut writer, status, None, &self.date, &[], close_after, !conn.to_head);
+        }
+        conn.output.end = writer.length;
+        conn.state = FLUSH;
+        conn.deadline = self.now + server.send_timeout_ms;
+        self.flush_client(shared, c);
+    }
+
+    /// Starts an exchange for the head in `input[..end]`.
+    fn begin(&mut self, shared: &Shared, c: usize, end: usize) {
+        let listener = self.conns[c].listener as usize;
+        let status = {
+            let conn = &self.conns[c];
+            request::parse(&conn.input.mem[..end], &mut self.request)
+        };
+        let conn = &mut self.conns[c];
+        conn.to_head = false;
+        conn.close_after = false;
+        conn.server = shared.config.listeners[listener].servers[0] as u16;
+        if status != 0 {
+            self.refuse(shared, c, status);
+            return;
+        }
+        let request = &self.request;
+        let head = &conn.input.mem[..end];
+        let server_index = select_server(&shared.config, listener, request.authority.of(head));
+        let server = &shared.config.servers[server_index];
+        conn.server = server_index as u16;
+        conn.minor = request.minor;
+        conn.to_head = request.method_id == request::M_HEAD;
+        conn.idempotent = !request.has_body()
+            && (request.method_id == request::M_GET
+                || request.method_id == request::M_HEAD
+                || request.method_id == request::M_OPTIONS
+                || request.method_id == request::M_PUT
+                || request.method_id == request::M_DELETE);
+        conn.close_after = request.close || conn.requests + 1 >= server.keepalive_requests || self.stopping;
+
+        let path = &head[request.target.start as usize..request.path_end as usize];
+        let location = match request::normalize(path, &mut self.path) {
+            Some(length) => select_location(server, &self.path[..length]),
+            None => {
+                self.refuse(shared, c, 400);
+                return;
+            }
+        };
+        let location = match location {
+            Some(location) => location,
+            None => {
+                // The body, if any, is unread, so the connection can't go on.
+                let close = self.request.has_body();
+                self.consume_head(c, end);
+                self.local(shared, c, 404, usize::MAX, close);
+                return;
+            }
+        };
+        let found = &server.locations[location];
+        if found.status != 0 {
+            let close = self.request.has_body();
+            self.consume_head(c, end);
+            self.local(shared, c, found.status, location, close);
+            return;
+        }
+        if server.max_body != 0 && request.has_length && request.length > server.max_body {
+            self.refuse(shared, c, 413);
+            return;
+        }
+
+        let framing = response::request_body(request.has_length, request.chunked);
+        let expects = request.expect_continue && framing != response::NO_BODY;
+        conn.location = location as u16;
+        conn.head_len = end;
+        conn.cursor = end;
+        conn.retained = true;
+        conn.request_body = Decoder::new(framing, request.length);
+        conn.request_done = conn.request_body.ended();
+        conn.response_head = false;
+        conn.response_done = false;
+        conn.chunk_out = false;
+        conn.reusable = false;
+        conn.tried = 0;
+        conn.attempts = 0;
+        conn.timed_out = false;
+        conn.group = found.group as u16;
+        conn.state = EXCHANGE;
+        if expects {
+            self.attach(c);
+            self.conns[c].output.put(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        self.connect(shared, c);
+        if self.conns[c].kind == CLIENT && self.conns[c].state == EXCHANGE {
+            self.pump(shared, c);
+        }
+    }
+
+    /// Drops a head that will be answered locally.
+    fn consume_head(&mut self, c: usize, end: usize) {
+        let conn = &mut self.conns[c];
+        conn.input.consume(end);
+        conn.scanned = 0;
+    }
+
+    /// Finds a backend for the client's request and writes the request head
+    /// to it. Ends the exchange with a local response if none can be had.
+    fn connect(&mut self, shared: &Shared, c: usize) {
+        let group_index = self.conns[c].group as usize;
+        let group = &shared.config.groups[group_index];
+        let location_index = self.conns[c].location as usize;
+        let server_index = self.conns[c].server as usize;
+        let location = &shared.config.servers[server_index].locations[location_index];
+        let limit = if !location.next_upstream {
+            1
+        } else if location.tries == 0 {
+            group.backends.len() as u32
+        } else {
+            location.tries
+        };
+        loop {
+            if self.conns[c].attempts >= limit {
+                let status = if self.conns[c].timed_out { 504 } else { 502 };
+                self.fail_exchange(shared, c, status);
+                return;
+            }
+            let tried = self.conns[c].tried;
+            let pool = &mut self.pools[group_index];
+            let chosen = balance::pick(&pool.tier, &shared.health[group_index], &mut pool.current, tried, self.now);
+            let chosen = match chosen {
+                Some(chosen) => chosen,
+                None => {
+                    let status = if self.conns[c].timed_out { 504 } else { 502 };
+                    self.fail_exchange(shared, c, status);
+                    return;
+                }
+            };
+            self.conns[c].tried |= 1u64 << chosen;
+            self.conns[c].attempts += 1;
+
+            // Prefer an idle connection to the chosen backend.
+            let mut b = NONE;
+            let mut reused = false;
+            while let Some(candidate) = self.pools[group_index].idle[chosen].pop() {
+                self.pools[group_index].idle_count -= 1;
+                let index = candidate as usize;
+                if self.conns[index].readable || self.conns[index].eof {
+                    // It closed, or said something, while idle.
+                    self.close(index);
+                    continue;
+                }
+                b = candidate;
+                reused = true;
+                break;
+            }
+            if b == NONE {
+                if self.free.is_empty() && !self.evict_idle() {
+                    self.fail_exchange(shared, c, 503);
+                    return;
+                }
+                let mut pending = false;
+                let made = sys::connect(&group.backends[chosen].address, &mut pending);
+                if made < 0 && sys::is_local_shortage(made) {
+                    // Out of descriptors, memory or ports: not the backend's
+                    // doing, and no other backend would fare better.
+                    self.fail_exchange(shared, c, 503);
+                    return;
+                }
+                if made < 0 {
+                    let backend = &group.backends[chosen];
+                    shared.health[group_index][chosen].failed(self.now, backend.max_fails, backend.fail_timeout_ms);
+                    continue;
+                }
+                let index = self.free.pop().unwrap_or(0) as usize;
+                let generation = self.conns[index].generation;
+                let mut conn = Conn::new();
+                conn.queued = self.conns[index].queued;
+                conn.kind = BACKEND;
+                conn.generation = generation;
+                conn.fd = made as u32;
+                conn.state = if pending { CONNECTING } else { ACTIVE };
+                conn.writable = !pending;
+                self.conns[index] = conn;
+                let token = ((generation as u64) << 32) | index as u64;
+                if sys::watch(self.poller, made as u32, token) < 0 {
+                    self.close(index);
+                    continue;
+                }
+                b = index as u32;
+            }
+            let b = b as usize;
+            self.attach(b);
+            let backend = &mut self.conns[b];
+            backend.state = if backend.state == CONNECTING { CONNECTING } else { ACTIVE };
+            backend.peer = c as u32;
+            backend.group = group_index as u16;
+            backend.backend = chosen as u16;
+            backend.reused = reused;
+            backend.sent = 0;
+            backend.scanned = 0;
+            backend.counted = true;
+            backend.deadline = NEVER;
+            backend.input.start = 0;
+            backend.input.end = 0;
+            backend.output.start = 0;
+            backend.output.end = 0;
+            shared.health[group_index][chosen].enter();
+
+            // Write the request head from the retained bytes.
+            let head_len = self.conns[c].head_len;
+            let status = {
+                let client = &self.conns[c];
+                request::parse(&client.input.mem[..head_len], &mut self.request)
+            };
+            let full = {
+                let mut out = std::mem::replace(&mut self.conns[b].output, Buf::empty());
+                let client = &self.conns[c];
+                let head = &client.input.mem[..head_len];
+                let values = Values {
+                    proxy_host: &location.upstream,
+                    remote_addr: &client.remote[..client.remote_len as usize],
+                    scheme: b"http",
+                };
+                let framing = response::request_body(self.request.has_length, self.request.chunked);
+                let keep = group.keepalive > 0;
+                let mut writer = Writer::new(&mut out.mem, 0);
+                emit::request(&mut writer, head, &self.request, &location.sets, &values, framing, !keep);
+                let (length, full) = (writer.length, writer.full);
+                out.end = length;
+                self.conns[b].output = out;
+                full
+            };
+            let connecting = self.conns[b].state == CONNECTING;
+            let client = &mut self.conns[c];
+            client.peer = b as u32;
+            client.cursor = head_len;
+            client.request_body = Decoder::new(response::request_body(self.request.has_length, self.request.chunked), self.request.length);
+            client.request_done = client.request_body.ended();
+            client.interims = 0;
+            client.waiting = if connecting { ON_CONNECT } else { ON_BACKEND };
+            client.deadline = self.now + if connecting { location.connect_timeout_ms } else { location.read_timeout_ms };
+            if status != 0 || full {
+                self.release_backend(shared, c, false);
+                self.fail_exchange(shared, c, 500);
+            }
+            return;
+        }
+    }
+
+    /// Unlinks the exchange's backend and either keeps it for reuse or
+    /// closes it.
+    fn release_backend(&mut self, shared: &Shared, c: usize, keep: bool) {
+        let b = self.conns[c].peer;
+        if b == NONE {
+            return;
+        }
+        let b = b as usize;
+        self.conns[c].peer = NONE;
+        let group = self.conns[b].group as usize;
+        let chosen = self.conns[b].backend as usize;
+        if self.conns[b].counted {
+            self.conns[b].counted = false;
+            shared.health[group][chosen].leave();
+        }
+        self.conns[b].peer = NONE;
+        let limit = shared.config.groups[group].keepalive;
+        let pool = &mut self.pools[group];
+        if keep && !self.stopping && pool.idle_count < limit && pool.idle[chosen].len() < pool.idle[chosen].capacity() {
+            pool.idle[chosen].push(b as u32);
+            pool.idle_count += 1;
+            self.conns[b].state = IDLE;
+            self.conns[b].deadline = self.now + IDLE_BACKEND_MS;
+            self.detach(b);
+        } else {
+            self.close(b);
+        }
+    }
+
+    /// Closes one idle backend connection, of any group, to free its slot.
+    fn evict_idle(&mut self) -> bool {
+        let mut group = 0;
+        while group < self.pools.len() {
+            let mut chosen = 0;
+            while chosen < self.pools[group].idle.len() {
+                if let Some(index) = self.pools[group].idle[chosen].pop() {
+                    self.pools[group].idle_count -= 1;
+                    self.close(index as usize);
+                    return true;
+                }
+                chosen += 1;
+            }
+            group += 1;
+        }
+        false
+    }
+
+    fn drop_idle(&mut self, b: usize) {
+        let group = self.conns[b].group as usize;
+        let chosen = self.conns[b].backend as usize;
+        let list = &mut self.pools[group].idle[chosen];
+        let mut i = 0;
+        while i < list.len() {
+            if list[i] == b as u32 {
+                list.swap_remove(i);
+                self.pools[group].idle_count -= 1;
+                break;
+            }
+            i += 1;
+        }
+        self.close(b);
+    }
+
+    /// The backend of this exchange failed. Tries another if the rules of
+    /// docs/design.md allow it, and otherwise ends the exchange.
+    fn backend_failed(&mut self, shared: &Shared, c: usize, timed_out: bool) {
+        let b = self.conns[c].peer as usize;
+        let group = self.conns[b].group as usize;
+        let chosen = self.conns[b].backend as usize;
+        let stale = self.conns[b].reused && !self.conns[c].response_head && self.conns[b].input.len() == 0 && !timed_out;
+        let sent = self.conns[b].sent;
+        self.release_backend(shared, c, false);
+        if stale {
+            // The backend closed an idle connection. That says nothing of
+            // its health, and it may be chosen again.
+            self.conns[c].tried &= !(1u64 << chosen);
+            self.conns[c].attempts -= 1;
+        } else {
+            let backend = &shared.config.groups[group].backends[chosen];
+            shared.health[group][chosen].failed(self.now, backend.max_fails, backend.fail_timeout_ms);
+        }
+        self.conns[c].timed_out = timed_out;
+        let conn = &self.conns[c];
+        if conn.response_head {
+            // The client has part of a response. All that is left is to stop.
+            self.close(c);
+            return;
+        }
+        if conn.retained && (sent == 0 || conn.idempotent) {
+            self.connect(shared, c);
+            if self.conns[c].kind == CLIENT && self.conns[c].state == EXCHANGE {
+                self.enqueue(c);
+            }
+            return;
+        }
+        self.fail_exchange(shared, c, if timed_out { 504 } else { 502 });
+    }
+
+    /// Ends an exchange that has sent the client nothing with a local error.
+    fn fail_exchange(&mut self, shared: &Shared, c: usize, status: u16) {
+        self.release_backend(shared, c, false);
+        // Drop whatever interim response was queued, and the request.
+        let conn = &mut self.conns[c];
+        if conn.output.attached() {
+            conn.output.start = 0;
+            conn.output.end = 0;
+        }
+        self.local(shared, c, status, usize::MAX, true);
+    }
+
+    fn pump(&mut self, shared: &Shared, c: usize) {
+        let server = &shared.config.servers[self.conns[c].server as usize];
+        let location = &server.locations[self.conns[c].location as usize];
+        let mut rounds = 0;
+        let mut moved = false;
+        loop {
+            let b = self.conns[c].peer as usize;
+            let mut progress = false;
+            rounds += 1;
+
+            if self.conns[b].state == CONNECTING && self.conns[b].writable {
+                if sys::socket_error(self.conns[b].fd) != 0 {
+                    self.backend_failed(shared, c, false);
+                    return;
+                }
+                self.conns[b].state = ACTIVE;
+                progress = true;
+            }
+
+            // The request: client input to backend output.
+            if !self.conns[c].request_done {
+                if self.conns[c].input.space() == 0 && self.conns[c].cursor == self.conns[c].input.end {
+                    // Everything read has been moved on. Make room, which
+                    // gives up the chance to send the request again.
+                    let conn = &mut self.conns[c];
+                    conn.retained = false;
+                    conn.input.start = 0;
+                    conn.input.end = 0;
+                    conn.cursor = 0;
+                }
+                let filled = self.fill(c);
+                if filled < 0 || (self.conns[c].eof && self.conns[c].cursor == self.conns[c].input.end) {
+                    // The client left with its request unfinished.
+                    self.release_backend(shared, c, false);
+                    self.close(c);
+                    return;
+                }
+                if filled > 0 {
+                    progress = true;
+                }
+                let mut out = std::mem::replace(&mut self.conns[b].output, Buf::empty());
+                let conn = &mut self.conns[c];
+                let before = conn.cursor;
+                let chunked = conn.request_body.kind == response::BY_CHUNKS;
+                let end = conn.input.end;
+                let state = transfer(&conn.input.mem[..end], &mut conn.cursor, &mut out, &mut conn.request_body, chunked);
+                if conn.cursor != before {
+                    progress = true;
+                }
+                let too_large = server.max_body != 0 && conn.request_body.total > server.max_body;
+                self.conns[b].output = out;
+                if state == body::BAD || too_large {
+                    if self.conns[c].response_head {
+                        self.release_backend(shared, c, false);
+                        self.close(c);
+                    } else {
+                        self.fail_exchange(shared, c, if too_large { 413 } else { 400 });
+                    }
+                    return;
+                }
+                if state == body::DONE {
+                    self.conns[c].request_done = true;
+                }
+            }
+            if self.conns[b].state == ACTIVE {
+                let wrote = self.flush(b);
+                if wrote < 0 {
+                    self.backend_failed(shared, c, false);
+                    return;
+                }
+                if wrote > 0 {
+                    progress = true;
+                }
+            }
+
+            // The response: backend input to client output.
+            if self.conns[b].state == ACTIVE {
+                if self.conns[b].input.space() == 0 && self.conns[b].input.start > 0 {
+                    self.conns[b].input.compact();
+                }
+                let filled = self.fill(b);
+                if filled != 0 {
+                    progress = true;
+                }
+                if filled < 0 && !self.conns[c].response_head {
+                    self.backend_failed(shared, c, false);
+                    return;
+                }
+                if self.conns[b].input.start > 0 && !self.conns[c].response_head {
+                    self.conns[b].input.compact();
+                    self.conns[b].scanned = 0;
+                }
+            }
+            if !self.conns[c].response_head {
+                let found = {
+                    let backend = &self.conns[b];
+                    head::find_end(&backend.input.mem[backend.input.start..backend.input.end], backend.scanned)
+                };
+                match found {
+                    Some(end) if end <= MAX_HEAD => {
+                        let ok = {
+                            let backend = &self.conns[b];
+                            let start = backend.input.start;
+                            response::parse(&backend.input.mem[start..start + end], &mut self.response)
+                        };
+                        if !ok || self.response.status == 101 {
+                            self.backend_failed(shared, c, false);
+                            return;
+                        }
+                        if self.response.status < 200 {
+                            // An interim response. The proxy sends its own.
+                            if self.conns[c].interims == MAX_INTERIMS {
+                                self.backend_failed(shared, c, false);
+                                return;
+                            }
+                            self.conns[c].interims += 1;
+                            self.conns[b].input.consume(end);
+                            self.conns[b].scanned = 0;
+                        } else if !self.respond(shared, c, b, end) {
+                            return;
+                        }
+                        progress = true;
+                    }
+                    Some(_) => {
+                        self.backend_failed(shared, c, false);
+                        return;
+                    }
+                    None => {
+                        let length = self.conns[b].input.len();
+                        if length >= MAX_HEAD || self.conns[b].eof {
+                            self.backend_failed(shared, c, false);
+                            return;
+                        }
+                        self.conns[b].scanned = if length > 3 { length - 3 } else { 0 };
+                    }
+                }
+            }
+            if self.conns[c].response_head && !self.conns[c].response_done {
+                let mut out = std::mem::replace(&mut self.conns[c].output, Buf::empty());
+                let chunked = self.conns[c].chunk_out;
+                let mut decoder = self.conns[c].response_body;
+                let backend = &mut self.conns[b];
+                let mut cursor = backend.input.start;
+                let end = backend.input.end;
+                let mut state = transfer(&backend.input.mem[..end], &mut cursor, &mut out, &mut decoder, chunked);
+                if cursor != backend.input.start {
+                    progress = true;
+                    let count = cursor - backend.input.start;
+                    backend.input.consume(count);
+                }
+                if state == body::MORE && backend.eof && backend.input.len() == 0 {
+                    if decoder.ends_by_close() && !backend.failed {
+                        if chunked {
+                            out.put(b"0\r\n\r\n");
+                        }
+                        state = body::DONE;
+                    } else {
+                        state = body::BAD;
+                    }
+                }
+                self.conns[c].output = out;
+                self.conns[c].response_body = decoder;
+                if state == body::BAD {
+                    // The backend's body is malformed or cut short. The
+                    // client must not take what it has for the whole.
+                    self.release_backend(shared, c, false);
+                    self.close(c);
+                    return;
+                }
+                if state == body::DONE {
+                    self.conns[c].response_done = true;
+                    progress = true;
+                }
+            }
+            let wrote = self.flush(c);
+            if wrote < 0 {
+                self.release_backend(shared, c, false);
+                self.close(c);
+                return;
+            }
+            if wrote > 0 {
+                progress = true;
+            }
+
+            if self.conns[c].response_done && self.conns[c].output.len() == 0 {
+                self.finish(shared, c);
+                return;
+            }
+            if progress {
+                moved = true;
+            }
+            if !progress {
+                break;
+            }
+            if rounds == 8 {
+                // Let other connections have their turn.
+                self.enqueue(c);
+                break;
+            }
+        }
+
+        // What is the exchange waiting for now?
+        let b = self.conns[c].peer as usize;
+        let conn = &self.conns[c];
+        let waiting = if self.conns[b].state == CONNECTING {
+            ON_CONNECT
+        } else if conn.output.len() > 0 && !conn.writable {
+            ON_CLIENT_SEND
+        } else if !conn.request_done && conn.cursor == conn.input.end && self.conns[b].output.len() == 0 && !conn.response_head {
+            ON_CLIENT_BODY
+        } else {
+            ON_BACKEND
+        };
+        if moved || waiting != conn.waiting {
+            let wait = match waiting {
+                ON_CONNECT => location.connect_timeout_ms,
+                ON_CLIENT_SEND => server.send_timeout_ms,
+                ON_CLIENT_BODY => server.body_timeout_ms,
+                _ => location.read_timeout_ms,
+            };
+            let conn = &mut self.conns[c];
+            // A connect keeps its first deadline however often it is polled.
+            if !(waiting == ON_CONNECT && conn.waiting == ON_CONNECT) {
+                conn.deadline = self.now + wait;
+            }
+            conn.waiting = waiting;
+        }
+    }
+
+    /// Writes the response head in `backend.input[..end]` to the client and
+    /// sets up the body's passage.
+    fn respond(&mut self, shared: &Shared, c: usize, b: usize, end: usize) -> bool {
+        let location = &shared.config.servers[self.conns[c].server as usize].locations[self.conns[c].location as usize];
+        let group = self.conns[b].group as usize;
+        let chosen = self.conns[b].backend as usize;
+        shared.health[group][chosen].succeeded();
+
+        let framing = response::response_body(self.conns[c].to_head, self.response.status, self.response.has_length, self.response.chunked);
+        let unknown_length = framing == response::BY_CHUNKS || framing == response::BY_CLOSE;
+        let conn = &mut self.conns[c];
+        conn.chunk_out = unknown_length && conn.minor == 1;
+        if unknown_length && conn.minor == 0 {
+            // An HTTP/1.0 client learns the length from the close.
+            conn.close_after = true;
+        }
+        if self.stopping {
+            conn.close_after = true;
+        }
+        if !conn.request_done {
+            // The backend answered early. The rest of the request is not
+            // worth sending, and its bytes can't be told from a new request.
+            conn.close_after = true;
+        }
+        conn.response_head = true;
+        conn.response_body = Decoder::new(framing, self.response.length);
+        conn.response_done = false;
+        conn.reusable = !self.response.close && framing != response::BY_CLOSE;
+        // The request can't be sent again now, so its head can go.
+        conn.retained = false;
+        conn.input.start = conn.cursor;
+        if conn.input.start == conn.input.end {
+            conn.input.start = 0;
+            conn.input.end = 0;
+            conn.cursor = 0;
+        }
+        conn.head_len = 0;
+
+        let mut out = std::mem::replace(&mut self.conns[c].output, Buf::empty());
+        // An interim `100 Continue` may still be queued before this head.
+        out.compact();
+        let close_after = self.conns[c].close_after;
+        let chunk_out = self.conns[c].chunk_out;
+        let full = {
+            let backend = &self.conns[b];
+            let start = backend.input.start;
+            let head = &backend.input.mem[start..start + end];
+            let length = out.end;
+            let mut writer = Writer::new(&mut out.mem, length);
+            emit::response(&mut writer, head, &self.response, &location.added, chunk_out, close_after);
+            let (length, full) = (writer.length, writer.full);
+            if !full {
+                out.end = length;
+            }
+            full
+        };
+        self.conns[c].output = out;
+        if full {
+            // The head doesn't fit with what the proxy adds to it.
+            self.conns[c].response_head = false;
+            self.conns[c].output.start = 0;
+            self.conns[c].output.end = 0;
+            self.release_backend(shared, c, false);
+            self.local(shared, c, 502, usize::MAX, true);
+            return false;
+        }
+        self.conns[b].input.consume(end);
+        if self.conns[c].response_body.ended() {
+            self.conns[c].response_done = true;
+        }
+        true
+    }
+
+    /// The response has been written in full. Settles both connections.
+    fn finish(&mut self, shared: &Shared, c: usize) {
+        let b = self.conns[c].peer as usize;
+        let conn = &self.conns[c];
+        let backend = &self.conns[b];
+        let keep = conn.reusable && conn.request_done && backend.input.len() == 0 && !backend.eof && backend.output.len() == 0;
+        self.release_backend(shared, c, keep);
+        let conn = &mut self.conns[c];
+        conn.requests += 1;
+        // Everything up to the cursor was this request.
+        conn.input.start = conn.cursor;
+        if conn.input.start == conn.input.end {
+            conn.input.start = 0;
+            conn.input.end = 0;
+        }
+        conn.cursor = 0;
+        if conn.close_after || !conn.request_done || self.stopping {
+            self.end_client(c);
+            return;
+        }
+        self.next_request(shared, c);
+    }
+
+    /// Returns a client to waiting for a request, and reads one if it is
+    /// already here.
+    fn next_request(&mut self, shared: &Shared, c: usize) {
+        let server = &shared.config.servers[self.conns[c].server as usize];
+        let keepalive = server.keepalive_timeout_ms;
+        let header = server.header_timeout_ms;
+        let conn = &mut self.conns[c];
+        conn.state = HEAD;
+        conn.peer = NONE;
+        conn.scanned = 0;
+        conn.head_len = 0;
+        conn.retained = false;
+        conn.response_head = false;
+        conn.head_started = false;
+        if conn.input.len() > 0 {
+            // A pipelined request is waiting. It gets a head's time, and its
+            // turn comes after the other ready connections.
+            conn.head_started = true;
+            conn.deadline = self.now + header;
+            self.enqueue(c);
+        } else {
+            conn.deadline = self.now + keepalive;
+            if conn.readable || conn.eof {
+                self.enqueue(c);
+            } else {
+                self.detach(c);
+            }
+        }
+    }
+
+    /// Closes a client after its last response, without resetting it: stop
+    /// sending, then discard what it still sends for a short while.
+    fn end_client(&mut self, c: usize) {
+        let conn = &mut self.conns[c];
+        if conn.eof {
+            self.close(c);
+            return;
+        }
+        sys::shutdown_write(conn.fd);
+        conn.state = LINGER;
+        conn.deadline = self.now + LINGER_MS;
+        self.linger(c);
+    }
+
+    fn linger(&mut self, c: usize) {
+        self.attach(c);
+        let mut rounds = 0;
+        while rounds < 4 {
+            rounds += 1;
+            let conn = &mut self.conns[c];
+            conn.input.start = 0;
+            conn.input.end = 0;
+            let filled = self.fill(c);
+            if filled < 0 || self.conns[c].eof {
+                self.close(c);
+                return;
+            }
+            if filled == 0 {
+                self.detach(c);
+                return;
+            }
+        }
+        self.enqueue(c);
+    }
+
+    fn flush_client(&mut self, shared: &Shared, c: usize) {
+        let wrote = self.flush(c);
+        if wrote < 0 {
+            self.close(c);
+            return;
+        }
+        if self.conns[c].output.len() > 0 {
+            return;
+        }
+        self.conns[c].requests += 1;
+        if self.conns[c].close_after {
+            self.end_client(c);
+        } else {
+            self.next_request(shared, c);
+        }
+    }
+
+    /// Closes what has run out of time.
+    fn sweep(&mut self, shared: &Shared) {
+        if self.paused && !self.stopping {
+            self.paused = false;
+            if self.has_room() {
+                self.accept_more(true);
+            }
+        }
+        let mut i = 0;
+        while i < self.conns.len() {
+            if self.conns[i].kind != FREE && self.conns[i].deadline <= self.now {
+                self.expire(shared, i);
+            }
+            i += 1;
+        }
+    }
+
+    fn expire(&mut self, shared: &Shared, index: usize) {
+        let conn = &self.conns[index];
+        if conn.kind == BACKEND {
+            if conn.state == IDLE {
+                self.drop_idle(index);
+            }
+            return;
+        }
+        match conn.state {
+            HEAD => {
+                if conn.input.len() > 0 {
+                    // A head that never finished.
+                    self.refuse(shared, index, 408);
+                } else {
+                    self.close(index);
+                }
+            }
+            EXCHANGE => match conn.waiting {
+                ON_CONNECT | ON_BACKEND => {
+                    if conn.response_head {
+                        self.release_backend(shared, index, false);
+                        self.close(index);
+                    } else {
+                        self.backend_failed(shared, index, true);
+                    }
+                }
+                ON_CLIENT_BODY => self.fail_exchange(shared, index, 408),
+                _ => {
+                    self.release_backend(shared, index, false);
+                    self.close(index);
+                }
+            },
+            _ => self.close(index),
+        }
+    }
+}

@@ -1,0 +1,290 @@
+//! The system calls the shell makes, and nothing else. Each wrapper returns
+//! Linux's answer: a count or a descriptor, or a negated error number.
+#![dialect(Rust)]
+
+use std::os::linux;
+
+pub const EINTR: isize = -4;
+pub const EAGAIN: isize = -11;
+pub const EINPROGRESS: isize = -115;
+pub const ECONNABORTED: isize = -103;
+
+/// Whether an errno from making or connecting a socket means this process
+/// or host is short of descriptors, memory or ports.
+pub fn is_local_shortage(errno: isize) -> bool {
+    // ENOMEM, ENFILE, EMFILE, EADDRNOTAVAIL, ENOBUFS
+    errno == -12 || errno == -23 || errno == -24 || errno == -99 || errno == -105
+}
+
+pub const READABLE: u32 = 0x001;
+pub const WRITABLE: u32 = 0x004;
+pub const FAILED: u32 = 0x008;
+pub const HUNG_UP: u32 = 0x010;
+pub const PEER_CLOSED: u32 = 0x2000;
+const EDGE: u32 = 0x8000_0000;
+
+const AF_INET: u32 = 2;
+const MSG_NOSIGNAL: u32 = 0x4000;
+
+/// An IPv4 or IPv6 address and a port, as Linux's `sockaddr` bytes. Both
+/// forms are kept at their fixed sizes, so every call names a literal length.
+#[derive(Clone, Copy)]
+pub struct Address {
+    pub v4: [u8; 16],
+    pub v6: [u8; 28],
+    pub is_v6: bool,
+}
+
+impl Address {
+    pub fn v4(ip: [u8; 4], port: u16) -> Address {
+        let mut bytes = [0u8; 16];
+        bytes[0] = AF_INET as u8;
+        bytes[2] = (port >> 8) as u8;
+        bytes[3] = port as u8;
+        bytes[4] = ip[0];
+        bytes[5] = ip[1];
+        bytes[6] = ip[2];
+        bytes[7] = ip[3];
+        Address { v4: bytes, v6: [0u8; 28], is_v6: false }
+    }
+
+    pub fn v6(ip: [u8; 16], port: u16) -> Address {
+        let mut bytes = [0u8; 28];
+        bytes[0] = 10;
+        bytes[2] = (port >> 8) as u8;
+        bytes[3] = port as u8;
+        let mut i = 0;
+        while i < 16 {
+            bytes[8 + i] = ip[i];
+            i += 1;
+        }
+        Address { v4: [0u8; 16], v6: bytes, is_v6: true }
+    }
+
+    pub fn same(&self, other: &Address) -> bool {
+        self.is_v6 == other.is_v6 && self.v4 == other.v4 && self.v6 == other.v6
+    }
+
+    pub fn port(&self) -> u16 {
+        if self.is_v6 {
+            ((self.v6[2] as u16) << 8) | self.v6[3] as u16
+        } else {
+            ((self.v4[2] as u16) << 8) | self.v4[3] as u16
+        }
+    }
+}
+
+const ONE: [u8; 4] = [1, 0, 0, 0];
+
+pub fn close(fd: u32) {
+    // The caller owns the descriptor and forgets it here.
+    let _ = unsafe { linux::close(fd) };
+}
+
+fn stream_socket(is_v6: bool) -> isize {
+    if is_v6 {
+        linux::socket(10, 0x8_0801, 0)
+    } else {
+        linux::socket(2, 0x8_0801, 0)
+    }
+}
+
+/// A nonblocking listener that shares its port with other workers' listeners.
+pub fn listen(address: &Address, backlog: u32) -> isize {
+    let made = stream_socket(address.is_v6);
+    if made < 0 {
+        return made;
+    }
+    let fd = made as u32;
+    let mut answer = linux::setsockopt_reuseaddr(fd, 1, 2, Some(&ONE), 4);
+    if answer >= 0 {
+        answer = linux::setsockopt_reuseport(fd, 1, 15, Some(&ONE), 4);
+    }
+    if answer >= 0 && address.is_v6 {
+        answer = linux::setsockopt_ipv6_v6only(fd, 41, 26, Some(&ONE), 4);
+    }
+    if answer >= 0 {
+        answer = if address.is_v6 {
+            linux::bind(fd, Some(&address.v6), 28)
+        } else {
+            linux::bind(fd, Some(&address.v4), 16)
+        };
+    }
+    if answer >= 0 {
+        answer = linux::listen(fd, backlog);
+    }
+    if answer < 0 {
+        close(fd);
+        return answer;
+    }
+    made
+}
+
+/// Accepts one connection, nonblocking, with Nagle's algorithm off.
+/// The peer's address is written to `peer`.
+pub fn accept(listener: u32, peer: &mut Address) -> isize {
+    let mut raw = [0u8; 128];
+    let mut size = [128u8, 0, 0, 0];
+    let made = linux::accept4(listener, &mut raw, &mut size, 0x8_0800);
+    if made < 0 {
+        return made;
+    }
+    let is_v6 = raw[0] == 10;
+    let mut i = 0;
+    while i < 28 {
+        if i < 16 {
+            peer.v4[i] = raw[i];
+        }
+        peer.v6[i] = raw[i];
+        i += 1;
+    }
+    peer.is_v6 = is_v6;
+    let _ = linux::setsockopt_nodelay(made as u32, 6, 1, Some(&ONE), 4);
+    made
+}
+
+/// Starts a nonblocking connect. The descriptor is returned even while the
+/// connect is in progress, and `pending` says whether it is.
+pub fn connect(address: &Address, pending: &mut bool) -> isize {
+    let made = stream_socket(address.is_v6);
+    if made < 0 {
+        return made;
+    }
+    let fd = made as u32;
+    let _ = linux::setsockopt_nodelay(fd, 6, 1, Some(&ONE), 4);
+    let answer = if address.is_v6 {
+        linux::connect(fd, Some(&address.v6), 28)
+    } else {
+        linux::connect(fd, Some(&address.v4), 16)
+    };
+    if answer == EINPROGRESS || answer == EINTR {
+        *pending = true;
+        return made;
+    }
+    if answer < 0 {
+        close(fd);
+        return answer;
+    }
+    *pending = false;
+    made
+}
+
+/// The pending error of a socket, as a negated error number, or 0.
+pub fn socket_error(fd: u32) -> isize {
+    let mut value = [0u8; 128];
+    let mut size = [128u8, 0, 0, 0];
+    let answer = linux::getsockopt_error(fd, 1, 4, &mut value, &mut size);
+    if answer < 0 {
+        return answer;
+    }
+    let code = (value[0] as u32) | ((value[1] as u32) << 8) | ((value[2] as u32) << 16);
+    0 - (code as isize)
+}
+
+pub fn read(fd: u32, buffer: &mut [u8]) -> isize {
+    linux::recvfrom_no_address(fd, buffer, 0, 0)
+}
+
+pub fn write(fd: u32, bytes: &[u8]) -> isize {
+    linux::sendto(fd, bytes, MSG_NOSIGNAL, None, 0)
+}
+
+pub fn shutdown_write(fd: u32) {
+    let _ = linux::shutdown(fd, 1);
+}
+
+pub fn poller() -> isize {
+    linux::epoll_create1(0x8_0000)
+}
+
+fn event(mask: u32, token: u64) -> [u8; 12] {
+    let mut bytes = [0u8; 12];
+    let mut i = 0;
+    while i < 4 {
+        bytes[i] = (mask >> (8 * i)) as u8;
+        i += 1;
+    }
+    while i < 12 {
+        bytes[i] = (token >> (8 * (i - 4))) as u8;
+        i += 1;
+    }
+    bytes
+}
+
+/// Watches a descriptor for reads and writes, edge triggered, for as long as
+/// it is open. The shell tracks readiness itself and never changes the mask.
+pub fn watch(poller: u32, fd: u32, token: u64) -> isize {
+    let bytes = event(READABLE | WRITABLE | PEER_CLOSED | EDGE, token);
+    linux::epoll_ctl_add(poller, 1, fd, Some(&bytes))
+}
+
+/// Watches a listener, level triggered, so that a full worker can stop
+/// accepting without losing the wake-up.
+pub fn watch_level(poller: u32, fd: u32, token: u64) -> isize {
+    let bytes = event(READABLE, token);
+    linux::epoll_ctl_add(poller, 1, fd, Some(&bytes))
+}
+
+pub fn unwatch(poller: u32, fd: u32) -> isize {
+    linux::epoll_ctl_del(poller, 2, fd)
+}
+
+pub const EVENT_BYTES: usize = 12;
+/// How many events one wait can return.
+pub const EVENTS: usize = 256;
+
+/// Waits for up to `EVENTS` events and returns how many came.
+pub fn wait(poller: u32, events: &mut [u8; 3072], timeout_ms: u32) -> isize {
+    linux::epoll_wait(poller, events, 256, timeout_ms)
+}
+
+pub fn event_mask(events: &[u8], index: usize) -> u32 {
+    let at = index * EVENT_BYTES;
+    (events[at] as u32)
+        | ((events[at + 1] as u32) << 8)
+        | ((events[at + 2] as u32) << 16)
+        | ((events[at + 3] as u32) << 24)
+}
+
+pub fn event_token(events: &[u8], index: usize) -> u64 {
+    let at = index * EVENT_BYTES + 4;
+    let mut token = 0u64;
+    let mut i = 0;
+    while i < 8 {
+        token |= (events[at + i] as u64) << (8 * i);
+        i += 1;
+    }
+    token
+}
+
+/// Milliseconds on the monotonic clock, or 0 if Linux refuses the call.
+pub fn now_ms() -> u64 {
+    let mut raw = [0u8; 16];
+    if linux::clock_gettime(1, &mut raw) < 0 {
+        return 0;
+    }
+    let mut seconds = 0u64;
+    let mut nanos = 0u64;
+    let mut i = 0;
+    while i < 8 {
+        seconds |= (raw[i] as u64) << (8 * i);
+        nanos |= (raw[8 + i] as u64) << (8 * i);
+        i += 1;
+    }
+    seconds.wrapping_mul(1000).wrapping_add(nanos / 1_000_000)
+}
+
+/// Seconds since 1970 on the wall clock, or 0 if Linux refuses the call.
+pub fn unix_seconds() -> u64 {
+    let mut raw = [0u8; 16];
+    if linux::clock_gettime(0, &mut raw) < 0 {
+        return 0;
+    }
+    let mut seconds = 0u64;
+    let mut i = 0;
+    while i < 8 {
+        seconds |= (raw[i] as u64) << (8 * i);
+        i += 1;
+    }
+    seconds
+}

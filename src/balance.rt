@@ -1,0 +1,181 @@
+//! Choosing a backend. The choice is a function of weights, in-flight counts
+//! and which backends are eligible, so that it can be given contracts. The
+//! counters around it are atomics that every worker shares.
+#![dialect(Rust)]
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+pub const MAX_BACKENDS: usize = 64;
+
+/// Smooth weighted round robin over the eligible backends: add each weight
+/// to its running total, take the largest, and charge it the sum. With every
+/// backend eligible, each is chosen exactly `weight` times in any window of
+/// sum-of-weights choices.
+pub fn round_robin(weights: &[u32], eligible: u64, current: &mut [i64]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut total = 0i64;
+    let mut i = 0;
+    while i < weights.len() && i < MAX_BACKENDS {
+        if eligible & (1u64 << i) != 0 {
+            let weight = weights[i] as i64;
+            current[i] += weight;
+            total += weight;
+            best = match best {
+                Some(b) if current[b] >= current[i] => Some(b),
+                _ => Some(i),
+            };
+        }
+        i += 1;
+    }
+    if let Some(b) = best {
+        current[b] -= total;
+    }
+    best
+}
+
+/// The eligible backends with the fewest exchanges in flight per unit of
+/// weight, as a mask. Counts are compared by cross-multiplying.
+pub fn least_loaded(weights: &[u32], eligible: u64, active: &[u32]) -> u64 {
+    let mut best: Option<usize> = None;
+    let mut tied = 0u64;
+    let mut i = 0;
+    while i < weights.len() && i < MAX_BACKENDS {
+        if eligible & (1u64 << i) != 0 {
+            match best {
+                None => {
+                    best = Some(i);
+                    tied = 1u64 << i;
+                }
+                Some(b) => {
+                    let mine = active[i] as u64 * weights[b] as u64;
+                    let theirs = active[b] as u64 * weights[i] as u64;
+                    if mine < theirs {
+                        best = Some(i);
+                        tied = 1u64 << i;
+                    } else if mine == theirs {
+                        tied |= 1u64 << i;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    tied
+}
+
+/// What every worker knows about one backend.
+pub struct Health {
+    /// Exchanges in flight, over all workers.
+    pub active: AtomicU32,
+    fails: AtomicU32,
+    window_start: AtomicU64,
+    /// The backend is ineligible until this time, in milliseconds.
+    marked_until: AtomicU64,
+}
+
+impl Health {
+    pub fn new() -> Health {
+        Health {
+            active: AtomicU32::new(0),
+            fails: AtomicU32::new(0),
+            window_start: AtomicU64::new(0),
+            marked_until: AtomicU64::new(0),
+        }
+    }
+
+    pub fn marked(&self, now: u64) -> bool {
+        now < self.marked_until.load(Ordering::Relaxed)
+    }
+
+    pub fn clear(&self) {
+        self.marked_until.store(0, Ordering::Relaxed);
+    }
+
+    pub fn succeeded(&self) {
+        if self.fails.load(Ordering::Relaxed) != 0 {
+            self.fails.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts a failure. After `max_fails` within `fail_timeout`, the backend
+    /// is marked for `fail_timeout`, and one more failure marks it again.
+    pub fn failed(&self, now: u64, max_fails: u32, fail_timeout: u64) {
+        if max_fails == 0 {
+            return;
+        }
+        let start = self.window_start.load(Ordering::Relaxed);
+        if now.saturating_sub(start) > fail_timeout {
+            self.window_start.store(now, Ordering::Relaxed);
+            self.fails.store(0, Ordering::Relaxed);
+        }
+        let fails = self.fails.fetch_add(1, Ordering::Relaxed) + 1;
+        if fails >= max_fails {
+            self.marked_until.store(now.saturating_add(fail_timeout), Ordering::Relaxed);
+            self.window_start.store(now.saturating_add(fail_timeout), Ordering::Relaxed);
+            self.fails.store(max_fails - 1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn enter(&self) {
+        self.active.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn leave(&self) {
+        // Each exchange enters once and leaves once, so this can't wrap.
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The fixed facts of one group, as selection needs them.
+pub struct Tier {
+    pub weights: Vec<u32>,
+    /// Backends that are not `down` and not `backup`.
+    pub primary: u64,
+    /// Backends that are `backup` and not `down`.
+    pub backup: u64,
+    pub least_conn: bool,
+}
+
+/// Picks a backend that hasn't been tried for this request. Primaries come
+/// before backups. If failure marks rule out every remaining backend, the
+/// marks are cleared and the choice is made among them anyway.
+pub fn pick(tier: &Tier, health: &[Health], current: &mut [i64], tried: u64, now: u64) -> Option<usize> {
+    let mut marked = 0u64;
+    let mut i = 0;
+    while i < tier.weights.len() && i < MAX_BACKENDS {
+        if health[i].marked(now) {
+            marked |= 1u64 << i;
+        }
+        i += 1;
+    }
+    let mut candidates = tier.primary & !tried & !marked;
+    if candidates == 0 {
+        candidates = tier.backup & !tried & !marked;
+    }
+    if candidates == 0 {
+        candidates = (tier.primary | tier.backup) & !tried;
+        if candidates == 0 {
+            return None;
+        }
+        i = 0;
+        while i < tier.weights.len() && i < MAX_BACKENDS {
+            if candidates & (1u64 << i) != 0 {
+                health[i].clear();
+            }
+            i += 1;
+        }
+        if tier.primary & candidates != 0 {
+            candidates &= tier.primary;
+        }
+    }
+    if tier.least_conn {
+        let mut active = [0u32; MAX_BACKENDS];
+        i = 0;
+        while i < tier.weights.len() && i < MAX_BACKENDS {
+            active[i] = health[i].active.load(Ordering::Relaxed);
+            i += 1;
+        }
+        candidates = least_loaded(&tier.weights, candidates, &active);
+    }
+    round_robin(&tier.weights, candidates, current)
+}

@@ -4,7 +4,7 @@ RATTLE ?= ../rattle/rattle
 OUT ?= build
 BAZEL ?= bazel
 
-.PHONY: all check dev fast
+.PHONY: all check dev fast h1check test
 all: check
 
 check:
@@ -19,9 +19,24 @@ inputs := core=$(libs)/core/src/lib.rt \
           alloc=$(libs)/alloc/src/lib.rt,core,global \
           std=$(libs)/std/src/lib.rt,core,access,alloc,global,heap,os
 
+crates := http=crates/http/src/lib.rt,core,std
+
 fast: flags = -O3 --whole-program
 dev fast:
 	mkdir -p $(OUT)
 	$(RATTLE)/build/rattle build --unproved $(flags) --crate-name ratgnix \
 		--library-crates core,os,access,heap,global,alloc,std \
-		--output $(OUT)/ratgnix-$@ $(inputs) ratgnix=src/main.rt,core,std
+		--output $(OUT)/ratgnix-$@ $(inputs) $(crates) ratgnix=src/main.rt,core,std,http
+
+# The harness that tests drive: see tools/h1check/src/main.rt.
+h1check:
+	mkdir -p $(OUT)
+	$(RATTLE)/build/rattle build --unproved --crate-name h1check \
+		--library-crates core,os,access,heap,global,alloc,std \
+		--output $(OUT)/h1check $(inputs) $(crates) h1check=tools/h1check/src/main.rt,core,std,http
+
+# Runs the suite against the unproved build. Set RATGNIX and H1CHECK to test
+# other executables, such as the ones `make check` leaves in bazel-bin.
+test: dev h1check
+	RATGNIX=$(abspath $(OUT))/ratgnix-dev H1CHECK=$(abspath $(OUT))/h1check \
+		python3 -m unittest discover -s tests $(TESTFLAGS)
