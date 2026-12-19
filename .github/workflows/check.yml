@@ -45,7 +45,7 @@ jobs:
         working-directory: ratgnix
         shell: bash
         run: |
-          bazel aquery 'mnemonic("Rattle(Theorem|Verdict)", deps(set(//:ratgnix //tools/h1check //tools/h2check)))' --output=jsonproto > "$RUNNER_TEMP/actions.json"
+          bazel aquery 'mnemonic("Rattle(Theorem|Typing|Verdict)", deps(set(//:ratgnix //tools/h1check //tools/h2check)))' --output=jsonproto > "$RUNNER_TEMP/actions.json"
           python3 tools/verify_verdict.py < "$RUNNER_TEMP/actions.json" | tee "$RUNNER_TEMP/verdict.json"
           sha256sum bazel-bin/ratgnix bazel-bin/tools/h1check/h1check bazel-bin/tools/h2check/h2check "$RUNNER_TEMP/verdict.json" > "$RUNNER_TEMP/tested.sha256"
       - name: Test the checked executables

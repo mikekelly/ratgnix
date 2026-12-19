@@ -52,11 +52,13 @@ def verify(graph, bindir):
     """Reject dev builds, foreign verdicts, new omissions and unpinned tools."""
     verdicts = {}
     theorems = {}
+    typings = {}
+    test_theorems = set()
     omitted = set()
     prefix = None
     for action in graph.get("actions", []):
         name = action["mnemonic"]
-        if name not in ("RattleTheorem", "RattleVerdict"):
+        if name not in ("RattleTheorem", "RattleTyping", "RattleVerdict"):
             raise ValueError("unexpected action " + name)
         step = name[6:].lower()
         args = action["arguments"]
@@ -71,7 +73,14 @@ def verify(graph, bindir):
             prefix = match[1]
         if args[0] != prefix + COMPILER_PATH:
             raise ValueError("multiple Rattle executables")
-        if output != prefix + crate_path(crate) + "." + step:
+        # Rattle also proves each crate built with its embedded tests.
+        # That action has the same crate name but cannot prove a program
+        # compiled without --tests.
+        tests = "--tests" in args
+        if tests and (step != "theorem" or args.count("--tests") != 1):
+            raise ValueError("unexpected test variant in " + output)
+        expected = prefix + crate_path(crate) + (".tests" if tests else "") + "." + step
+        if output != expected:
             raise ValueError("unexpected output " + output)
         for i, arg in enumerate(args):
             if arg.split("=", 1)[0] in ("--axiom", "--unproved", "--if-io-tests"):
@@ -81,7 +90,15 @@ def verify(graph, bindir):
                         or args[i + 1] not in OMISSIONS.get(crate, set())):
                     raise ValueError("unexpected unproved module in " + output)
                 omitted.add(crate + "::" + args[i + 1])
-        if step == "theorem":
+        if tests:
+            if crate in test_theorems:
+                raise ValueError("duplicate test theorem for " + crate)
+            test_theorems.add(crate)
+        elif step == "typing":
+            if crate in typings:
+                raise ValueError("duplicate typing for " + crate)
+            typings[crate] = (output, args)
+        elif step == "theorem":
             if crate in theorems:
                 raise ValueError("duplicate theorem for " + crate)
             theorems[crate] = output
@@ -96,6 +113,9 @@ def verify(graph, bindir):
         raise ValueError("missing executable verdict")
     if not (LIBRARY | set(PROGRAMS) | {"http", "h2"}) <= set(theorems):
         raise ValueError("missing required theorem")
+    for crate, (_, args) in typings.items():
+        if crate not in theorems or args.count(theorems[crate]) != 1:
+            raise ValueError("missing theorem input for typing " + crate)
     # The verdict consumes either a sliced theorem or the typing step's
     # checked copy. Report just the server's own closure as its evidence.
     programs = {}
@@ -106,7 +126,7 @@ def verify(graph, bindir):
             required_inputs.add("h2")
         linked = set()
         for dep, theorem in theorems.items():
-            if theorem in args or theorem.removesuffix(".theorem") + ".typing" in args:
+            if theorem in args or (dep in typings and typings[dep][0] in args):
                 linked.add(dep)
         if not required_inputs <= linked:
             raise ValueError("missing verdict inputs for %s: %s" % (crate, sorted(required_inputs - linked)))

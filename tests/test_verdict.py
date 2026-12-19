@@ -64,6 +64,28 @@ class Verdict(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "verdict inputs"):
             self.verify()
 
+    def test_proves_the_crate_and_its_test_variant_separately(self):
+        tests = action("h2check", "theorem", "--tests")
+        tests["arguments"][5] = PREFIX + "tools/h2check/h2check.tests.theorem"
+        self.graph["actions"].append(tests)
+        self.verify()
+        self.graph["actions"].remove(self.proofs["h2check"])
+        with self.assertRaisesRegex(ValueError, "missing required theorem"):
+            self.verify()
+
+    def test_typing_must_read_the_theorem_it_claims(self):
+        theorem = self.proofs["http"]["arguments"][5]
+        typed = action("http", "typing", theorem)
+        args = self.executables["ratgnix"]["arguments"]
+        args[args.index(theorem)] = typed["arguments"][5]
+        with self.assertRaisesRegex(ValueError, "verdict inputs"):
+            self.verify()
+        self.graph["actions"].append(typed)
+        self.verify()
+        typed["arguments"][-1] = self.proofs["h2"]["arguments"][5]
+        with self.assertRaisesRegex(ValueError, "typing"):
+            self.verify()
+
     def test_requires_release_flags(self):
         self.executables["ratgnix"]["arguments"].remove("--whole-program")
         with self.assertRaisesRegex(ValueError, "optimization"):
