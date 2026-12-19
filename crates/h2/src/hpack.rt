@@ -12,7 +12,7 @@ const OVERHEAD: usize = 32;
 const MAX_ENTRIES: usize = MAX_TABLE / OVERHEAD;
 /// Entries are stored end to end. When the end of the space is reached the
 /// live ones are moved back to its start.
-const SPACE: usize = 2 * MAX_TABLE;
+pub const SPACE: usize = 2 * MAX_TABLE;
 
 /// The largest header list a block may decode to, counted as the RFC does:
 /// each field's name and value and 32 more. This is what the server's

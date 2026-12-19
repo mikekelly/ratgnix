@@ -95,7 +95,7 @@ fn main() -> ExitCode {
 }
 
 /// These are the configured payload sizes, not the resident set. The
-/// runtime, stacks, allocator, slot metadata and kernel use more memory.
+/// runtime, stacks, allocator, configuration and kernel use more memory.
 fn resources(parsed: &config::Config, workers: usize) {
     let buffers = workers * parsed.connections * (2 * config::BUFFER);
     let mut history = 0usize;
@@ -110,6 +110,9 @@ fn resources(parsed: &config::Config, workers: usize) {
     let fds = 4 + workers * (1 + parsed.listeners.len() + parsed.connections);
     say(&format!("ratgnix: workers={} buffers_bytes={} failure_history_bytes={} idle_index_bytes={} descriptors={}\n",
         workers, buffers, history, idle, fds));
+    let (slots, sessions, http2) = worker::storage(parsed);
+    say(&format!("ratgnix: slot_arrays_bytes={} http2_sessions={} http2_bytes={}\n",
+        workers * slots, workers * sessions, workers * http2));
 }
 
 /// Open and register every listener and allocate every worker before

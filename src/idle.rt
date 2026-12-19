@@ -39,7 +39,7 @@ pub fn bytes(config: &Config) -> usize {
             count += group.backends.len();
         }
     }
-    count * 4 + capacity(config) * 20
+    count * std::mem::size_of::<u32>() + capacity(config) * std::mem::size_of::<Entry>()
 }
 
 impl Index {

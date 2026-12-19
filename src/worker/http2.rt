@@ -32,7 +32,7 @@ const STREAM_RESERVE: usize = 4096;
 /// answer, and so may every stream that ends before the output drains.
 const FRAME_RESERVE: usize = 2048;
 /// The longest header block, over all the frames that carry it.
-const MAX_BLOCK: usize = 16384;
+pub const MAX_BLOCK: usize = 16384;
 const MAX_BLOCK_FRAMES: u32 = 64;
 /// Room for the header block of a response.
 pub const HEAD_BLOCK: usize = 24576;

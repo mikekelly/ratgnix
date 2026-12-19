@@ -70,6 +70,24 @@ class Startup(unittest.TestCase):
             size = (min(64 * limit, 65536) * 20 + 64 * 64 * 4) * 64 if limit else 0
             self.assertIn(b"idle_index_bytes=%d " % size, result.stderr)
 
+    def test_preflight_counts_sessions_once_per_worker(self):
+        def storage(listeners):
+            text = """worker_processes 2; events { worker_connections 16; }
+                      http { server { listen 8080; } %s }""" % listeners
+            result = self.run_config(text, options=("-t",))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            values = dict(part.split("=") for part in result.stderr.decode().split() if "=" in part)
+            return tuple(int(values[key]) for key in ("slot_arrays_bytes", "http2_sessions", "http2_bytes"))
+
+        slots, count, baseline = storage("")
+        self.assertGreater(slots, 0)
+        self.assertEqual(count, 0)
+        one = storage("server { listen 8081; http2 on; }")
+        two = storage("server { listen 8081; listen 8082; http2 on; }")
+        self.assertEqual(one, two)
+        self.assertEqual(one[:2], (slots, 16))
+        self.assertGreaterEqual(one[2] - baseline, 16 * (16384 + 8192) + 2 * 24576)
+
     def test_insufficient_address_space(self):
         # The Rattle runtime itself needs more than 256 MiB of virtual
         # space. Leave enough room for startup, then request more than

@@ -627,6 +627,30 @@ fn reserved<T>(capacity: usize) -> Option<Vec<T>> {
     Some(result)
 }
 
+/// The default server selects HTTP/2 before any authority is available.
+/// Even one such listener can receive all of this worker's clients.
+fn session_count(config: &Config) -> usize {
+    for listener in &config.listeners {
+        if config.servers[listener.servers[0]].http2 {
+            return config.connections / 2;
+        }
+    }
+    0
+}
+
+/// Per-worker fixed array payloads. Account separately for slot records,
+/// free and ready lists, and the detached buffer handles. Session records
+/// include the HPACK entry ring but own two additional byte allocations.
+pub fn storage(config: &Config) -> (usize, usize, usize) {
+    let slots = config.connections * (std::mem::size_of::<Conn>()
+        + 3 * std::mem::size_of::<u32>() + 2 * std::mem::size_of::<Vec<u8>>());
+    let count = session_count(config);
+    let sessions = count * (std::mem::size_of::<http2::Session>() + std::mem::size_of::<u32>()
+        + h2::hpack::SPACE + http2::MAX_BLOCK);
+    let scratch = h2::hpack::MAX_LIST + if count != 0 { http2::HEAD_BLOCK } else { 0 };
+    (slots, count, sessions + scratch)
+}
+
 impl Worker {
     pub fn new(shared: &Shared, listeners: Vec<u32>, signals: u32) -> Option<Worker> {
         let poller = sys::poller();
@@ -677,13 +701,7 @@ impl Worker {
             });
         }
         // A connection takes a slot, and half the slots are for clients.
-        let mut wanted = false;
-        for listener in &shared.config.listeners {
-            if shared.config.servers[listener.servers[0]].http2 {
-                wanted = true;
-            }
-        }
-        let session_count = if wanted { slots / 2 } else { 0 };
+        let session_count = session_count(&shared.config);
         let mut sessions = reserved(session_count)?;
         let mut session_free = reserved(session_count)?;
         i = 0;
@@ -719,7 +737,7 @@ impl Worker {
             sessions,
             session_free,
             list: h2::hpack::List::new(),
-            block: vec![0u8; if wanted { http2::HEAD_BLOCK } else { 0 }],
+            block: vec![0u8; if session_count != 0 { http2::HEAD_BLOCK } else { 0 }],
         };
         worker.accept_more(true);
         if worker.poll_failed {
