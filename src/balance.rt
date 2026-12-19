@@ -10,11 +10,14 @@ pub const MAX_BACKENDS: usize = 64;
 
 /// Smooth weighted round robin over the eligible backends: add each weight
 /// to its running total, take the largest, and charge it the sum. With every
-/// backend eligible, each is chosen exactly `weight` times in any window of
-/// sum-of-weights choices.
+/// primary eligible, the worker's separate normal credits give each its
+/// weight per total-weight choices. See docs/readiness.md for the scope.
 #[total]
 pub fn round_robin(weights: &[u32], eligible: u64, current: &mut [i64]) -> Option<usize>
-    ensures { (k : ℕ) → result ≡ Some k → k < length weights.now × k < 64 }
+    ensures {
+        (k : ℕ) → result ≡ Some k →
+            k < length weights.now × k < 64 × bit_and eligible (2 ^ k) ≢ 0
+    }
 {
     if weights.len() > MAX_BACKENDS || current.len() < weights.len() {
         return None;

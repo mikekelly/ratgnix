@@ -19,13 +19,23 @@ FAULTS = [
     ("worker", "can_replay", "sent == 0 || idempotent_empty", "sent != 0 || idempotent_empty"),
     ("worker", "can_attempt", "tries == 0 || attempts < tries", "tries == 0 || attempts <= tries"),
     ("worker", "gap", "moved || old == NEVER", "moved && old == NEVER"),
-    ("balance", "round_robin", "\n    best\n}", "\n    Some(MAX_BACKENDS)\n}"),
+    ("balance", "round_robin", "if eligible & (1u64 << i) != 0 {\n            let weight",
+     "if eligible & (1u64 << i) == 0 {\n            let weight"),
+    ("sys", "event_at", "if index >= EVENTS {", "if index > EVENTS {"),
+    ("sys", "milliseconds", "Some(seconds * 1000 + nanos / 1_000_000)", "Some(seconds * 1000)"),
+    ("http/head", "find_end", "return Some(i + 4);", "return Some(i + 3);"),
+    ("http/body", "impl-Decoder-next", "Run { framing: i, data, state: MORE }",
+     "Run { framing: i, data: limit, state: MORE }"),
+    ("http/response", "response_body", "if to_head || status < 200 || status == 204 || status == 304 {",
+     "if to_head || status < 200 || status == 204 {"),
 ]
 
 
 def plant(project):
     for module, _, before, after in FAULTS:
-        file = project / "src" / (module + ".rt")
+        crate, _, base = module.rpartition("/")
+        root = project / "crates" / crate if crate else project
+        file = root / "src" / (base + ".rt")
         source = file.read_text()
         if source.count(before) != 1:
             raise ValueError("expected one occurrence of %r in %s" % (before, file))
@@ -36,7 +46,7 @@ def require_rejection(status, output):
     if status != 1:
         raise ValueError("expected a build failure, got exit status %d" % status)
     for module, name, _, _ in FAULTS:
-        goal = module + "-" + name
+        goal = module.rpartition("/")[2] + "-" + name
         if "error: `%s` has goals that its tactic doesn't prove" % goal not in output:
             raise ValueError("no proof failure for " + goal)
 
@@ -54,10 +64,10 @@ def main():
                 shutil.copytree(ROOT / name, project / name)
         plant(project)
         command = ["bazel", "--batch", "--output_base=" + str(base / "out"),
-                   "build", "--jobs=2", "--color=no"]
+                   "build", "--jobs=2", "--keep_going", "--color=no"]
         if len(sys.argv) == 2:
             command.append("--disk_cache=" + str(Path(sys.argv[1]).resolve()))
-        result = subprocess.run(command + ["//:ratgnix"], cwd=project, text=True,
+        result = subprocess.run(command + ["//:ratgnix", "//crates/http"], cwd=project, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
             require_rejection(result.returncode, result.stdout)
