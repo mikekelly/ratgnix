@@ -327,6 +327,24 @@ class Origin:
             else:
                 self._reply(conn, number, [("X-Origin", self.name)], b"status %d\n" % number, reason="Status", send_body=not to_head)
             return True
+        if action == "reset-content":
+            head = b"HTTP/1.1 205 Reset Content\r\n"
+            if number == 0:
+                conn.sendall(head + b"Content-Length: 0\r\n\r\n")
+                return True
+            if number == 1:
+                conn.sendall(head + b"Content-Length: 1\r\n\r\nX")
+            elif number in (2, 3, 4):
+                head += b"Transfer-Encoding: chunked\r\n\r\n"
+                if number == 4:
+                    conn.sendall(head)
+                    head = b""
+                    self.stopped.wait(0.08)
+                conn.sendall(head + (b"" if number == 2 else b"1\r\nX\r\n") + b"0\r\n\r\n")
+                return number == 2
+            else:
+                conn.sendall(head + b"Connection: close\r\n\r\n" + (b"" if number == 5 else b"X"))
+            return False
         if action == "interim":
             conn.sendall(b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n" * number)
             self._reply(conn, 200, [], b"after interim\n")

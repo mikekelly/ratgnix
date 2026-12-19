@@ -1910,7 +1910,7 @@ impl Worker {
             conn.close_after = true;
         }
         conn.response_head = true;
-        conn.response_body = Decoder::new(framing, self.response.length);
+        conn.response_body = Decoder::for_response(framing, self.response.length, self.response.status);
         conn.response_done = false;
         conn.reusable = !self.response.close && framing != response::BY_CLOSE;
         // The request can't be sent again now, so its head can go.

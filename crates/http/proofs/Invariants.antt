@@ -16,7 +16,7 @@ from Rattle.http.crate.given use
 
 abbrev pub body-impl-Decoder-next {𝓁} : body-impl-Decoder-next-given {𝓁, _}
 body-impl-Decoder-next = record {
-  loop-i = λ now. now.i ≤ now.length;
+  loop-i = λ now. now.i ≤ now.length × now.self.old.empty_only ≡ now.args.self.old.empty_only;
   loop-i-measure = λ now. now.length - now.i;
 }
 

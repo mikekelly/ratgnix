@@ -240,6 +240,27 @@ class Forwarding(ProxyCase):
             client.send(request(target="/status/500"))
             self.assertEqual(client.response().body, b"status 500\n")
 
+    def test_reset_content_preserves_empty_framing(self):
+        with Client(self.port) as client:
+            for case in (0, 2, 5):
+                client.send(request(target="/reset-content/%d" % case) + request(target="/healthz"))
+                found = client.response()
+                self.assertEqual((found.status, found.body), (205, b""), case)
+                self.assertEqual(client.response().body, b"ok\n")
+
+    def test_reset_content_cannot_forward_payload(self):
+        for case in (1, 3, 4, 6):
+            with self.subTest(case=case):
+                answer = once(self.port, request(target="/reset-content/%d" % case))
+                if case == 1 or not answer.startswith(b"HTTP/1.1 205 "):
+                    self.assertTrue(answer.startswith(b"HTTP/1.1 502 "), (case, answer))
+                else:
+                    # If the status has gone out, the proxy signals failure
+                    # by closing before the terminating chunk.
+                    head, body = answer.split(b"\r\n\r\n", 1)
+                    self.assertIn(b"Transfer-Encoding: chunked", head)
+                    self.assertEqual(body, b"", case)
+
     def test_http_1_0_client(self):
         data = once(self.port, b"GET /bytes/300 HTTP/1.0\r\n\r\n")
         head, body = data.split(b"\r\n\r\n", 1)

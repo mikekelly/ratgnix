@@ -38,6 +38,7 @@ const ENDED: u8 = 11;
 #[derive(Clone, Copy)]
 pub struct Decoder {
     pub kind: u8,
+    empty_only: bool,
     state: u8,
     remaining: u64,
     count: u8,
@@ -53,7 +54,18 @@ impl Decoder {
     {
         let state = if kind == NO_BODY || (kind == BY_LENGTH && length == 0) { ENDED } else { SIZE };
         let remaining = if kind == BY_LENGTH { length } else { 0 };
-        Decoder { kind, state, remaining, count: 0, trailer: 0, total: 0 }
+        Decoder { kind, empty_only: false, state, remaining, count: 0, trailer: 0, total: 0 }
+    }
+
+    /// A 205 has to consume its framing, including a possible final
+    /// zero-size chunk. No payload byte may be delivered to the client.
+    #[total]
+    pub fn for_response(kind: u8, length: u64, status: u16) -> Decoder
+        ensures { result.empty_only ≡ eqb status 205 }
+    {
+        let mut decoder = Decoder::new(kind, length);
+        decoder.empty_only = status == 205;
+        decoder
     }
 
     pub fn ended(&self) -> bool {
@@ -72,13 +84,17 @@ impl Decoder {
     pub fn next(&mut self, input: &[u8], limit: usize) -> Run
         ensures {
             result.framing + result.data ≤ length input.now × result.data ≤ limit ×
-            result.state ≤ 2
+            result.state ≤ 2 × self.new.empty_only ≡ self.old.empty_only ×
+            (self.old.empty_only ≡ true → result.data ≡ 0)
         }
     {
         if self.state == ENDED {
             return Run { framing: 0, data: 0, state: DONE };
         }
         if self.kind == BY_LENGTH {
+            if self.empty_only {
+                return bad(0);
+            }
             let data = least(self.remaining, input.len(), limit);
             self.remaining -= data as u64;
             self.total = self.total.saturating_add(data as u64);
@@ -89,6 +105,12 @@ impl Decoder {
             return Run { framing: 0, data, state: MORE };
         }
         if self.kind == BY_CLOSE {
+            if self.empty_only {
+                if !input.is_empty() {
+                    return bad(0);
+                }
+                return Run { framing: 0, data: 0, state: MORE };
+            }
             let data = if input.len() < limit { input.len() } else { limit };
             self.total = self.total.saturating_add(data as u64);
             return Run { framing: 0, data, state: MORE };
@@ -139,6 +161,9 @@ impl Decoder {
                     self.state = if self.remaining == 0 { TRAILER } else { DATA };
                 }
                 DATA => {
+                    if self.empty_only {
+                        return bad(i);
+                    }
                     let data = least(self.remaining, length - i, limit);
                     self.remaining -= data as u64;
                     self.total = self.total.saturating_add(data as u64);

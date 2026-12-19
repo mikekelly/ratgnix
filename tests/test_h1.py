@@ -393,6 +393,9 @@ class Responses(unittest.TestCase):
             (b"HTTP/1.0 200 OK\r\n\r\n", False, BY_CLOSE),
             (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", True, NO_BODY),
             (b"HTTP/1.1 204 No Content\r\n\r\n", False, NO_BODY),
+            (b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n", False, BY_LENGTH),
+            (b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n", False, BY_CHUNKS),
+            (b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n", False, NO_BODY),
             (b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n", False, NO_BODY),
             (b"HTTP/1.1 200 \r\nContent-Length: 5\r\n\r\n", False, BY_LENGTH),
         ):
@@ -402,6 +405,7 @@ class Responses(unittest.TestCase):
 
     def test_refused(self):
         for head in (
+            b"HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\n",
             b"HTTP/1.1 200 OK\nContent-Length: 5\n\n\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
             b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",

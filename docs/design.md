@@ -129,6 +129,8 @@ A backend's response goes through the same field rules. Its body length follows 
 
 An HTTP/1.0 client gets `Connection: close` and a body delimited by the close when the length is unknown.
 
+A [205 response](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.6) must carry zero payload bytes. Consume any empty chunk framing and reject a nonzero length or actual payload. A [304 response](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1) can describe a transfer coding for the corresponding representation. It ends at the head.
+
 ### HTTP/2 and HTTP/3 acceptance
 
 A request must satisfy [RFC 9113 §8](https://www.rfc-editor.org/rfc/rfc9113#section-8) or [RFC 9114 §4](https://www.rfc-editor.org/rfc/rfc9114#section-4): pseudo-header fields first and exactly once each, lowercase names, no connection-specific fields, `te` only as `trailers`, no CR, LF or NUL in any value, and a `content-length` equal to the bytes of data. A malformed request resets its stream with a protocol error and never reaches a backend. `cookie` fields are joined with `; `. The body goes to the backend with `Content-Length` when one was declared, and chunked otherwise.

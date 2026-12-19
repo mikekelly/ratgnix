@@ -132,6 +132,11 @@ pub fn parse(head: &[u8], out: &mut Response) -> bool {
     if (status < 200 || status == 204) && (out.chunked || out.has_length) {
         return false;
     }
+    // A 205 still uses normal message framing, but it cannot carry
+    // content. The decoder checks this for chunked or close framing.
+    if status == 205 && out.has_length && out.length != 0 {
+        return false;
+    }
     hops.apply(head, &mut out.fields, count);
     out.close = hops.close || out.minor == 0;
     true
