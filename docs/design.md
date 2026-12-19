@@ -2,7 +2,7 @@
 
 This is the contract to build against. [Proof and test obligations](properties.md) track evidence separately, and the [build log](log.md) records what exists. Nothing here is implemented until the log says so.
 
-ratgnix is a reverse proxy. It terminates HTTP from untrusted clients, picks a backend from a configured group, and relays the exchange over HTTP/1.1. It serves no files, caches nothing and rewrites nothing.
+ratgnix is a reverse proxy. It terminates HTTP from untrusted clients, picks a backend from a configured group, and relays the exchange over HTTP/1.1. It serves no files, caches no content and preserves the original path and query. It rewrites message framing and configured fields.
 
 ## Interface first
 
@@ -11,7 +11,7 @@ ratgnix [-c FILE] [-t] [-v]
 ```
 
 * `-c FILE` names the configuration. The default is `ratgnix.conf` in the working directory.
-* `-t` parses and validates the configuration, opens no socket, and exits 0 or 1.
+* `-t` validates the supported configuration and reports buffer, failure-window, idle-index and descriptor budgets. It opens no listener and exits 0 or 1. It does not reserve the budget or test port availability.
 * `-v` prints the version.
 * Exit status is 0 after a graceful stop and 1 for a configuration or startup error. A startup error serves nothing: every listener binds or none does.
 * Errors go to standard error, one line each. The access log is off unless configured.
@@ -79,7 +79,7 @@ http {
 | location | `proxy_http_version 1.1` | 1.1 | Accepted only with this value. |
 | location | `proxy_set_header NAME VALUE` | `Host $proxy_host` | A literal, the empty string to remove a header, or exactly one of `$host`, `$http_host`, `$proxy_host`, `$remote_addr`, `$proxy_add_x_forwarded_for`, `$scheme`. At most 16. `Connection` is the proxy's own and a setting for it is ignored. A backend always gets exactly one `Host`: when the request names none, `$host` and `$http_host` give `$proxy_host`. |
 | location | `proxy_connect_timeout T`, `proxy_read_timeout T`, `proxy_send_timeout T` | 60s | Connecting; gap between reads from the backend; gap between writes to it. |
-| location | `proxy_next_upstream error timeout \| off`, `proxy_next_upstream_tries N` | `error timeout`, 0 | Whether to try another backend, and how many in total. 0 means every backend once. |
+| location | `proxy_next_upstream error timeout \| off`, `proxy_next_upstream_tries N` | `error timeout`, 0 | Whether to try another backend, and how many in total. 0 allows every backend once, with the solo reconnect exception below. |
 | location | `proxy_buffering off`, `proxy_request_buffering off` | off | Accepted only with `off`. ratgnix always streams. |
 | location | `return CODE [TEXT]` | | A local response, 200–599, with an optional literal body. |
 
@@ -95,7 +95,7 @@ Sizes take `k` and `m`. Times take `ms`, `s`, `m` and `h`, and a bare number is 
 | Client | TLS 1.3 ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446)) | `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256`. X25519 and P-256 key exchange. ECDSA P-256 certificates. SNI and ALPN. No client certificates, resumption, early data or older versions. |
 | Backend | HTTP/1.1 | Cleartext, persistent connections, one exchange at a time per connection. No TLS, HTTP/2 or name resolution towards backends. |
 
-Rattle's library has no cryptography, and calling C would turn each contract into an axiom and void the executable's verdict. TLS and QUIC are therefore written in Rattle. Rattle makes no claim about timing or other side channels, so neither does ratgnix. See [the proof plan](properties.md#what-is-not-claimed).
+The plan calls for TLS and QUIC in Rattle to avoid foreign axioms. Those protocols are prospective. Rattle makes no claim about timing or other side channels, so neither does ratgnix. See [the proof plan](properties.md#what-is-not-claimed).
 
 Not in v0: `Upgrade` tunnelling (WebSocket), `CONNECT`, trailers (parsed and dropped, so no gRPC), 1xx responses from backends other than the proxy's own `100 Continue`, RSA certificates, active health checks, redirects with variables, and name resolution. WebSocket tunnelling is the first item after the milestones below.
 
@@ -135,15 +135,15 @@ A request must satisfy [RFC 9113 §8](https://www.rfc-editor.org/rfc/rfc9113#sec
 
 ## State and resource limits
 
-One process runs `worker_processes` threads. Each owns an epoll instance, its own `SO_REUSEPORT` listeners, its connection slots, its buffer pool, its timers and its idle backend connections. Workers share only the backends' in-flight counts and failure marks, as atomics. A QUIC connection stays on the worker that received its first packet, so a client whose address changes loses the connection.
+One process runs `worker_processes` threads. Each owns an epoll instance, its own `SO_REUSEPORT` listeners, its connection slots, its buffer pool, its timers and its idle backend connections. Workers share immutable configuration, atomic startup and shutdown flags, and one mutex per upstream for its in-flight counts, failure histories, marks and probes. Socket IO occurs outside these locks. A QUIC connection stays on the worker that received its first packet, so a client whose address changes loses the connection.
 
-All slots and buffers are allocated before the first `accept`. After that the request path allocates nothing, so load cannot exhaust the heap from inside the process. An idle connection holds no buffer. Numbers marked † are provisional until the milestone that implements them.
+All HTTP/1 slots and relay buffer capacity are reserved before the first `accept`. An idle slot can return buffers to the pool. [P3](properties.md) still requires evidence that no request path allocates and stack use stays bounded. Numbers marked † are provisional until the milestone that implements them.
 
 | Limit | Value | When reached |
 | --- | ---: | --- |
 | Connections per worker | `worker_connections`, half of them clients | Stop accepting. New TCP connections wait in the kernel's backlog, and new QUIC handshakes are dropped. |
-| Memory per worker | `worker_connections` × 64 KiB, allocated at start | — |
-| File descriptors | The process's limit, which Rattle can neither read nor raise. Start with `ulimit -n` above `worker_processes` × `worker_connections`. | Stop accepting until a connection closes, or `503` when a backend socket can't be made |
+| Memory per worker | `worker_connections` × 64 KiB of HTTP/1 relay buffers plus metadata, stacks and runtime overhead | — |
+| File descriptors | The process's limit, which Rattle can neither read nor raise. Use the `-t` estimate plus headroom for inherited and temporary descriptors. | Stop accepting until a connection closes, or `503` when a backend socket can't be made |
 | Request or response head | 16 KiB, 100 fields | `431` to a client, `502` for a backend |
 | Buffers | Two of 32 KiB for each busy connection, one per direction | Stop reading the faster side |
 | Interim responses from a backend | 8 per request | `502` |
@@ -163,14 +163,15 @@ All slots and buffers are allocated before the first `accept`. After that the re
 
 * **Selection.** Smooth weighted round robin by default, with the position kept per worker. `least_conn` uses the shared in-flight counts, scaled by weight, and breaks ties by round robin. A `backup` backend is used only when no primary is eligible. A `down` backend is never used.
 * **Failure marks.** A failure is a refused or timed-out connect, or an error or timeout before a complete response head. After `max_fails` failures within `fail_timeout`, the backend is ineligible for `fail_timeout`. Then one request probes it. `max_fails=0` disables marking. If every backend is marked, the marks are cleared and the request is tried anyway, since a wrong guess about health is cheaper than refusing all traffic.
-* **Retries.** A request moves to another backend only if no byte of the response has reached the client and no byte of the request body has been sent. After the request head has been sent, only `GET`, `HEAD`, `OPTIONS`, `PUT` and `DELETE` without a body are retried. A reused idle connection that fails before any response byte counts as a retry, not as a backend failure.
-* **Idle connections.** A backend connection returns to the idle set only after a complete response with known framing, and only if neither side asked to close. An unexpected byte or a close while idle discards it.
+* **Retries.** A request moves to another backend only if no byte of the response has reached the client and no byte of the request body has been sent. After the request head has been sent, only `GET`, `HEAD`, `OPTIONS`, `PUT` and `DELETE` without a body are retried. Failure on a reused idle connection before any response byte consumes an attempt without penalizing the backend. A group of one may reconnect once on a new socket when the replay rules and configured attempt limit allow it.
+* **Idle connections.** A backend connection returns to the idle set only after a complete response with known framing, and only when the backend permits reuse and the request finished sending. Client connection closure is independent. Observed idle data or closure disqualifies that socket.
 
 ## Failures
 
 | Event | Client sees | Proxy does |
 | --- | --- | --- |
-| Malformed or ambiguous request | `400`-class response, then close (HTTP/1). Stream reset (HTTP/2, HTTP/3). | Forwards nothing |
+| Malformed or ambiguous request head | `400`-class response, then close (HTTP/1). Stream reset (HTTP/2, HTTP/3). | Forwards nothing |
+| Invalid framing discovered while streaming a body | Error if still possible, otherwise abort | Discards the backend connection. Earlier bytes may already have reached the application. |
 | Slow or stalled client | `408` if the head or the body is late and no response has started, otherwise close | Releases the slot at the deadline |
 | No location matches | `404` | — |
 | Every backend is `down`, or every attempt failed to connect | `502` | Marks failures |
@@ -183,15 +184,15 @@ All slots and buffers are allocated before the first `accept`. After that the re
 | `SIGTERM` | `Connection: close`, `GOAWAY`, then orderly close | Closes listeners and idle connections, finishes exchanges up to `worker_shutdown_timeout`, exits 0 |
 | Process abort: a panic, heap or stack exhaustion, or a kill | Every connection drops | Nothing. A supervisor must restart it. See below. |
 
-In Rattle a panic aborts the whole process, and Rattle cannot start a child process, so there is no master to restart a worker. One reachable panic would be a remote kill switch for every client. The central proof goal is therefore that no input can cause one, and the design keeps the other causes of abort outside an attacker's reach: no allocation after startup, no recursion over input, and fixed slot counts.
+In Rattle a panic aborts the whole process, and Rattle cannot start a child process, so there is no master to restart a worker. One reachable panic would be a remote kill switch for every client. The proof plan targets no reachable panic, no allocation after startup, no recursion over input, and fixed slot counts. See the [readiness review](readiness.md) for the remaining gaps.
 
 ## Trust
 
 | Party | Trusted for | Not trusted for |
 | --- | --- | --- |
 | Clients | Nothing | Everything. Any byte sequence, any timing, any number of connections up to what the kernel admits. |
-| Backends | The content they serve to their own clients | Framing. A backend's response is validated like a request, and a hostile one cannot crash the proxy or reach another exchange. |
+| Backends | Content and, when kept alive, sending one corresponding response per request. Disable reuse for untrusted peers. | Message syntax and lengths. Responses are validated independently. |
 | Configuration, certificate and key files | Being what the operator meant | — |
-| The kernel, the processor and the Rattle toolchain | See [Rattle's threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) | — |
+| The kernel, the processor and the Rattle toolchain | See [Rattle's threat model](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md) | — |
 
 ratgnix does not limit request rates, authenticate anyone or filter content. A client can still exhaust file descriptors, kernel memory or bandwidth, and a deployment needs the usual limits outside the process.
