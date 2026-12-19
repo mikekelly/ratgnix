@@ -100,7 +100,7 @@ impl Table {
         let entry = self.entries[self.oldest % MAX_ENTRIES];
         let cost = entry.name as usize + entry.value as usize + OVERHEAD;
         self.size = if self.size > cost { self.size - cost } else { 0 };
-        self.oldest = (self.oldest + 1) % MAX_ENTRIES;
+        self.oldest = (self.oldest % MAX_ENTRIES + 1) % MAX_ENTRIES;
         self.count -= 1;
         if self.count == 0 {
             self.used = 0;
@@ -132,7 +132,7 @@ impl Table {
             }
             return;
         }
-        while self.count > 0 && (self.size > self.limit - cost || self.count >= MAX_ENTRIES) {
+        while self.count > 0 && (self.size > self.limit.saturating_sub(cost) || self.count >= MAX_ENTRIES) {
             self.evict();
         }
         if self.count >= MAX_ENTRIES {
@@ -272,11 +272,11 @@ fn integer(block: &[u8], at: &mut usize, bits: u32) -> Option<usize> {
         }
         let byte = block[*at] as usize;
         *at += 1;
-        value += (byte & 0x7f) << shift;
+        value = match value.checked_add((byte & 0x7f) << shift) {
+            Some(v) if v <= MAX_INTEGER => v,
+            _ => return None,
+        };
         shift += 7;
-        if value > MAX_INTEGER {
-            return None;
-        }
         if byte & 0x80 == 0 {
             return Some(value);
         }
@@ -359,7 +359,7 @@ fn decode_fields(block: &[u8], table: &mut Table, list: &mut List) -> u8 {
     list.clear();
     let mut at = 0;
     let mut fields_seen = false;
-    let mut updates = 0;
+    let mut updates = 0u8;
     while at < block.len() {
         let first = block[at];
         if first & 0xe0 == 0x20 {
@@ -370,10 +370,10 @@ fn decode_fields(block: &[u8], table: &mut Table, list: &mut List) -> u8 {
                 Some(limit) => limit,
                 None => return MALFORMED,
             };
-            updates += 1;
-            if fields_seen || limit > MAX_TABLE || updates > 2 {
+            if fields_seen || limit > MAX_TABLE || updates >= 2 {
                 return MALFORMED;
             }
+            updates += 1;
             table.resize(limit);
             continue;
         }
@@ -441,6 +441,9 @@ fn decode_fields(block: &[u8], table: &mut Table, list: &mut List) -> u8 {
                     return TOO_LARGE;
                 }
                 list.bytes[base..base + name_length].copy_from_slice(name);
+            }
+            if name_length > room {
+                return TOO_LARGE;
             }
             value_length = match string(block, &mut at, &mut list.bytes, base + name_length) {
                 Ok(length) => length,

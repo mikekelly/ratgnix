@@ -101,7 +101,7 @@ pub fn put_number(out: &mut Writer, value: u64) {
     } else if value < 1 << 62 {
         out.byte(0xc0 | (value >> 56) as u8);
         let mut shift = 56u32;
-        while shift > 0 {
+        while shift >= 8 {
             shift -= 8;
             out.byte((value >> shift) as u8);
         }

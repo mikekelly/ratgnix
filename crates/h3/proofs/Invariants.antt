@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    length, ◌≤◌
+from Rattle.h3.crate.given use
+    frame-impl-Frames-next-given, frame-put_number-given
+
+abbrev pub frame-put_number {𝓁} : frame-put_number-given {𝓁, _}
+frame-put_number = record {
+  loop-shift = λ now. now.shift ≤ 56;
+}
+
+abbrev pub frame-impl-Frames-next {𝓁} : frame-impl-Frames-next-given {𝓁, _}
+frame-impl-Frames-next = record {
+  loop-self = λ now. now.at ≤ length now.bytes.now;
+}
