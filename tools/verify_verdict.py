@@ -1,74 +1,141 @@
 #!/usr/bin/env python3
-"""Check the release binary against the pinned Rattle rule's action graph.
+"""Match the three tested executables to the pinned Rattle rule's actions.
 
-Read Bazel aquery JSON from stdin. The graph describes the intended build.
-Comparing the published file with the verifier output also checks which
-bytes are being tested and packaged. Trust in Bazel and Rattle still applies.
+Read Bazel aquery JSON from stdin. This guards against build/configuration
+drift. The compiler, Bazel and the integrity of the build host remain trusted.
 """
 
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
+
+COMPILER = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
+LIBRARY = {"access", "alloc", "core", "global", "heap", "os", "std"}
+OMISSIONS = {
+    "alloc": {"alloc-unproved", "object-unproved", "vec-unproved"},
+    "core": {"any-outline-unproved", "mem-unproved", "object-unproved", "slice-disjoint-unproved"},
+    "std": {"error-unproved", "object-unproved", "rc-object-counts-unproved",
+            "string-unproved", "sync-arc-object-counts-unproved"},
+}
+PROGRAMS = {"ratgnix": "ratgnix", "h1check": "tools/h1check/h1check", "h2check": "tools/h2check/h2check"}
+COMPILER_PATH = "external/rattle+/rattle"
+
+
+def digest(file):
+    checksum = hashlib.sha256()
+    with file.open("rb") as data:
+        for block in iter(lambda: data.read(1048576), b""):
+            checksum.update(block)
+    return checksum.hexdigest()
 
 
 def required(args, flag):
-    if args.count(flag) != 1 or args[-1] == flag:
+    if args.count(flag) != 1 or args[-1] == flag or any(a.startswith(flag + "=") for a in args):
         raise ValueError("missing or ambiguous %s in Rattle action" % flag)
     return args[args.index(flag) + 1]
 
 
-def verify(graph, binary):
-    """Refuse a dev build, foreign verdict, project proof exclusion or axiom."""
-    verdicts = []
-    theorems = set()
+def crate_path(crate):
+    if crate in LIBRARY:
+        return "external/rattle+/library/%s/%s" % (crate, crate)
+    if crate in PROGRAMS:
+        return PROGRAMS[crate]
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", crate):
+        raise ValueError("unexpected crate name " + crate)
+    return "crates/%s/%s" % (crate, crate)
+
+
+def verify(graph, bindir):
+    """Reject dev builds, foreign verdicts, new omissions and unpinned tools."""
+    verdicts = {}
+    theorems = {}
     omitted = set()
+    prefix = None
     for action in graph.get("actions", []):
         name = action["mnemonic"]
         if name not in ("RattleTheorem", "RattleVerdict"):
-            continue
+            raise ValueError("unexpected action " + name)
+        step = name[6:].lower()
         args = action["arguments"]
+        if len(args) < 2 or args[1] != step:
+            raise ValueError("unexpected Rattle command for " + name)
         crate = required(args, "--crate-name")
         output = required(args, "--output")
-        if any(arg.split("=", 1)[0] in ("--axiom", "--unproved") for arg in args):
-            raise ValueError("axiom or unproved build in " + output)
+        if prefix is None:
+            match = re.fullmatch(r"(bazel-out/[a-zA-Z0-9_.-]+/bin/)" + re.escape(COMPILER_PATH), args[0])
+            if not match:
+                raise ValueError("unexpected Rattle executable " + args[0])
+            prefix = match[1]
+        if args[0] != prefix + COMPILER_PATH:
+            raise ValueError("multiple Rattle executables")
+        if output != prefix + crate_path(crate) + "." + step:
+            raise ValueError("unexpected output " + output)
         for i, arg in enumerate(args):
+            if arg.split("=", 1)[0] in ("--axiom", "--unproved", "--if-io-tests"):
+                raise ValueError("axiom or unproved build in " + output)
             if arg.split("=", 1)[0] == "--unproved-module":
-                # The pinned Rattle libraries have explicit omissions.
-                # Its executable verdict rejects runtime use of these.
-                if (arg != "--unproved-module" or i + 1 >= len(args)
-                        or crate not in {"core", "alloc", "std"}
-                        or "/external/" not in output or "/library/%s/" % crate not in output):
+                if (step != "theorem" or arg != "--unproved-module" or i + 1 >= len(args)
+                        or args[i + 1] not in OMISSIONS.get(crate, set())):
                     raise ValueError("unexpected unproved module in " + output)
                 omitted.add(crate + "::" + args[i + 1])
-        if name == "RattleTheorem":
-            theorems.add(crate)
-        elif crate == "ratgnix" and output.endswith("/bin/ratgnix.verdict"):
-            verdicts.append(output)
+        if step == "theorem":
+            if crate in theorems:
+                raise ValueError("duplicate theorem for " + crate)
+            theorems[crate] = output
+        else:
+            if crate not in PROGRAMS or crate in verdicts:
+                raise ValueError("unexpected or duplicate verdict for " + crate)
+            if crate == "ratgnix" and (args.count("-O3") != 1 or args.count("--whole-program") != 1):
+                raise ValueError("missing release optimization flags")
+            verdicts[crate] = (output, args)
 
-    if len(verdicts) != 1 or "ratgnix" not in theorems:
-        raise ValueError("missing or ambiguous ratgnix theorem/verdict")
-    verdict = binary.with_suffix(".verdict")
-    if binary.with_suffix(".verdict.axioms").exists():
-        raise ValueError("unexpected .verdict.axioms")
-    data = binary.read_bytes()
-    if not data or data != verdict.read_bytes():
-        raise ValueError("published binary differs from verifier output")
+    if set(verdicts) != set(PROGRAMS):
+        raise ValueError("missing executable verdict")
+    if not (LIBRARY | set(PROGRAMS) | {"http", "h2"}) <= set(theorems):
+        raise ValueError("missing required theorem")
+    # The verdict consumes either a sliced theorem or the typing step's
+    # checked copy. Report just the server's own closure as its evidence.
+    programs = {}
+    for crate, path in PROGRAMS.items():
+        output, args = verdicts[crate]
+        required_inputs = LIBRARY | {crate, "http"}
+        if crate == "h2check":
+            required_inputs.add("h2")
+        linked = set()
+        for dep, theorem in theorems.items():
+            if theorem in args or theorem.removesuffix(".theorem") + ".typing" in args:
+                linked.add(dep)
+        if not required_inputs <= linked:
+            raise ValueError("missing verdict inputs for %s: %s" % (crate, sorted(required_inputs - linked)))
+        binary = bindir / path
+        if binary.with_suffix(".verdict.axioms").exists():
+            raise ValueError("unexpected .verdict.axioms for " + crate)
+        checksum = digest(binary)
+        if not binary.stat().st_size or checksum != digest(binary.with_suffix(".verdict")):
+            raise ValueError("published binary differs from verifier output for " + crate)
+        programs[crate] = {"sha256": checksum, "verdict_output": output, "theorem_actions": sorted(linked)}
+    server = programs.pop("ratgnix")
     return {
-        "ratgnix_sha256": hashlib.sha256(data).hexdigest(),
-        "verdict_output": verdicts[0],
-        "theorem_actions": sorted(theorems),
+        "ratgnix_sha256": server.pop("sha256"),
+        **server,
+        "test_programs": programs,
         "library_omissions": sorted(omitted),
     }
 
 
 def main():
     try:
-        report = verify(json.load(sys.stdin), Path("bazel-bin/ratgnix"))
-        report["commit"] = os.environ["GITHUB_SHA"]
-        report["run"] = os.environ["GITHUB_RUN_ID"]
-        report["compiler_sha256"] = hashlib.sha256(Path("../rattle/rattle/build/rattle").read_bytes()).hexdigest()
+        bindir = Path("bazel-bin")
+        report = verify(json.load(sys.stdin), bindir)
+        report["commit"] = os.environ.get("GITHUB_SHA")
+        report["run"] = os.environ.get("GITHUB_RUN_ID")
+        for compiler in (Path("../rattle/rattle/build/rattle"), bindir / COMPILER_PATH):
+            if digest(compiler) != COMPILER:
+                raise ValueError("unrecognized compiler " + str(compiler))
+        report["compiler_sha256"] = COMPILER
         print(json.dumps(report, indent=2, sort_keys=True))
     except (KeyError, ValueError, OSError) as error:
         sys.exit("cannot establish the executable verdict: %s" % error)
