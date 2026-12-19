@@ -199,3 +199,51 @@ The cost of this shape is that each stream takes a slot and two 32 KiB buffers w
 - `h2spec --strict` still flags a handful of cases, which are being compared with RFC 9113 one by one.
 - Upload throughput per stream is one 16 KiB window per round trip.
 - Request and response trailers are dropped, so gRPC does not work.
+
+## 2026-12-18 · TLS 1.3 on the listeners
+
+### What was built
+
+[`crates/tls`](../crates/tls) is TLS 1.3 for a server in about 2,900 lines of Rattle with nothing foreign under it: SHA-256, HMAC and HKDF, ChaCha20-Poly1305, X25519, ECDSA signing over P-256 with RFC 6979 nonces, the record layer, a ClientHello parser, the handshake as a state machine over bytes, and a reader for PEM certificates and keys. It does no IO. [`src/worker/secure.rt`](../src/worker/secure.rt) puts it under the two functions where a client's bytes meet its socket, so the exchange code and the HTTP/2 code are the same as on a plain listener.
+
+### Choices and what they cost
+
+- **One suite, one group, one signature scheme**: ChaCha20-Poly1305, X25519 and ECDSA P-256. That is the smallest set that browsers, curl, OpenSSL, Go and rustls all offer and that public authorities issue certificates for. It is less than RFC 8446 §9.1 requires (AES-128-GCM and P-256 key exchange are mandatory), a client restricted to those is refused, and an RSA certificate cannot be used.
+- **No tickets**, so every connection pays a full handshake.
+- **Field arithmetic wraps** instead of trapping. A wrong bound there would give one client a failed handshake and not every client a dead process. The results are checked against the RFCs' vectors and against OpenSSL, and are not yet proved.
+- **Nothing is claimed about timing.** The code that handles secrets has no branch or table index that depends on them, and nothing checks what the compiler made of it.
+
+### What review and the tests found
+
+- The handshake waited for more bytes when a 5-byte record came where the client's `Finished` was due. It now checks the message header as it arrives.
+- A record that had been read from the socket while the slot's input was exactly full was left behind if the request then ended, because nothing said that more input was at hand. Found by review before the first run. The first test written for it passed against a build with the fault put back, and was rewritten until it failed there.
+- `flush` could return with a sealed record not yet offered to the socket, and `close_notify` could follow output that had been dropped, telling the client that a cut response was whole. Both found by review.
+- Two hosted runs failed on tests and not on the code. OpenSSL 3.0 there words one line of `s_client` output differently from 3.5 here. And a test sent a whole over-long record and expected the alert for it, when the server refuses such a record from its header and closes with the rest unread, which resets the connection and can take the alert with it. The test now sends the header alone, and the design says that an alert is not waited for.
+
+Four builds with one fault each (a held record forgotten, a TLS state not given back, a goodbye after a cut response, a refusal in place of waiting when key-update answers pile up) each fail the test written for that fault.
+
+### Evidence
+
+- 108 tests in three files. The primitives against RFC vectors and OpenSSL. The handshake core driven as a process on a socket. The proxy itself behind an `ssl` listener: curl in HTTP/1.1 and HTTP/2 with certificate verification, 3 MB downloads and 2.5 MB uploads through an origin that reads slowly, `openssl s_client`, certificate selection by name, handshakes in pieces and stalled at each stage, key updates, every ending, a pool of seven TLS states surviving 60 abandoned connections, and a check that clients which only wait cost the proxy no processor time.
+- 400,000 damaged hellos through the parser, and 1,800 connections of random records over three seeds at the proxy, after which it served at full capacity. No crash or leak was found, which is not to say there is none.
+- The whole suite is 339 tests.
+- `crates/tls` and the worker carry no no-panic contract yet. For them the hosted run is a build and a test run on checked executables.
+
+### Measured
+
+One worker each, on the two-core builder that also runs the client and the origin, so these compare the two proxies under the same conditions and say little about either alone. Proxy time is the processor time of the proxy's own process.
+
+| | ratgnix | nginx 1.30.9, same suite | nginx, its default suite |
+| --- | ---: | ---: | ---: |
+| Full handshakes, proxy time each | 280 µs | 440–480 µs | 510–520 µs |
+| 256 MiB download, proxy time per GiB | 4.4 s | 3.8 s | 2.9 s |
+| 256 MiB download, rate | 155 MiB/s | 257 MiB/s | 332 MiB/s |
+
+The same download through ratgnix without TLS takes 0.5 s of proxy time per GiB, so nearly all of the 4.4 s is the cipher, which is written one block at a time. A handshake's two expensive steps measure 58 µs for X25519 (OpenSSL: 62 µs) and 85 µs for the signature (OpenSSL: 37 µs).
+
+### Known gaps
+
+- Bulk transfer over TLS is slower than nginx. The cipher is the next thing to speed up.
+- AES-128-GCM, P-256 key exchange and RSA certificates. HTTP/3 needs the first of these for its initial packets.
+- No proofs yet for the primitives or the state machine (P12 and P13 in the [proof plan](properties.md)).
+- A certificate is read once, at startup.

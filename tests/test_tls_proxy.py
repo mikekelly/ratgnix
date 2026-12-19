@@ -490,7 +490,9 @@ class Open(Secure):
         cases = [
             ("a record that does not open", lambda c: c.send(c.write.seal(tlslib.DATA, b"x")[:-1] + b"\x00"), 20),
             ("a record in the clear", lambda c: c.send(tlslib.record(tlslib.DATA, b"GET / HTTP/1.1\r\n\r\n")), 20),
-            ("a record that is too long", lambda c: c.send(struct.pack(">BHH", 23, 0x0303, 16641) + bytes(16641)), 22),
+            # Its header is enough, and all that is sent: what the proxy
+            # left unread could take the alert with it when it closes.
+            ("a record that is too long", lambda c: c.send(struct.pack(">BHH", 23, 0x0303, 16641)), 22),
             ("a handshake message", lambda c: c.send_sealed(tlslib.HANDSHAKE, b"\x01\x00\x00\x00"), 10),
             ("a key update that asks for nonsense", lambda c: c.send_sealed(tlslib.HANDSHAKE, b"\x18\x00\x00\x01\x02"), 47),
             ("a record of no known kind", lambda c: c.send_sealed(99, b"x"), 10),

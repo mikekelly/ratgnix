@@ -66,8 +66,8 @@ http {
 | upstream | `keepalive N` | 0 | Idle upstream connections kept per worker for this group, 0–1,024. |
 | server | `listen [IP:]PORT [ssl \| quic] [default_server]` | | A TCP listener, a TLS listener, or a UDP listener for HTTP/3. `reuseport` is accepted and always on. At most 16 listeners. |
 | server | `server_name NAME …` | | Exact names and `*.suffix` wildcards, matched without case. The first server on a listener is its default. |
-| server | `http2 on \| off` | off | On a plain listener, serve a connection that opens with the HTTP/2 preface as HTTP/2. The listener's default server decides for the listener. Offering `h2` by ALPN waits for TLS. |
-| server | `ssl_certificate FILE`, `ssl_certificate_key FILE` | | A PEM chain and its ECDSA P-256 private key. Required with `ssl` or `quic`. |
+| server | `http2 on \| off` | off | On a TLS listener, offer `h2` by ALPN and serve HTTP/2 when the handshake agrees it. On a plain listener, serve a connection that opens with the HTTP/2 preface as HTTP/2. The listener's default server decides for the listener. |
+| server | `ssl_certificate FILE`, `ssl_certificate_key FILE` | | A PEM chain of at most 15 KiB, leaf first, and the leaf's ECDSA P-256 private key, unencrypted, as SEC1 (`EC PRIVATE KEY`) or PKCS#8 (`PRIVATE KEY`). A relative name is looked for beside the configuration file. Both are read and matched at startup and by `-t`, and not again. Required with `ssl` or `quic`. |
 | server | `ssl_protocols TLSv1.3` | TLSv1.3 | Accepted only with this value. |
 | server | `client_max_body_size SIZE` | 1m | Largest request body. 0 removes the limit. |
 | server | `client_header_timeout T`, `client_body_timeout T`, `send_timeout T` | 60s | Whole request head; gap between body reads; gap between writes to the client. |
@@ -92,10 +92,10 @@ Sizes take `k` and `m`. Times take `ms`, `s`, `m` and `h`, and a bare number is 
 | Client | HTTP/1.1 and HTTP/1.0 ([RFC 9112](https://www.rfc-editor.org/rfc/rfc9112)) | Cleartext and over TLS. Keep-alive, pipelining, chunked bodies, `Expect: 100-continue`. |
 | Client | HTTP/2 ([RFC 9113](https://www.rfc-editor.org/rfc/rfc9113), [RFC 7541](https://www.rfc-editor.org/rfc/rfc7541)) | Over TLS by ALPN `h2`, and cleartext by prior knowledge. No `Upgrade: h2c`, no server push. Priority signals are parsed and ignored. |
 | Client | HTTP/3 ([RFC 9114](https://www.rfc-editor.org/rfc/rfc9114), [RFC 9204](https://www.rfc-editor.org/rfc/rfc9204)) | Over QUIC version 1 ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000), [9001](https://www.rfc-editor.org/rfc/rfc9001), [9002](https://www.rfc-editor.org/rfc/rfc9002)). QPACK with a dynamic table capacity of 0. No 0-RTT, no migration, no datagrams, no push. |
-| Client | TLS 1.3 ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446)) | `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256`. X25519 and P-256 key exchange. ECDSA P-256 certificates. SNI and ALPN. No client certificates, resumption, early data or older versions. |
+| Client | TLS 1.3 ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446)) | `TLS_CHACHA20_POLY1305_SHA256`, X25519 key exchange and ECDSA P-256 certificates (`ecdsa_secp256r1_sha256`), one of each. SNI and ALPN. No client certificates, resumption, early data or older versions. `TLS_AES_128_GCM_SHA256` and P-256 key exchange, which [RFC 8446 §9.1](https://www.rfc-editor.org/rfc/rfc8446#section-9.1) requires, are not written yet: a client that offers neither X25519 nor ChaCha20-Poly1305 is refused with `handshake_failure`. Current browsers, curl, OpenSSL, Go and rustls offer both. |
 | Backend | HTTP/1.1 | Cleartext, persistent connections, one exchange at a time per connection. No TLS, HTTP/2 or name resolution towards backends. |
 
-The plan calls for TLS and QUIC in Rattle to avoid foreign axioms. Those protocols are prospective. Rattle makes no claim about timing or other side channels, so neither does ratgnix. See [the proof plan](properties.md#what-is-not-claimed).
+TLS is written in Rattle ([`crates/tls`](../crates/tls)), with no foreign code under it, and QUIC is to be. HTTP/3 and QUIC are prospective. Rattle makes no claim about timing or other side channels, so neither does ratgnix: the code that touches secrets is written without branches or table lookups that depend on them, and nothing checks that the compiler keeps it so. See [the proof plan](properties.md#what-is-not-claimed).
 
 Not in v0: `Upgrade` tunnelling (WebSocket), `CONNECT`, trailers (parsed and dropped, so no gRPC), 1xx responses from backends other than the proxy's own `100 Continue`, RSA certificates, active health checks, redirects with variables, and name resolution. WebSocket tunnelling is the first item after the milestones below.
 
@@ -104,7 +104,7 @@ Not in v0: `Upgrade` tunnelling (WebSocket), `CONNECT`, trailers (parsed and dro
 Every transport reduces a request to the same structure: a method, a target, an authority, a list of validated fields and a body framing. The backend request is serialized from that structure. No request byte reaches a backend without passing the validator, and no client's framing is copied.
 
 1. **Reject, never repair.** A request that could be read two ways gets `400` and the connection closes. The list in the next section is exhaustive for HTTP/1.
-2. **Route.** Pick the server by the listener, then by SNI or the authority. Match the path as in [nginx location selection](https://nginx.org/en/docs/http/ngx_http_core_module.html#location). Split off the query first. Decode percent escapes once, including encoded slashes, resolve dot segments and merge slashes. Refuse malformed escapes, traversal above root, backslashes, C0 controls and DEL in that path. Forward the original path and query bytes as with [proxy_pass without a URI](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass). An absolute target with no path gets a slash. The origin has to agree on decoding and enforce its own access policy.
+2. **Route.** Pick the server by the listener, then by the request's authority. Over TLS the name in the handshake picks the certificate and nothing else, as in nginx. Match the path as in [nginx location selection](https://nginx.org/en/docs/http/ngx_http_core_module.html#location). Split off the query first. Decode percent escapes once, including encoded slashes, resolve dot segments and merge slashes. Refuse malformed escapes, traversal above root, backslashes, C0 controls and DEL in that path. Forward the original path and query bytes as with [proxy_pass without a URI](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass). An absolute target with no path gets a slash. The origin has to agree on decoding and enforce its own access policy.
 3. **Rewrite fields.** Drop `Connection` and every field it names, `Keep-Alive`, `Proxy-Connection`, proxy authentication fields, `TE`, `Transfer-Encoding`, `Upgrade` and `Expect`. Apply `proxy_set_header`. Emit exactly one of `Content-Length` or `Transfer-Encoding: chunked` when there is a body.
 4. **Stream.** Bodies move through bounded buffers in both directions. When one side stops reading, the proxy stops reading the other.
 5. **Answer.** The backend's status and fields pass through, minus hop-by-hop fields, re-framed for the client's transport. `Date` and `Server` pass through unchanged and are added only to local responses.
@@ -148,6 +148,20 @@ An HTTP/2 connection is one slot that reads and writes frames. Each stream is an
 
 Not done: priorities are read and ignored, request trailers are dropped, backend trailers are dropped, and there is no `Upgrade: h2c`, server push or extended `CONNECT`.
 
+### TLS connections
+
+A client of an `ssl` listener gets TLS state from a pool reserved at startup. The state is the session (keys, the transcript hash and counters) and two buffers of one record each: bytes read from the socket and not yet opened, and records sealed and not yet written. `fill` and `flush`, the two functions where a client's bytes meet its socket, read and write records around that state. Everything above them sees plaintext in the slot's buffers, whichever kind of listener the client came by.
+
+- **Memory.** About 34 KiB for each TLS client, reserved for half the slots when any listener is `ssl`, and touched on first use. A table of 60 KiB for signing is shared by all workers.
+- **Handshake.** One round trip: the ClientHello is answered with everything the server has to say, and the client's `Finished` opens the connection. A client whose first key share is for another group is asked once to start again. The hello is put together in the slot's input buffer, so a handshake holds no memory of its own. It has `client_header_timeout` from the moment the connection is accepted, however the bytes are spread. Each handshake takes 64 bytes from the kernel's random number generator and makes one signature, which is deterministic ([RFC 6979](https://www.rfc-editor.org/rfc/rfc6979)).
+- **Names.** The name in the ClientHello picks the server whose certificate is sent, by the rules that match a `Host`, and the listener's default server when no name matches or none is sent. An unknown name is not refused.
+- **Protocol.** ALPN offers `h2` where the listener has `http2 on`, and `http/1.1`. A connection that agreed on `h2` must open with the HTTP/2 preface, and is closed if it opens with anything else. One that did not agree on it is never read as HTTP/2. A client that offers only protocols this server lacks is refused with `no_application_protocol`.
+- **Records.** Output is sealed in records of up to 16 KiB as the socket takes them, one at a time, so a client that does not read holds one sealed record and what is in the slot's output buffer. A record is opened in place, and its plaintext waits in the read buffer if the slot's input is full.
+- **Key updates.** The client may change its keys 8 times, and once more for each 1,024 records it has sent. An update that asks for one in return is answered. If answers pile up because the client does not read them, the proxy stops reading that client until it does.
+- **Closing.** `close_notify` is sent after the last response of a connection, when an idle connection times out, and after `GOAWAY`. It is never sent after a response that was cut short, so a client can tell the two apart. The client's own `close_notify`, or the end of its socket, ends its sending side only, and a response in progress is still delivered. Any other alert from the client ends the connection.
+- **Refusals.** What the handshake or a record gets wrong is answered with the alert RFC 8446 names for it, and the connection closes. The alert is not waited for: a client that is still sending when it is refused may see a reset in its place. A first byte that is not a TLS record, such as a request in the clear, is answered with `unexpected_message`.
+
+Not done: RSA certificates, AES-GCM, P-256 key exchange, session tickets and resumption, early data (a client's is stepped over, up to 16 KiB, as the RFC allows), client certificates, OCSP stapling, reloading a certificate without a restart, and TLS towards backends.
 
 ## State and resource limits
 
@@ -158,7 +172,7 @@ All HTTP/1 slots and relay buffer capacity are reserved before the first `accept
 | Limit | Value | When reached |
 | --- | ---: | --- |
 | Connections per worker | `worker_connections`, half of them clients | Stop accepting. New TCP connections wait in the kernel's backlog, and new QUIC handshakes are dropped. |
-| Memory per worker | `worker_connections` × 64 KiB of relay buffers, and about 28 KiB for each of `worker_connections` / 2 HTTP/2 sessions where a listener takes HTTP/2, plus metadata, stacks and runtime overhead | — |
+| Memory per worker | `worker_connections` × 64 KiB of relay buffers, about 28 KiB for each of `worker_connections` / 2 HTTP/2 sessions where a listener takes HTTP/2, and about 34 KiB for each of `worker_connections` / 2 TLS states where a listener is `ssl`, plus metadata, stacks and runtime overhead. `-t` prints the totals. | — |
 | File descriptors | The process's limit, which Rattle can neither read nor raise. Use the `-t` estimate plus headroom for inherited and temporary descriptors. | Stop accepting until a connection closes, or `503` when a backend socket can't be made |
 | Request or response head | 16 KiB, 100 fields | `431` to a client, `502` for a backend |
 | Buffers | Two of 32 KiB for each busy connection, one per direction | Stop reading the faster side |
@@ -173,6 +187,11 @@ All HTTP/1 slots and relay buffer capacity are reserved before the first `accept
 | HTTP/2 frames that carry no request data | Eight bytes received for each byte of header block or body in either direction, plus 512 KiB | `GOAWAY` with `ENHANCE_YOUR_CALM` |
 | HTTP/2 `DATA` frames cut under 256 bytes by the client's window | 1,000, plus one for each KiB carried | `GOAWAY` with `ENHANCE_YOUR_CALM` |
 | HTTP/2 requests per connection | `keepalive_requests` | `GOAWAY` with `NO_ERROR`. Open streams finish. |
+| TLS handshake | `client_header_timeout` from accept. A ClientHello of at most 16 KiB with at most 64 extensions. | Close at the timeout. `decode_error` for the size and `handshake_failure` for the count. |
+| TLS record | 16,384 bytes of plaintext, 16,640 sealed | `record_overflow` |
+| TLS records that carry nothing | 32 empty records in a row. 4 `change_cipher_spec` records in a handshake. | `unexpected_message` |
+| TLS key updates from the client | 8, and one more for each 1,024 records received | `unexpected_message` |
+| TLS early data that was not accepted | 16 KiB stepped over, and only if the hello announced it | `bad_record_mac` |
 | QUIC bytes sent to an unvalidated address | 3 × bytes received | Wait for the client |
 | QUIC handshakes in progress per worker | A quarter of the slots † | Answer with `Retry` |
 | QUIC streams, datagram size | 128 request streams, 1,200 bytes † | The client waits for stream credit |

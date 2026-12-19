@@ -510,10 +510,13 @@ class Open(Served):
         self.assertEqual(client.read_data(10 + 16384), b"paddedmore" + b"x" * 16384)
 
     def test_records_past_the_limits(self):
+        # A record that is refused by its length is refused from its header,
+        # so only the header is sent: the rest would be left unread, and
+        # closing a socket with bytes unread can take the alert with it.
         cases = [
             ("plaintext over 2^14", lambda c: c.write_data(b"x" * 16385), 22),
             ("a record over 2^14 + 256", lambda c: c.send(b"\x17\x03\x03\x41\x01"), 22),
-            ("padding past what a record holds", lambda c: c.write_data(b"x" * 16384, pad=240), 22),
+            ("padding past what a record holds", lambda c: c.send(c.write.seal(tlslib.DATA, b"x" * 16384, 240)[:5]), 22),
             ("padding alone", lambda c: c.send_sealed(0, b"", pad=40), 10),
             ("an unknown kind inside", lambda c: c.send_sealed(24, b"heartbeat"), 10),
             ("a compatibility record", lambda c: c.send(tlslib.record(tlslib.CHANGE, b"\x01")), 10),
