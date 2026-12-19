@@ -741,3 +741,15 @@ Post-merge verification and cross-runner measurements on `main` (`9091d6c`):
 - **Full specification proofs (`P3–P15`):** counting-allocator test (`P3`), AnTT protocol/crypto functional specs beyond existing contracts (`P4–P14`), and timeout liveness (`P15`) remain open.
 - **Performance limits tied to runtime/stdlib/asm/hardware:** `chacha20` (`~2.74 GiB/s` on `EPYC 9V74`) is now the majority of TLS record encryption time (`~64%` of `seal`); OpenSSL asm P-256 signing remains faster than pure-Rattle P-256; Intel runner TLS 1.3 gap with the new 4-way Poly1305 has not yet been measured; `ubuntu-24.04`'s `curl 8.5.0` lacks HTTP/3 so HTTP/3 cannot be re-benchmarked on CI; Rattle's stdlib lacks `sendmmsg`/`recvmmsg`/`quic_gso`; startup pool/runtime RSS stays higher than nginx (`43` vs `12 MiB` on HTTP/1.1).
 - **Other open items:** pre-ACK early HTTP/2 answers larger than `send_window` remain open; no constant-time/side-channel claim; preview Rattle compiler and machine model remain unaudited.
+
+## 2026-12-19 · Config read cap, `tlsbench` error attribution, and `/proc` memory stability test
+
+### What changed
+
+- **Config read cap (`src/main.rt`, `0f64ace`):** replaced unbounded `std::fs::read(&config)` with `read_capped(&config, MAX_CONFIG)` (`1 MiB`), rejecting non-regular files and oversized configs before parsing. Covered by `Startup.test_oversized_or_non_regular_config_is_rejected` in `tests/test_startup.py`.
+- **`tlsbench.py` failure attribution (`tools/tlsbench.py`):** included proxy `name` and process exit status when `curl` fails or returns a short download.
+- **Request-path memory stability (`tests/test_no_alloc.py`):**
+  - Source audit confirmed no `Vec::new`, `String::`, `format!`, `Box::`, or `.reserve()` calls on the post-startup request path across `crates/` and `src/worker*.rt` (every `.resize()` fills pre-reserved `try_reserve_exact` capacity).
+  - An initial `LD_PRELOAD` counting-allocator test (`50550997617`) included a startup positive control and skipped honestly because Rattle's runtime allocator does not route through libc `malloc`/`calloc`/`realloc`.
+  - Replaced it with a Linux `/proc/<pid>/status` + `/proc/<pid>/maps` test running 20 rounds each of HTTP/1.1, HTTP/2, and TLS 1.3 (including full handshakes) after warm-up, verifying identical `VmSize`, `VmData`, and mapping count and flat `VmRSS` (`<= +256 KiB`). Updated `P3` in `docs/properties.md` to Partial with this caveat.
+- **Verification (`proof/config-cap-and-p3` at `68e280b`, CI run `50553046637`):** `Check Rattle proofs` passed with `verdict.json: OK`, `Ran 513 tests in 266.543s — OK (skipped=7)` (both new tests `ok`), and all 9 deliberate proof faults rejected (`can_replay, can_attempt, gap, round_robin, event_at, milliseconds, find_end, impl-Decoder-next, response_body`).
