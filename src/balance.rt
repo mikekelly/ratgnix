@@ -82,6 +82,7 @@ struct Peer {
     enabled: bool,
     timeout: u64,
     failures: Vec<u64>,
+    window: usize,
     count: usize,
     next: usize,
     last: u64,
@@ -90,20 +91,30 @@ struct Peer {
     epoch: u64,
 }
 
+/// Reserve the whole window at startup. Fill each timestamp only when
+/// needed. A disabled peer cannot receive a request.
+pub fn window_slots(backend: &Backend) -> usize {
+    if backend.down { 0 } else { backend.max_fails.saturating_sub(1) as usize }
+}
+
 impl Peer {
-    fn new(backend: &Backend) -> Peer {
-        Peer {
+    fn new(backend: &Backend) -> Option<Peer> {
+        let window = window_slots(backend);
+        let mut failures = Vec::new();
+        failures.try_reserve_exact(window).ok()?;
+        Some(Peer {
             active: 0,
             enabled: backend.max_fails != 0,
             timeout: backend.fail_timeout_ms,
-            failures: vec![0u64; backend.max_fails.saturating_sub(1) as usize],
+            failures,
+            window,
             count: 0,
             next: 0,
             last: 0,
             marked_until: 0,
             probing: false,
             epoch: 0,
-        }
+        })
     }
 
     fn failed(&mut self, now: u64, probe: bool) {
@@ -114,14 +125,19 @@ impl Peer {
         // ordered by the order in which the group observes the failures.
         let now = now.max(self.last);
         self.last = now;
-        let length = self.failures.len();
+        let length = self.window;
         if probe || length == 0 || (self.count == length && now - self.failures[self.next] <= self.timeout) {
             self.marked_until = now.saturating_add(self.timeout);
             self.epoch = self.epoch.wrapping_add(1);
             self.next = 0;
             self.count = 0;
         } else {
-            self.failures[self.next] = now;
+            if self.next == self.failures.len() {
+                // The window was reserved before the first accept.
+                self.failures.push(now);
+            } else {
+                self.failures[self.next] = now;
+            }
             self.next = if self.next + 1 == length { 0 } else { self.next + 1 };
             if self.count < length {
                 self.count += 1;
@@ -146,12 +162,13 @@ pub struct Reservation {
 }
 
 impl Health {
-    pub fn new(backends: &[Backend]) -> Health {
-        let mut peers = Vec::with_capacity(backends.len());
+    pub fn new(backends: &[Backend]) -> Option<Health> {
+        let mut peers = Vec::new();
+        peers.try_reserve_exact(backends.len()).ok()?;
         for backend in backends {
-            peers.push(Peer::new(backend));
+            peers.push(Peer::new(backend)?);
         }
-        Health { peers: Mutex::new(peers) }
+        Some(Health { peers: Mutex::new(peers) })
     }
 
     /// A complete final response head settles a probe. Normal successes

@@ -39,6 +39,41 @@ class Startup(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertNotIn(b"configuration is valid", result.stderr)
 
+    def test_preflight_shows_process_wide_resources(self):
+        text = """worker_processes 2; events { worker_connections 16; }
+                  http {
+                    upstream pool {
+                      keepalive 32;
+                      server 127.0.0.1:1 max_fails=3;
+                      server 127.0.0.1:2 max_fails=1000000 down;
+                      server 127.0.0.1:3 max_fails=0 backup;
+                    }
+                    server { listen 8080; listen 8081; }
+                    server { listen 8080; }
+                  }"""
+        result = self.run_config(text, options=("-t",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Two workers, two distinct listeners, one shared failure history.
+        self.assertIn(b"workers=2 buffers_bytes=2097152 failure_history_bytes=16 "
+                      b"idle_index_bytes=256 descriptors=42\n", result.stderr)
+
+    def test_insufficient_address_space(self):
+        # The Rattle runtime itself needs more than 256 MiB of virtual
+        # space. Leave enough room for startup, then request more than
+        # is available from each of the large reservations in turn.
+        limit = 384 * 1024 * 1024
+        prefix = ("prlimit", "--as=%d:%d" % (limit, limit), "--core=0:0")
+        for connections, peers, message in [(8192, 0, b"worker memory"), (16, 26, b"failure history")]:
+            with self.subTest(connections=connections, peers=peers):
+                group = "upstream pool { %s }" % (
+                    "server 127.0.0.1:1 max_fails=1000000; " * peers) if peers else ""
+                text = """worker_processes 1; events { worker_connections %d; }
+                          http { %s server { listen 127.0.0.1:%d; } }""" % (
+                              connections, group, free_port())
+                result = self.run_config(text, prefix=prefix)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stderr)
+
     def test_last_worker_cannot_open_epoll(self):
         # stdin/out/err, two listeners, signalfd and one epoll fit. The
         # second poller does not. No supervising thread should wait for a

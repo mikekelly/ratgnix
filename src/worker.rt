@@ -133,6 +133,16 @@ impl Buf {
         Buf { mem: Vec::new(), start: 0, end: 0 }
     }
 
+    /// Every entry in the pool has capacity BUFFER from worker setup.
+    /// Initialize it once on first use, without committing pages for
+    /// every unused slot in a large configuration.
+    fn from_pool(mut mem: Vec<u8>) -> Buf {
+        if mem.is_empty() {
+            mem.resize(BUFFER, 0u8);
+        }
+        Buf { mem, start: 0, end: 0 }
+    }
+
     fn attached(&self) -> bool {
         self.mem.len() != 0
     }
@@ -517,6 +527,14 @@ fn transfer(source: &[u8], cursor: &mut usize, out: &mut Buf, decoder: &mut Deco
     }
 }
 
+/// A large configuration can exceed an address-space limit. Let setup
+/// return an error before a worker starts accepting.
+fn reserved<T>(capacity: usize) -> Option<Vec<T>> {
+    let mut result = Vec::new();
+    result.try_reserve_exact(capacity).ok()?;
+    Some(result)
+}
+
 impl Worker {
     pub fn new(shared: &Shared, listeners: Vec<u32>, signals: u32) -> Option<Worker> {
         let poller = sys::poller();
@@ -529,15 +547,15 @@ impl Worker {
             return None;
         }
         let slots = shared.config.connections;
-        let mut conns = Vec::with_capacity(slots);
-        let mut free = Vec::with_capacity(slots);
-        let mut buffers = Vec::with_capacity(2 * slots);
+        let mut conns = reserved(slots)?;
+        let mut free = reserved(slots)?;
+        let mut buffers = reserved(2 * slots)?;
         let mut i = 0;
         while i < slots {
             conns.push(Conn::new());
             free.push((slots - 1 - i) as u32);
-            buffers.push(vec![0u8; BUFFER]);
-            buffers.push(vec![0u8; BUFFER]);
+            buffers.push(reserved(BUFFER)?);
+            buffers.push(reserved(BUFFER)?);
             i += 1;
         }
         let mut pools = Vec::with_capacity(shared.config.groups.len());
@@ -548,7 +566,7 @@ impl Worker {
             let mut backup = 0u64;
             for (index, backend) in group.backends.iter().enumerate() {
                 weights.push(backend.weight);
-                idle.push(Vec::with_capacity(group.keepalive));
+                idle.push(reserved(if backend.down { 0 } else { group.keepalive.min(slots) })?);
                 if !backend.down {
                     if backend.backup {
                         backup |= 1u64 << index;
@@ -581,8 +599,8 @@ impl Worker {
             free,
             clients: 0,
             buffers,
-            ready: Vec::with_capacity(slots),
-            current: Vec::with_capacity(slots),
+            ready: reserved(slots)?,
+            current: reserved(slots)?,
             paused: false,
             pools,
             request: Request::new(),
@@ -830,12 +848,12 @@ impl Worker {
     fn attach(&mut self, index: usize) {
         if !self.conns[index].input.attached() {
             if let Some(mem) = self.buffers.pop() {
-                self.conns[index].input = Buf { mem, start: 0, end: 0 };
+                self.conns[index].input = Buf::from_pool(mem);
             }
         }
         if !self.conns[index].output.attached() {
             if let Some(mem) = self.buffers.pop() {
-                self.conns[index].output = Buf { mem, start: 0, end: 0 };
+                self.conns[index].output = Buf::from_pool(mem);
             }
         }
     }
