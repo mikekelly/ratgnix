@@ -5,6 +5,7 @@
 //! check HTTP/2's, which are the same rules, in the same code.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
+#![never_panics]
 
 pub mod control;
 pub mod frame;

@@ -41,10 +41,14 @@ fn integer(block: &[u8], at: &mut usize, bits: u32) -> Option<u64> {
         }
         let byte = block[*at] as u64;
         *at += 1;
-        value += (byte & 0x7f) << shift;
-        if value >= 1 << 62 {
+        let piece = byte & 0x7f;
+        if shift == 56 && piece > 0x3f {
             return None;
         }
+        value = match value.checked_add(piece << shift) {
+            Some(v) if v < (1u64 << 62) => v,
+            _ => return None,
+        };
         shift += 7;
         if byte & 0x80 == 0 {
             return Some(value);

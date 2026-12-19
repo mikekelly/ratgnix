@@ -115,8 +115,9 @@ pub fn build(list: &List, end_stream: bool, out: &mut Writer) -> Built {
     let mut scheme = NONE;
     let mut path = NONE;
     let mut authority = NONE;
+    let count = if list.count < hpack::MAX_LIST_FIELDS { list.count } else { hpack::MAX_LIST_FIELDS };
     let mut i = 0;
-    while i < list.count {
+    while i < count {
         let name = list.name(i);
         if name.is_empty() || name[0] != b':' {
             break;
@@ -146,7 +147,7 @@ pub fn build(list: &List, end_stream: bool, out: &mut Writer) -> Built {
     let mut differs = false;
     let mut host_seen = false;
     let mut unsupported_expect = false;
-    while i < list.count {
+    while i < count {
         let name = list.name(i);
         let value = list.value(i);
         if !valid_name(name) || !valid_value(value) || connection_specific(name, value) {
@@ -234,7 +235,7 @@ pub fn build(list: &List, end_stream: bool, out: &mut Writer) -> Built {
     }
     let mut cookies = false;
     i = regular;
-    while i < list.count {
+    while i < count {
         let name = list.name(i);
         if exact(name, b"cookie") {
             // One field holds every cookie, as HTTP/1 servers expect.
@@ -244,7 +245,7 @@ pub fn build(list: &List, end_stream: bool, out: &mut Writer) -> Built {
                 out.put(b"cookie: ");
                 out.put(list.value(i));
                 let mut j = i + 1;
-                while j < list.count {
+                while j < count {
                     if exact(list.name(j), b"cookie") {
                         out.put(b"; ");
                         out.put(list.value(j));
@@ -273,8 +274,9 @@ pub fn build(list: &List, end_stream: bool, out: &mut Writer) -> Built {
 /// Whether a header list may end a request's body. The proxy forwards no
 /// trailers, but ones that break the rules still make the request malformed.
 pub fn valid_trailers(list: &List) -> bool {
+    let count = if list.count < hpack::MAX_LIST_FIELDS { list.count } else { hpack::MAX_LIST_FIELDS };
     let mut i = 0;
-    while i < list.count {
+    while i < count {
         let name = list.name(i);
         let value = list.value(i);
         if !valid_name(name) || !valid_value(value) || connection_specific(name, value)

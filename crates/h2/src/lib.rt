@@ -3,6 +3,7 @@
 //! Everything here takes bytes and returns a decision.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
+#![never_panics]
 
 pub mod frame;
 pub mod hpack;

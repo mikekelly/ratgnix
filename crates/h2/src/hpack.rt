@@ -118,27 +118,36 @@ impl Table {
     /// Adds an entry as the newest, evicting the oldest until it fits. An
     /// entry larger than the whole table empties it, as the RFC says.
     fn insert(&mut self, name: &[u8], value: &[u8]) {
-        let bytes = name.len() + value.len();
-        let cost = bytes + OVERHEAD;
+        let bytes = match name.len().checked_add(value.len()) {
+            Some(bytes) => bytes,
+            None => return,
+        };
+        let cost = match bytes.checked_add(OVERHEAD) {
+            Some(cost) => cost,
+            None => return,
+        };
         if cost > self.limit {
             while self.count > 0 {
                 self.evict();
             }
             return;
         }
-        while self.size + cost > self.limit || self.count == MAX_ENTRIES {
+        while self.count > 0 && (self.size > self.limit - cost || self.count >= MAX_ENTRIES) {
             self.evict();
         }
-        if self.used + bytes > SPACE {
+        if self.count >= MAX_ENTRIES {
+            return;
+        }
+        if self.used > SPACE || bytes > SPACE - self.used {
             // Move the live entries to the start. They take at most `limit`
             // bytes, so the new one fits after them.
             let first = if self.count == 0 { self.used } else { self.entries[self.oldest % MAX_ENTRIES].start as usize };
-            if first <= self.used {
+            if first <= self.used && self.used <= self.space.len() {
                 self.space.copy_within(first..self.used, 0);
                 self.used -= first;
                 let mut i = 0;
                 while i < self.count {
-                    let at = (self.oldest + i) % MAX_ENTRIES;
+                    let at = (self.oldest % MAX_ENTRIES + i) % MAX_ENTRIES;
                     let start = self.entries[at].start as usize;
                     self.entries[at].start = if start >= first { (start - first) as u16 } else { 0 };
                     i += 1;
@@ -149,13 +158,16 @@ impl Table {
             return;
         }
         let start = self.used;
+        if name.len() > bytes {
+            return;
+        }
         self.space[start..start + name.len()].copy_from_slice(name);
         self.space[start + name.len()..start + bytes].copy_from_slice(value);
         self.used += bytes;
-        let at = (self.oldest + self.count) % MAX_ENTRIES;
+        let at = (self.oldest % MAX_ENTRIES + self.count) % MAX_ENTRIES;
         self.entries[at] = Entry { start: start as u16, name: name.len() as u16, value: value.len() as u16 };
         self.count += 1;
-        self.size += cost;
+        self.size = self.size.saturating_add(cost);
     }
 
     pub fn count(&self) -> usize {
@@ -168,13 +180,13 @@ impl Table {
 
     /// The entry at a dynamic index, where 0 is the newest.
     pub fn entry(&self, index: usize) -> Option<(&[u8], &[u8])> {
-        if index >= self.count {
+        if index >= self.count || self.count > MAX_ENTRIES {
             return None;
         }
-        let entry = self.entries[(self.oldest + self.count - 1 - index) % MAX_ENTRIES];
+        let entry = self.entries[(self.oldest % MAX_ENTRIES + (self.count - 1 - index)) % MAX_ENTRIES];
         let start = entry.start as usize;
-        let middle = start + entry.name as usize;
-        let end = middle + entry.value as usize;
+        let middle = start.checked_add(entry.name as usize)?;
+        let end = middle.checked_add(entry.value as usize)?;
         if end > self.space.len() {
             return None;
         }
@@ -395,7 +407,7 @@ fn decode_fields(block: &[u8], table: &mut Table, list: &mut List) -> u8 {
             };
             name_length = name.len();
             value_length = value.len();
-            if name_length + value_length > room {
+            if name_length > room || value_length > room - name_length {
                 return TOO_LARGE;
             }
             list.bytes[base..base + name_length].copy_from_slice(name);
@@ -435,11 +447,18 @@ fn decode_fields(block: &[u8], table: &mut Table, list: &mut List) -> u8 {
                 Err(why) => return why,
             };
         }
-        let end = base + name_length + value_length;
-        list.size += name_length + value_length + OVERHEAD;
-        if list.size > MAX_LIST || end > list.bytes.len() {
+        if name_length > room || value_length > room - name_length {
             return TOO_LARGE;
         }
+        let end = base + name_length + value_length;
+        let added_size = match (name_length + value_length).checked_add(OVERHEAD) {
+            Some(v) => v,
+            None => return TOO_LARGE,
+        };
+        if list.size > MAX_LIST || added_size > MAX_LIST - list.size || end > list.bytes.len() {
+            return TOO_LARGE;
+        }
+        list.size += added_size;
         if adds {
             table.insert(&list.bytes[base..base + name_length], &list.bytes[base + name_length..end]);
         }
