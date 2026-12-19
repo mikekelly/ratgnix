@@ -370,9 +370,14 @@ impl Conn {
         self.done_owed = false;
         self.answer_owed = false;
         self.idle = config.idle;
-        self.idle_at = now.saturating_add(config.idle);
         self.busy = false;
-        self.keep_at = now.saturating_add(config.idle / 2);
+        if config.idle == 0 {
+            self.idle_at = u64::MAX;
+            self.keep_at = u64::MAX;
+        } else {
+            self.idle_at = now.saturating_add(config.idle);
+            self.keep_at = now.saturating_add(config.idle / 2);
+        }
         self.ping_owed = false;
         self.shake_by = now.saturating_add(config.handshake);
         self.reader = Reader { length: 0, next: 0, open: false, level: 0, number: 0, at: 0, end: 0, eliciting: false, keep: false, fresh: false };
@@ -410,11 +415,12 @@ impl Conn {
     /// Begins taking in a datagram of `length` bytes. `next` then reads
     /// it.
     pub fn take(&mut self, shake: &mut Handshake, length: usize) {
-        self.reader.length = length;
+        let kept = length.min(LARGEST);
+        self.reader.length = kept;
         self.reader.next = 0;
         self.reader.open = false;
         if self.state == OPENING {
-            shake.taken = shake.taken.saturating_add(length as u64);
+            shake.taken = shake.taken.saturating_add(kept as u64);
         }
     }
 
@@ -675,8 +681,13 @@ impl Conn {
             shake.sent[shake::INITIAL].discard(&mut self.control);
             self.probes[shake::INITIAL] = 0;
         }
-        self.idle_at = now.saturating_add(self.idle);
-        self.keep_at = now.saturating_add(self.idle / 2);
+        if self.idle == 0 {
+            self.idle_at = u64::MAX;
+            self.keep_at = u64::MAX;
+        } else {
+            self.idle_at = now.saturating_add(self.idle);
+            self.keep_at = now.saturating_add(self.idle / 2);
+        }
         self.reader.open = true;
         self.reader.level = level;
         self.reader.number = number;
@@ -1005,7 +1016,7 @@ impl Conn {
         self.peer_one_ways = shake.peer.streams_uni;
         self.peer_exponent = shake.peer.ack_exponent;
         self.peer_delay = shake.peer.max_ack_delay;
-        if shake.peer.idle != 0 && shake.peer.idle < self.idle {
+        if shake.peer.idle != 0 && (self.idle == 0 || shake.peer.idle < self.idle) {
             self.idle = shake.peer.idle;
         }
         true
@@ -1050,7 +1061,8 @@ impl Conn {
     /// A stream of two ways that the client opened is over, and it may
     /// open one more.
     pub fn stream_over(&mut self) {
-        self.streams_limit = self.streams_limit.saturating_add(1);
+        let next = self.streams_limit.saturating_add(1).min(frame::MOST_STREAMS);
+        self.streams_limit = next;
         if self.streams_limit - self.streams_told >= (self.config.streams / 2).max(1) {
             self.streams_owed = true;
         }

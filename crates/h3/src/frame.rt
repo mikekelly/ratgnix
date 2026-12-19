@@ -110,7 +110,8 @@ pub fn put_number(out: &mut Writer, value: u64) {
     }
 }
 
-/// The most bytes that the start of a frame takes.
+/// The most bytes that the start of a server frame takes (1-byte type plus
+/// up to an 8-byte length).
 pub const HEADER: usize = 9;
 
 /// The start of a frame whose payload is `length` bytes.
@@ -125,7 +126,11 @@ pub const OPENING: usize = 5;
 /// Starts a frame whose length is not known yet, and returns where its
 /// payload starts. `close` writes the length when the payload is there.
 pub fn open(out: &mut Writer, kind: u8) -> usize {
-    out.byte(kind & 0x3f);
+    if kind >= 64 {
+        out.full = true;
+        return 0;
+    }
+    out.byte(kind);
     out.put(&[0x80, 0, 0, 0]);
     out.length
 }

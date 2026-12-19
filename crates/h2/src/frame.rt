@@ -144,10 +144,10 @@ pub fn word(bytes: &[u8], at: usize) -> u32 {
 
 /// The setting at `index` of a SETTINGS payload: its identifier and value.
 pub fn setting(payload: &[u8], index: usize) -> (u16, u32) {
-    let at = index * 6;
-    if payload.len() < 6 || at > payload.len() - 6 {
+    if payload.len() < 6 || index >= payload.len() / 6 {
         return (0, 0);
     }
+    let at = index * 6;
     ((payload[at] as u16) << 8 | payload[at + 1] as u16, word(payload, at + 2))
 }
 

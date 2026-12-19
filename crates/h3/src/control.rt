@@ -255,10 +255,10 @@ impl Decoder {
             i += 1;
             if self.inside {
                 // An integer of 62 bits ends within nine more bytes.
-                self.bytes += 1;
-                if self.bytes > 9 || self.shift > 56 {
+                if self.bytes >= 9 || self.shift > 56 {
                     return frame::DECODER_STREAM_ERROR;
                 }
+                self.bytes += 1;
                 let piece = (byte & 0x7f) as u64;
                 if self.shift == 56 && piece > 0x3f {
                     return frame::DECODER_STREAM_ERROR;

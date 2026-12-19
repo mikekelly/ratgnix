@@ -273,7 +273,7 @@ class Requests(Live):
         nothing = client.response(client.get(b"/nothing"))
         self.assertEqual((nothing.status, nothing.content, nothing.get(b"content-length"), nothing.get(b"content-type")), (204, b"", [], []))
         moved = client.response(client.get(b"/moved"))
-        self.assertEqual((moved.status, moved.get(b"x-why")), (301, [b"moved"]))
+        self.assertEqual((moved.status, moved.get(b"x-why"), moved.get(b"location")), (301, [b"moved"], [b"/hello"]))
         missing = client.response(client.get(b"/../etc"))
         self.assertEqual(missing.status, 400)
 

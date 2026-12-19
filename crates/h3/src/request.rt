@@ -21,7 +21,7 @@ pub const TOO_LARGE: u16 = 431;
 /// the section's own length, and room for as many fields of the static
 /// table as a list holds, each written out.
 pub fn scratch(section: usize) -> usize {
-    section + hpack::MAX_LIST_FIELDS * (crate::tables::STATIC_LONGEST + 8)
+    section.saturating_add(hpack::MAX_LIST_FIELDS * (crate::tables::STATIC_LONGEST + 8))
 }
 
 fn refused(status: u16) -> Built {

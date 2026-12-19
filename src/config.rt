@@ -36,6 +36,7 @@ pub struct Location {
     pub upstream: Vec<u8>,
     pub status: u16,
     pub text: Option<Vec<u8>>,
+    redirect: Option<Vec<u8>>,
     pub sets: Vec<Set>,
     pub added: Vec<Set>,
     pub connect_timeout_ms: u64,
@@ -572,6 +573,14 @@ fn check_return(location: &Location, buffer: &mut [u8]) -> Result<(), String> {
     if writer.full {
         return fail(location.line, "return response too large");
     }
+    // Keep local response heads within HTTP/2's HEAD_BLOCK (24 KiB) scratch buffer.
+    let mut head_bytes = 128usize;
+    for field in &location.added {
+        head_bytes = head_bytes.saturating_add(field.name.len()).saturating_add(field.text.len()).saturating_add(8);
+    }
+    if head_bytes > 24576 {
+        return fail(location.line, "return response headers too large for HTTP/2");
+    }
     Ok(())
 }
 
@@ -675,7 +684,16 @@ fn location(parser: &mut Parser, path: Vec<u8>, exact: bool, line: usize) -> Res
     if upstream.is_some() == local.is_some() {
         return fail(line, "a location needs exactly one of proxy_pass and return");
     }
-    let (status, text) = local.unwrap_or((0, None));
+    let (status, mut text) = local.unwrap_or((0, None));
+    let mut redirect = None;
+    if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+        if let Some(url) = text.take() {
+            if url.is_empty() || !is_value(&url) {
+                return fail(line, "invalid redirect URL");
+            }
+            redirect = Some(url);
+        }
+    }
     check_fields(&sets, line)?;
     check_fields(&added, line)?;
     Ok(Location {
@@ -685,6 +703,7 @@ fn location(parser: &mut Parser, path: Vec<u8>, exact: bool, line: usize) -> Res
         upstream: upstream.unwrap_or_default(),
         status,
         text,
+        redirect,
         sets,
         added,
         connect_timeout_ms: times.connect.unwrap_or(60_000),
@@ -1019,6 +1038,18 @@ pub fn parse(source: &[u8]) -> Result<Config, String> {
             if location.added.is_empty() {
                 for set in &server.added {
                     location.added.push(Set { name: set.name.clone(), text: set.text.clone(), variable: set.variable });
+                }
+            }
+            if let Some(url) = location.redirect.take() {
+                let mut has_location = false;
+                for field in &location.added {
+                    if http::chars::same(&field.name, b"location") {
+                        has_location = true;
+                        break;
+                    }
+                }
+                if !has_location {
+                    location.added.push(Set { name: b"Location".to_vec(), text: url, variable: emit::V_LITERAL });
                 }
             }
             if location.status != 0 {

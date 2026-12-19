@@ -96,7 +96,7 @@ class Requests(Live):
         nothing = connection.wait(connection.get(b"/nothing"))
         self.assertEqual((nothing.status, nothing.body, nothing.get(b"content-length"), nothing.get(b"content-type")), (204, b"", [], []))
         moved = connection.wait(connection.get(b"/moved"))
-        self.assertEqual((moved.status, moved.get(b"x-why")), (301, [b"moved"]))
+        self.assertEqual((moved.status, moved.get(b"x-why"), moved.get(b"location")), (301, [b"moved"], [b"/hello"]))
         # Only DATA frames carry a body, and each stream ends exactly once.
         ends = [stream for kind, flags, stream, _ in connection.frames if kind in (DATA, HEADERS) and flags & END_STREAM]
         self.assertEqual(sorted(ends), [1, 3, 5, 7])

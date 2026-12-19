@@ -208,7 +208,12 @@ impl Session {
                 }
                 self.change(record)
             }
-            record::ALERT => self.ended(DEAD, used),
+            record::ALERT => {
+                if record.len() != record::HEADER + 2 {
+                    return self.fail(record::DECODE_ERROR);
+                }
+                self.ended(DEAD, used)
+            }
             _ => {
                 if self.state == AGAIN && self.flight.early {
                     return self.skip(used);
@@ -340,6 +345,9 @@ impl Session {
                     return self.fail(opened.alert);
                 }
                 if opened.kind == record::ALERT {
+                    if opened.length != 2 {
+                        return self.fail(record::DECODE_ERROR);
+                    }
                     return self.ended(DEAD, used);
                 }
                 if opened.kind != record::HANDSHAKE || opened.length == 0 {
@@ -373,7 +381,12 @@ impl Session {
                 self.state = OPEN;
                 step(OPENED, used)
             }
-            record::ALERT => self.ended(DEAD, used),
+            record::ALERT => {
+                if record.len() != record::HEADER + 2 {
+                    return self.fail(record::DECODE_ERROR);
+                }
+                self.ended(DEAD, used)
+            }
             _ => self.fail(record::UNEXPECTED_MESSAGE),
         }
     }

@@ -145,7 +145,7 @@ impl Table {
                 }
             }
         }
-        if self.used + bytes > SPACE {
+        if self.used > self.space.len() || bytes > self.space.len() - self.used {
             return;
         }
         let start = self.used;

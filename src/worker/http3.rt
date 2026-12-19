@@ -47,7 +47,7 @@ const ONE_WAY_WINDOW: u64 = 1024;
 /// windows are what holds it back.
 const CONNECTION_WINDOW: u64 = STREAMS * WINDOW;
 /// Packets sent and not yet heard of, for each connection.
-const PACKETS: usize = 256;
+const PACKETS: usize = 512;
 const HANDSHAKE_MS: u64 = 10_000;
 /// How long the token of a Retry is good for.
 const TOKEN_MS: u64 = 5_000;
@@ -69,6 +69,9 @@ const WRITES: usize = 32;
 /// Less free space than this in a stream's output, and its exchange is
 /// waiting for the client and not for the backend.
 const ROOMY: usize = 2048;
+/// Reclaimed output space needed before waking a stream for more body bytes,
+/// avoiding a memmove of the whole buffer on every small ACK.
+const WAKE_ROOM: usize = 8192;
 
 /// The keys under which a connection is told what became of the frames it
 /// sent that belong to no request: its own control stream, and the windows
@@ -1773,7 +1776,8 @@ impl Worker {
                     if flow.send.done() {
                         flow.moved = true;
                     }
-                    if flow.moved && conn.state != GONE {
+                    let room = conn.output.start + conn.output.space();
+                    if flow.moved && conn.state != GONE && (room >= WAKE_ROOM || conn.output.len() == 0 || flow.send.done()) {
                         // Its exchange has room to write in, or is done.
                         self.enqueue(s);
                     }
@@ -1824,7 +1828,7 @@ impl Worker {
         flow.moved = false;
         conn.sent = flow.send.sent;
         conn.end_queued = flow.send.done();
-        conn.writable = conn.output.space() >= ROOMY;
+        conn.writable = conn.output.start + conn.output.space() >= ROOMY;
         let end = flow.kept + conn.output.len() as u64;
         if flow.send.next(end, conn.response_done, usize::MAX, u64::MAX).is_some() {
             self.enqueue(p);
@@ -2130,6 +2134,7 @@ impl Worker {
         let l = self.conns[p].session as usize;
         let fd = self.conns[p].fd;
         let mut out = std::mem::take(&mut self.quic.out);
+        let mut wanted = self.quic_wants(l);
         let mut rounds = 0;
         loop {
             if rounds == WRITES {
@@ -2138,13 +2143,13 @@ impl Worker {
                 break;
             }
             rounds += 1;
-            let wanted = self.quic_wants(l);
             let shake = self.quic.links[l].shake as usize;
             let link = &mut self.quic.links[l];
             let mut made = match link.conn.begin(&mut self.quic.shakes[shake], self.now, &mut out, wanted) {
                 Some(made) => made,
                 None => break,
             };
+            let mut more_wanted = false;
             // The control stream, which is a few bytes once.
             while link.words_open {
                 let total = link.words_len as u64;
@@ -2155,10 +2160,14 @@ impl Worker {
                 let room = link.conn.fits(&made, 3, offset);
                 let (offset, length) = match link.told.next(total, false, room, link.conn.credit()) {
                     Some((offset, length, _)) => (offset, length),
-                    None => break,
+                    None => {
+                        more_wanted = true;
+                        break;
+                    }
                 };
                 let from = offset as usize;
                 if from + length > link.words_len || !link.conn.stream(&mut made, &mut out, OURS, 3, offset, &link.words[from..from + length], false) {
+                    more_wanted = true;
                     break;
                 }
                 let fresh = link.told.wrote(offset, length, false);
@@ -2168,11 +2177,19 @@ impl Worker {
             while index < link.ways.len() {
                 let id = (index as u64) * 4 + 2;
                 let way = &mut link.ways[index];
-                if way.open && way.window_owed && link.conn.control(&mut made, &mut out, recovery::WINDOW, WAYS + index as u64, id, way.recv.limit, 0) {
-                    way.window_owed = false;
+                if way.open && way.window_owed {
+                    if link.conn.control(&mut made, &mut out, recovery::WINDOW, WAYS + index as u64, id, way.recv.limit, 0) {
+                        way.window_owed = false;
+                    } else {
+                        more_wanted = true;
+                    }
                 }
-                if way.open && way.stop_owed && link.conn.control(&mut made, &mut out, recovery::STOP, WAYS + index as u64, id, way.stop_error, 0) {
-                    way.stop_owed = false;
+                if way.open && way.stop_owed {
+                    if link.conn.control(&mut made, &mut out, recovery::STOP, WAYS + index as u64, id, way.stop_error, 0) {
+                        way.stop_owed = false;
+                    } else {
+                        more_wanted = true;
+                    }
                 }
                 index += 1;
             }
@@ -2188,16 +2205,28 @@ impl Worker {
                 count += 1;
                 let id = flow.id;
                 let key = ((conn.generation as u64) << 32) | s as u64;
-                if flow.window_owed && link.conn.control(&mut made, &mut out, recovery::WINDOW, key, id, flow.recv.limit, 0) {
-                    flow.window_owed = false;
+                if flow.window_owed {
+                    if link.conn.control(&mut made, &mut out, recovery::WINDOW, key, id, flow.recv.limit, 0) {
+                        flow.window_owed = false;
+                    } else {
+                        more_wanted = true;
+                    }
                 }
-                if flow.stop_owed && link.conn.control(&mut made, &mut out, recovery::STOP, key, id, flow.stop_error, 0) {
-                    flow.stop_owed = false;
-                    flow.stop_sent = true;
+                if flow.stop_owed {
+                    if link.conn.control(&mut made, &mut out, recovery::STOP, key, id, flow.stop_error, 0) {
+                        flow.stop_owed = false;
+                        flow.stop_sent = true;
+                    } else {
+                        more_wanted = true;
+                    }
                 }
-                if flow.reset_owed && link.conn.control(&mut made, &mut out, recovery::RESET, key, id, flow.reset_error, flow.send.sent) {
-                    flow.reset_owed = false;
-                    flow.reset_sent = true;
+                if flow.reset_owed {
+                    if link.conn.control(&mut made, &mut out, recovery::RESET, key, id, flow.reset_error, flow.send.sent) {
+                        flow.reset_owed = false;
+                        flow.reset_sent = true;
+                    } else {
+                        more_wanted = true;
+                    }
                 }
                 if !(flow.reset_sent || flow.reset_owed || conn.state == GONE) {
                     loop {
@@ -2210,7 +2239,10 @@ impl Worker {
                         let room = link.conn.fits(&made, id, offset);
                         let (offset, length, last) = match flow.send.next(end, ends, room, link.conn.credit()) {
                             Some(next) => next,
-                            None => break,
+                            None => {
+                                more_wanted = true;
+                                break;
+                            }
                         };
                         if offset < flow.kept {
                             break;
@@ -2220,6 +2252,7 @@ impl Worker {
                             break;
                         }
                         if !link.conn.stream(&mut made, &mut out, key, id, offset, &conn.output.mem[from..from + length], last) {
+                            more_wanted = true;
                             break;
                         }
                         let fresh = flow.send.wrote(offset, length, last);
@@ -2231,6 +2264,7 @@ impl Worker {
                     break;
                 }
             }
+            wanted = more_wanted;
             // The stream that was first has had its turn.
             if first != NONE && (first as usize) < self.conns.len() {
                 let next = self.conns[first as usize].next;

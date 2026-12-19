@@ -81,7 +81,7 @@ http {
 | location | `proxy_connect_timeout T`, `proxy_read_timeout T`, `proxy_send_timeout T` | 60s | Connecting; gap between reads from the backend; gap between writes to it. |
 | location | `proxy_next_upstream error timeout \| off`, `proxy_next_upstream_tries N` | `error timeout`, 0 | Whether to try another backend, and how many in total. 0 allows every backend once, with the solo reconnect exception below. |
 | location | `proxy_buffering off`, `proxy_request_buffering off` | off | Accepted only with `off`. ratgnix always streams. |
-| location | `return CODE [TEXT]` | | A local response, 200–599, with an optional literal body. |
+| location | `return CODE [TEXT \| URL]` | | A local response, 200–599. For `301`, `302`, `303`, `307` and `308`, the argument sets the `Location` header (literal URL, not expanded with `$host`); otherwise it is a literal body. |
 
 Sizes take `k` and `m`. Times take `ms`, `s`, `m` and `h`, and a bare number is seconds. A shared benchmark configuration sets every directive explicitly, since nginx's own defaults differ in places (it buffers by default, for one).
 

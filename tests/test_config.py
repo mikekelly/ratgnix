@@ -82,6 +82,8 @@ class Config(unittest.TestCase):
             'return 204 "has a body";',
             'return 205 "has a body";',
             'return 304 "has a body";',
+            'return 302 "a\\r\\nb";',
+            'return 301 "";',
         ):
             with self.subTest(directive=directive[:30]):
                 self.check("http { server { listen 8080; location / { %s } } }" % directive)

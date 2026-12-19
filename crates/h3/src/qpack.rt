@@ -183,7 +183,7 @@ const STATUS: usize = 24;
 
 /// The `:status` field, for a status of three digits.
 pub fn put_status(out: &mut Writer, status: u16) {
-    if status < 100 || status > 999 {
+    if status < 100 || status > 599 || status == 101 {
         out.full = true;
         return;
     }

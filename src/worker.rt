@@ -491,8 +491,7 @@ fn body_framing(kind: u8, request: &Request) -> u8 {
 }
 
 fn remote_text(address: &Address, out: &mut [u8; 40]) -> u8 {
-    let mut buffer = [0u8; 80];
-    let mut writer = Writer::new(&mut buffer, 0);
+    let mut writer = Writer::new(out, 0);
     if address.is_v6 {
         let mut group = 0;
         while group < 8 {
@@ -513,13 +512,7 @@ fn remote_text(address: &Address, out: &mut [u8; 40]) -> u8 {
             part += 1;
         }
     }
-    let length = if writer.length < 40 { writer.length } else { 39 };
-    let mut i = 0;
-    while i < length {
-        out[i] = buffer[i];
-        i += 1;
-    }
-    length as u8
+    writer.length.min(39) as u8
 }
 
 /// Match exact names first, then the longest wildcard suffix, then the
@@ -671,7 +664,7 @@ fn session_count(config: &Config) -> usize {
                     return config.connections / 2;
                 }
             }
-        } else if listener.transport == Transport::Tcp
+        } else if listener.transport == Transport::Plain
             && config.servers[listener.servers[0]].http2
         {
             return config.connections / 2;
@@ -1522,7 +1515,7 @@ impl Worker {
                 self.conns[c].output.put(CONTINUE);
             }
         }
-        self.connect(shared, c, false);
+        self.connect(shared, c, false, true);
         if self.conns[c].is_client() && self.conns[c].state == EXCHANGE {
             self.pump(shared, c);
         }
@@ -1537,13 +1530,14 @@ impl Worker {
 
     /// Finds a backend for the client's request and writes the request head
     /// to it. Ends the exchange with a local response if none can be had.
-    fn connect(&mut self, shared: &Shared, c: usize, stale: bool) {
+    fn connect(&mut self, shared: &Shared, c: usize, stale: bool, parsed: bool) {
         let group_index = self.conns[c].group as usize;
         let group = &shared.config.groups[group_index];
         let location_index = self.conns[c].location as usize;
         let server_index = self.conns[c].server as usize;
         let location = &shared.config.servers[server_index].locations[location_index];
         let fresh = stale && group.backends.len() == 1;
+        let mut needs_parse = !parsed;
         loop {
             if !can_attempt(location.next_upstream, location.tries, self.conns[c].attempts, group.backends.len(), fresh) {
                 let status = if self.conns[c].timed_out { 504 } else { 502 };
@@ -1663,10 +1657,11 @@ impl Worker {
 
             // Write the request head from the retained bytes.
             let head_len = self.conns[c].head_len;
-            let status = {
+            if needs_parse {
                 let client = &self.conns[c];
-                request::parse(&client.input.mem[..head_len], &mut self.request)
-            };
+                let _ = request::parse(&client.input.mem[..head_len], &mut self.request);
+                needs_parse = false;
+            }
             let full = {
                 let mut out = std::mem::replace(&mut self.conns[b].output, Buf::empty());
                 let client = &self.conns[c];
@@ -1803,7 +1798,7 @@ impl Worker {
             return;
         }
         if can_replay(conn.retained, sent, conn.idempotent) {
-            self.connect(shared, c, stale);
+            self.connect(shared, c, stale, false);
             if self.conns[c].is_client() && self.conns[c].state == EXCHANGE {
                 self.enqueue(c);
             }

@@ -299,7 +299,10 @@ pub fn reason(status: u16) -> &'static [u8] {
         205 => b"Reset Content",
         301 => b"Moved Permanently",
         302 => b"Found",
+        303 => b"See Other",
         304 => b"Not Modified",
+        307 => b"Temporary Redirect",
+        308 => b"Permanent Redirect",
         400 => b"Bad Request",
         403 => b"Forbidden",
         404 => b"Not Found",
@@ -346,7 +349,7 @@ pub fn local(
         }
         i += 1;
     }
-    if !has_type && status != 204 && status != 205 && status != 304 {
+    if !has_type && status >= 200 && status != 204 && status != 205 && status != 304 {
         writer.put(b"Content-Type: text/plain\r\n");
     }
     let mut i = 0;
@@ -362,7 +365,7 @@ pub fn local(
     // which a local return doesn't have. A 204 forbids the field outright.
     if status == 205 {
         writer.put(b"Content-Length: 0\r\n");
-    } else if status != 204 && status != 304 {
+    } else if status >= 200 && status != 204 && status != 304 {
         writer.put(b"Content-Length: ");
         writer.decimal(length as u64);
         writer.put(b"\r\n");

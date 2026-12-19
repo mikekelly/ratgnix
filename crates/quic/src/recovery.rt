@@ -279,7 +279,8 @@ impl Sent {
     fn trim(&mut self) {
         while self.count > 0 && self.packets[self.slot(0)].state == TOLD {
             let size = self.packets.len();
-            self.head = (self.head + 1) % size.max(1);
+            let next = self.head + 1;
+            self.head = if next >= size { 0 } else { next };
             self.count -= 1;
             self.first = self.first.saturating_add(1);
             if self.report_at > 0 {
@@ -293,7 +294,14 @@ impl Sent {
         if size == 0 {
             return 0;
         }
-        (self.head % size + index % size) % size
+        let sum = self.head + index;
+        if sum < size {
+            sum
+        } else if sum - size < size {
+            sum - size
+        } else {
+            sum % size
+        }
     }
 
     /// Keeps a packet that is being sent and returns its number, which
