@@ -80,6 +80,8 @@ impl Address {
 }
 
 const ONE: [u8; 4] = [1, 0, 0, 0];
+/// 4 MiB, as a socket option's value.
+const ROOM: [u8; 4] = [0, 0, 0x40, 0];
 
 #[never_panics]
 pub fn close(fd: u32) {
@@ -150,6 +152,76 @@ pub fn accept(listener: u32, peer: &mut Address) -> isize {
     peer.is_v6 = is_v6;
     let _ = linux::setsockopt_nodelay(made as u32, 6, 1, Some(&ONE), 4);
     made
+}
+
+/// A nonblocking UDP socket that shares its port with other workers'
+/// sockets, so that Linux gives each client's datagrams to one worker.
+#[never_panics]
+pub fn datagrams(address: &Address) -> isize {
+    let made = if address.is_v6 {
+        linux::socket(10, 0x8_0802, 0)
+    } else {
+        linux::socket(2, 0x8_0802, 0)
+    };
+    if made < 0 {
+        return made;
+    }
+    let fd = made as u32;
+    let mut answer = linux::setsockopt_reuseaddr(fd, 1, 2, Some(&ONE), 4);
+    if answer >= 0 {
+        answer = linux::setsockopt_reuseport(fd, 1, 15, Some(&ONE), 4);
+    }
+    if answer >= 0 && address.is_v6 {
+        answer = linux::setsockopt_ipv6_v6only(fd, 41, 26, Some(&ONE), 4);
+    }
+    if answer >= 0 {
+        answer = if address.is_v6 {
+            linux::bind(fd, Some(&address.v6), 28)
+        } else {
+            linux::bind(fd, Some(&address.v4), 16)
+        };
+    }
+    if answer < 0 {
+        close(fd);
+        return answer;
+    }
+    // Room for a burst from many clients. Linux may give less.
+    let _ = linux::setsockopt_rcvbuf(fd, 1, 8, Some(&ROOM), 4);
+    let _ = linux::setsockopt_sndbuf(fd, 1, 7, Some(&ROOM), 4);
+    made
+}
+
+/// Takes one datagram, or as much of it as `buffer` holds. The address it
+/// came from is written to `peer`.
+#[never_panics]
+pub fn receive(fd: u32, buffer: &mut [u8], peer: &mut Address) -> isize {
+    let mut raw = [0u8; 128];
+    let mut size = [128u8, 0, 0, 0];
+    let got = linux::recvfrom(fd, buffer, 0, &mut raw, &mut size);
+    if got < 0 {
+        return got;
+    }
+    let is_v6 = raw[0] == 10;
+    let mut i = 0;
+    while i < 28 {
+        if i < 16 {
+            peer.v4[i] = raw[i];
+        }
+        peer.v6[i] = raw[i];
+        i += 1;
+    }
+    peer.is_v6 = is_v6;
+    got
+}
+
+/// Sends one datagram to `peer`.
+#[never_panics]
+pub fn send_to(fd: u32, bytes: &[u8], peer: &Address) -> isize {
+    if peer.is_v6 {
+        linux::sendto(fd, bytes, 0, Some(&peer.v6), 28)
+    } else {
+        linux::sendto(fd, bytes, 0, Some(&peer.v4), 16)
+    }
 }
 
 /// Starts a nonblocking connect. The descriptor is returned even while the

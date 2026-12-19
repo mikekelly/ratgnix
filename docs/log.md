@@ -351,7 +351,7 @@ The new paths are tested against the Python reference at the lengths around eigh
 
 - Nothing in the crate, so far. Every failure on the first runs was in the tests: a model of the control stream that gave up where it should have waited, a prefix one byte short, a line count. That is less comforting than it sounds, since the tests' own codec and the crate were written from one reading of the RFCs, and a shared misreading would not show.
 - curl is the check that does not share it, and it found a fault in the harness: a `HEAD` request was answered with a `DATA` frame, which nghttp3 refuses as malformed. The worker must not do that either, and the harness now shows how.
-- The tests read the static table from the crate's source, so a wrong row would be wrong in both. One test now has curl read every row the server can write, and write every row back. With `sameorigin` misspelled in the table that test fails and no other does.
+- The tests read the static table from the crate's source, so a wrong row would be wrong in both. One test now has curl read every row the server can write, and write every row back. With `deny` misspelled in the table, a row no test names, that test fails and the other 44 in the file pass.
 
 ### Evidence
 
