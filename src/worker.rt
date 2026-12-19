@@ -771,7 +771,7 @@ impl Worker {
         i = 0;
         while i < self.conns.len() {
             let conn = &self.conns[i];
-            if conn.kind == CLIENT && conn.state == HEAD && conn.input.len() == 0 {
+            if conn.kind == CLIENT && (conn.state == LINGER || (conn.state == HEAD && conn.input.len() == 0)) {
                 self.close(i);
             } else if conn.kind == BACKEND && conn.state == IDLE {
                 self.drop_idle(i);
@@ -964,8 +964,12 @@ impl Worker {
             CLIENT => self.client_step(shared, index),
             BACKEND => {
                 if self.conns[index].state == IDLE {
-                    // An idle backend has nothing to say. Any event ends it.
-                    self.drop_idle(index);
+                    // Its client may have completed the exchange earlier in
+                    // this batch. A queued writable edge alone is harmless.
+                    let conn = &self.conns[index];
+                    if conn.readable || conn.eof || conn.hup || conn.failed {
+                        self.drop_idle(index);
+                    }
                 } else {
                     let client = self.conns[index].peer;
                     if client != NONE {
@@ -1496,7 +1500,9 @@ impl Worker {
             }
 
             // The request: client input to backend output.
-            if !self.conns[c].request_done {
+            // Keep the original bytes while connecting. No body can leave
+            // yet, and a refused connect may still be retried.
+            if !self.conns[c].request_done && self.conns[b].state == ACTIVE && !self.conns[b].failed {
                 if self.conns[c].input.space() == 0 && self.conns[c].cursor == self.conns[c].input.end {
                     // Everything read has been moved on. Make room, which
                     // gives up the chance to send the request again.
@@ -1536,16 +1542,16 @@ impl Worker {
                     self.conns[c].request_done = true;
                 }
             }
-            if self.conns[b].state == ACTIVE {
+            if self.conns[b].state == ACTIVE && !self.conns[b].failed {
                 let wrote = self.flush(b);
-                if wrote < 0 && self.conns[c].response_done {
-                    // The backend answered and stopped listening.
-                    self.begin_drain(shared, c);
-                    return;
-                }
                 if wrote < 0 {
-                    self.backend_failed(shared, c, false);
-                    return;
+                    // A peer that declined the upload may have queued a
+                    // complete reply before resetting its socket. Stop
+                    // sending, but first drain the receive side. A reset
+                    // cannot terminate a close-delimited body successfully.
+                    self.conns[b].failed = true;
+                    self.conns[b].readable = true;
+                    progress = true;
                 }
                 if wrote > 0 {
                     backend_wrote = true;
@@ -1563,10 +1569,8 @@ impl Worker {
                     backend_read = true;
                     progress = true;
                 }
-                if filled < 0 && !self.conns[c].response_head {
-                    self.backend_failed(shared, c, false);
-                    return;
-                }
+                // A read error sets eof. Parse any remaining complete head
+                // first, including a final head following an interim one.
                 if self.conns[b].input.start > 0 && !self.conns[c].response_head {
                     self.conns[b].input.compact();
                     self.conns[b].scanned = 0;
@@ -1663,15 +1667,16 @@ impl Worker {
                 progress = true;
             }
 
-            if self.conns[c].response_done && self.conns[c].output.len() == 0 {
-                if self.conns[c].request_done && self.conns[b].output.len() == 0 {
+            if self.conns[c].response_done {
+                if self.conns[c].output.len() == 0 && self.conns[c].request_done && self.conns[b].output.len() == 0 {
                     self.finish(shared, c);
                     return;
                 }
                 // The backend answered before the request ended. While it
                 // keeps its connection, it is owed the rest of the body.
                 // Otherwise the rest is read and dropped here.
-                if !self.conns[c].reusable || self.conns[b].eof {
+                if !self.conns[c].reusable || self.conns[b].eof || self.conns[b].failed {
+                    self.conns[c].client_timers(server, self.now, true, client_read, client_wrote);
                     self.begin_drain(shared, c);
                     return;
                 }
@@ -1690,16 +1695,17 @@ impl Worker {
         // earlier if the origin has already started a final response.
         let b = self.conns[c].peer as usize;
         let active = self.conns[b].state == ACTIVE;
-        let send = active && self.conns[b].output.len() > 0;
+        let failed = self.conns[b].failed;
+        let send = active && !failed && self.conns[b].output.len() > 0;
         let conn = &mut self.conns[c];
-        let read = active && !conn.response_done && (conn.response_head || (conn.request_done && !send))
+        let read = active && !conn.response_done && (failed || conn.response_head || (conn.request_done && !send))
             && (conn.output.len() == 0 || conn.writable);
         if active {
             conn.timers.connect = NEVER;
         }
         conn.timers.backend_send = gap(conn.timers.backend_send, self.now, location.send_timeout_ms, send, backend_wrote);
         conn.timers.backend_read = gap(conn.timers.backend_read, self.now, location.read_timeout_ms, read, backend_read);
-        conn.client_timers(server, self.now, active && !send, client_read, client_wrote);
+        conn.client_timers(server, self.now, active && !failed && !send, client_read, client_wrote);
         conn.earliest();
     }
 
@@ -1773,7 +1779,8 @@ impl Worker {
         let b = self.conns[c].peer as usize;
         let conn = &self.conns[c];
         let backend = &self.conns[b];
-        let keep = conn.reusable && conn.request_done && backend.input.len() == 0 && !backend.eof && backend.output.len() == 0;
+        let keep = conn.reusable && conn.request_done && backend.input.len() == 0 && !backend.eof
+            && !backend.failed && !backend.hup && backend.output.len() == 0;
         self.release_backend(shared, c, keep);
         self.settle(shared, c);
     }
@@ -1803,6 +1810,16 @@ impl Worker {
     fn begin_drain(&mut self, shared: &Shared, c: usize) {
         self.release_backend(shared, c, false);
         let conn = &mut self.conns[c];
+        if conn.close_after || self.stopping {
+            // No subsequent request needs alignment. Flush the response
+            // and shut down the write side even if the upload has stopped.
+            conn.close_after = true;
+            conn.state = FLUSH;
+            let server = &shared.config.servers[conn.server as usize];
+            conn.deadline = gap(conn.timers.client_send, self.now, server.send_timeout_ms, true, false);
+            self.flush_client(shared, c);
+            return;
+        }
         conn.state = DRAIN;
         conn.timers.backend_send = NEVER;
         conn.timers.backend_read = NEVER;

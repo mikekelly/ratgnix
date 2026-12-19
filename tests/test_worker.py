@@ -1,10 +1,13 @@
 """Worker invariants under real socket backpressure and connection reuse."""
 
+import os
+import signal
 import socket
+import struct
 import time
 import unittest
 
-from harness import Client, Proxy, free_port, request
+from harness import Client, Incomplete, Proxy, free_port, request
 from origin import Origin
 
 
@@ -21,6 +24,7 @@ class Worker(unittest.TestCase):
             }
         """ % (upstream, port, server, other.replace("PORT", str(port))), port)
         self.addCleanup(self.stop, proxy)
+        self.proxy = proxy
         return port
 
     def stop(self, proxy):
@@ -154,3 +158,55 @@ class Worker(unittest.TestCase):
                             break
                         time.sleep(0.05)
                     self.assertTrue(closed, "reply progress kept a stalled upload open")
+
+    def early_reset(self, *, started, truncated=False, close_framed=False):
+        # Make the client upload, upstream response and write error ready
+        # together. A reset cannot invalidate a complete, framed response
+        # queued by the kernel before it.
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(2)
+            port = self.start("location / { proxy_pass http://127.0.0.1:%d; }" % listener.getsockname()[1])
+            with Client(port, timeout=2) as client:
+                client.send(request("POST", headers=[("Content-Length", "64000"), ("Connection", "close")]))
+                peer, _ = listener.accept()
+                with peer:
+                    peer.settimeout(2)
+                    self.assertIn(b"POST ", peer.recv(65536))
+                    length = b"" if close_framed else b"Content-Length: 9\r\n"
+                    head = b"HTTP/1.1 413 Too Large\r\n" + length + b"Connection: close\r\n\r\n"
+                    if started:
+                        peer.sendall(head + b"too")
+                        while b"too" not in client.buffer:
+                            self.assertTrue(client._more())
+                    self.proxy.signal(signal.SIGSTOP)
+                    try:
+                        _, status = os.waitpid(self.proxy.process.pid, os.WUNTRACED)
+                        self.assertTrue(os.WIFSTOPPED(status))
+                        client.send(b"x" * 16384)
+                        if not truncated:
+                            peer.sendall(b" large" if started else head + b"too large")
+                        peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                        peer.close()
+                    finally:
+                        self.proxy.signal(signal.SIGCONT)
+                if truncated:
+                    with self.assertRaises(Incomplete):
+                        client.response()
+                    return
+                reply = client.response()
+                self.assertEqual((reply.status, reply.body), (413, b"too large"))
+                self.assertTrue(client.ended(timeout=1))
+
+    def test_early_response_survives_a_write_error(self):
+        self.early_reset(started=False)
+
+    def test_early_response_can_finish_after_a_write_error(self):
+        self.early_reset(started=True)
+
+    def test_reset_cannot_complete_a_truncated_early_reply(self):
+        self.early_reset(started=True, truncated=True)
+
+    def test_reset_is_not_orderly_eof_on_a_close_framed_body(self):
+        self.early_reset(started=True, truncated=True, close_framed=True)
