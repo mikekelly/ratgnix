@@ -799,7 +799,8 @@ class Limits(Live):
     def test_a_preface_that_comes_as_the_proxy_stops(self):
         # A client that was let in before the proxy was told to stop and
         # says only after that it speaks HTTP/2. It is told to go, as
-        # every connection was, and the proxy does not wait for it.
+        # every connection was, and opens no stream. The proxy ends when
+        # it has gone, and not at worker_shutdown_timeout.
         self.start()
         raw = socket.create_connection(("127.0.0.1", self.port), timeout=5)
         self.addCleanup(raw.close)
