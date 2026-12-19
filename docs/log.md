@@ -658,3 +658,39 @@ This runner was slower overall than run `50520636230` (baseline `chacha20` `2,75
 - **Full specification proofs (`P3–P15`):** counting-allocator proof (`P3`), AnTT protocol/crypto functional specs beyond existing contracts (`P4–P14`), and timeout liveness (`P15`) remain open.
 - **HTTP/3 re-benchmark & batching:** `ubuntu-24.04`'s `curl 8.5.0` has no HTTP/3 support; Rattle's stdlib lacks `sendmmsg`, `recvmmsg`, and `quic_gso`.
 - **Other known limits:** pre-allocated startup pools hold higher RSS than nginx (43 vs 12 MiB on HTTP/1.1; 100–112 vs 18–59 MiB in prior HTTP/3 runs); buffered nginx leads TLS 1.3 downloads due to OpenSSL asm + buffering; OpenSSL asm P-256 signing remains faster than pure-Rattle P-256; pre-ACK early HTTP/2 answers larger than `send_window` remain open; no constant-time/side-channel claim; preview Rattle compiler and machine model remain unaudited.
+
+## 2026-12-19 · Zero-copy TLS `seal_into` and 2-record outgoing coalescing
+
+### What changed
+
+- **Zero-copy TLS 1.3 record sealing (`f750b5e`):**
+  - Added `chacha20::apply_tail_to` (reading `src` directly into `dst` and encrypting the record content-type byte in the same pass, sharing `blocks()` with `wide()`), `aead::seal_to`, `record::Direction::seal_into`, and `server::Session::{receive_open, send_into, alert_into}`.
+  - Added `Secure::sealed_len` in `src/worker/secure.rt` so `sealed` stays permanently sized to `SEALED` instead of clearing/pushing per record, and used 64-byte stack buffers (`server::REPLY`) for open-connection `KeyUpdate` replies and alerts.
+- **2-record outgoing TLS coalescing (`c0ecb34`, test update `2356243`):**
+  - Raised `Secure::sealed` from `RAW = 16896` to `SEALED = 32896` (keeping `raw` at `16896`), matching `BUFFER = 32768` so `tls_flush` seals up to two full 16 KiB records (`32812` bytes) per `sys::write` call while retaining room for `server::REPLY` (`64` bytes). Updated `worker::secure_storage` accordingly.
+  - Updated `test_keys_changed_while_nothing_is_read` in `tests/test_tls_proxy.py` for `SEALED = 32896` (verifying HTTP/2 keeps reading when `28716` bytes leave `4180` bytes free, and HTTP/1.1 rotates keys and drains cleanly across an 8 MiB download after two `KeyUpdate(1)` requests).
+- **Reverted TLS crypto experiments:**
+  - Radix-2^64 Poly1305 (`perf/poly1305-64`, run `50529511746`): passed TLS unit tests but regressed `poly1305` `5,093.4 → 3,859.0 MiB/s` (−24.2%), `seal` `1,860.2 → 1,666.9 MiB/s`, and TLS download `777 → 634 MiB/s`. Reverted.
+  - Explicit register rematerialization in `chacha20::blocks` (`perf/chacha20-regs`, run `50530003990`): `chacha20` was flat (`2,976.2 → 2,975.8 MiB/s`, `525.0` vs `525.1 ms`; LLVM already rematerializes `s0..s15`). Reverted.
+- **Verification (`proof/tls-coalesce` at `2356243`, CI run `50538455433`, 8m54s):** `Check Rattle proofs` passed with all 6 executables verified, `verdict.json: OK`, `Ran 511 tests in 231.858s — OK (skipped=7)`, and all 9 deliberate proof faults rejected (`can_replay, can_attempt, gap, round_robin, event_at, milliseconds, find_end, impl-Decoder-next, response_body`). `crates/tls` keeps `#![never_panics]` and `src/worker/secure.rt` keeps `12/12` `#[never_panics]`.
+
+### Measured on `ubuntu-24.04` AVX2 (`nginx/1.24.0`, `OpenSSL 3.0.13`, 5 rounds × 128 MiB)
+
+Head-to-head same-runner comparison (disposable run `50535477470`, `tools/tlsbench.py`):
+
+| Variant | `ratgnix` hs/s | `ratgnix` CPU/hs | `ratgnix` download | `ratgnix` CPU/GiB | `nginx unbuf, same suite` | `nginx, same suite` | `nginx, its suite` | `ratgnix, no TLS` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `main` (`36d073f`) | 1,430 | 171 µs | 799 MiB/s | 1.28 s | 530 MiB/s (1.92 s) | 1,093 MiB/s (0.88 s) | 1,485 MiB/s (0.72 s) | 2,629 MiB/s (0.40 s) |
+| `seal_into` (`f750b5e`) | 1,415 | 172 µs | 849 MiB/s | 1.20 s | 535 MiB/s (1.92 s) | 1,073 MiB/s (0.96 s) | 1,453 MiB/s (0.72 s) | 2,651 MiB/s (0.40 s) |
+| `seal_into` + coalesce (`c0ecb34`) | 1,419 | 174 µs | **890 MiB/s** | **1.12 s** | 517 MiB/s (1.92 s) | 1,074 MiB/s (0.96 s) | 1,469 MiB/s (0.72 s) | 2,595 MiB/s (0.40 s) |
+
+Combined change on TLS 1.3 128 MiB downloads: **+11.4% throughput** (`799 → 890 MiB/s`), **−12.5% proxy CPU/GiB** (`1.28 → 1.12 s/GiB`), **1.72×** faster than `nginx unbuffered, same suite`, and within **160 ms/GiB** of buffered `nginx, same suite` (`0.96 s/GiB`).
+
+*(Separate earlier run `50533890319` confirmed `seal_into` alone on a slightly slower runner: `695 → 718 MiB/s`, `ratgnix / no TLS` `0.296× → 0.319×`, `121/121` TLS tests in `48.564s`.)*
+
+### Remaining open gaps
+
+- **58 root `src/` functions not marked `#[never_panics]`:** `main`, `serve`, `balance::{responded,finish,pick}`, and their 53 transitive callers remain blocked on opaque `@rattle//library/std` preconditions (`env::Args::next`, `thread::Builder::spawn`, `thread::JoinHandle::join`, `sync::Mutex::lock`).
+- **Full specification proofs (`P3–P15`):** counting-allocator test (`P3`), AnTT protocol/crypto functional specs beyond existing contracts (`P4–P14`), and timeout liveness (`P15`) remain open.
+- **Performance limits tied to runtime/stdlib/asm:** buffered `nginx` still leads TLS 1.3 128 MiB downloads (`1,074 / 1,469` vs `890 MiB/s`, `0.96 / 0.72` vs `1.12 s/GiB`) and OpenSSL asm P-256 signing (`52,404 sign/s` vs pure-Rattle `48.0 µs`); `ubuntu-24.04`'s `curl 8.5.0` lacks HTTP/3 so HTTP/3 cannot be re-benchmarked on CI; Rattle's stdlib lacks `sendmmsg`/`recvmmsg`/`quic_gso`; startup pool/runtime RSS stays higher than nginx (`43` vs `12 MiB` on HTTP/1.1).
+- **Other open items:** pre-ACK early HTTP/2 answers larger than `send_window` remain open; no constant-time/side-channel claim; preview Rattle compiler and machine model remain unaudited.
