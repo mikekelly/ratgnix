@@ -694,3 +694,38 @@ Combined change on TLS 1.3 128 MiB downloads: **+11.4% throughput** (`799 → 89
 - **Full specification proofs (`P3–P15`):** counting-allocator test (`P3`), AnTT protocol/crypto functional specs beyond existing contracts (`P4–P14`), and timeout liveness (`P15`) remain open.
 - **Performance limits tied to runtime/stdlib/asm:** buffered `nginx` still leads TLS 1.3 128 MiB downloads (`1,074 / 1,469` vs `890 MiB/s`, `0.96 / 0.72` vs `1.12 s/GiB`) and OpenSSL asm P-256 signing (`52,404 sign/s` vs pure-Rattle `48.0 µs`); `ubuntu-24.04`'s `curl 8.5.0` lacks HTTP/3 so HTTP/3 cannot be re-benchmarked on CI; Rattle's stdlib lacks `sendmmsg`/`recvmmsg`/`quic_gso`; startup pool/runtime RSS stays higher than nginx (`43` vs `12 MiB` on HTTP/1.1).
 - **Other open items:** pre-ACK early HTTP/2 answers larger than `send_window` remain open; no constant-time/side-channel claim; preview Rattle compiler and machine model remain unaudited.
+
+## 2026-12-19 · 4-way AVX2 `u64x4` Poly1305
+
+### What changed
+
+- **4-way AVX2 `u64x4` radix-2^26 Poly1305 (`crates/tls/src/poly1305.rt`, `114b864`):**
+  - Replaced the scalar 8-way radix-2^44 inner loop with a 4-way AVX2 `u64x4` radix-2^26 loop (`LONG = 4`, `load26_4`, `mul26_lane_v`, parallelized `carry26_4`, `to26_from_44`, `to44_from_26`), shrank `Poly1305::powers` from 7 to 3 entries, and removed the unused `sum` helper.
+  - Lowering fix diagnosed via `objdump -d` across disposable `bench-tmp` runs:
+    - Unmasked 8-way `u64x4` (`86669fa`, run `50541910845`, `AMD EPYC 7763`): `318` `vpmuludq`s; `poly1305` `2,517.9 → 1,972.0 MiB/s` (`0.783×`), `ratgnix` `553 → 520 MiB/s`.
+    - `M32`-masked `splat` 8-way `u64x4` (`e483e41`, run `50542938242`, `Intel Xeon Platinum 8573C`): `185` `vpmuludq`s; `poly1305` `2,976.6 → 2,563.6 MiB/s` (`0.861×`), `ratgnix` `655 → 609 MiB/s`.
+    - `M32`-masked `splat` 4-way `u64x4` (`a1b0fb9`, run `50543951586`, `Intel Xeon 6975P-C`): `81` `vpmuludq`s (`mul26_lane_v` emitted 1 `vpmuludq`/mul with 0 `vpsllq $0x20`, while `mul26_4` emitted 50 `vpmuludq`s + 25 `vpsllq $0x20` and spilled 18 YMMs because masking before `u64x4::splat` lost known-zero upper 32 bits); `poly1305` `3,743.1 → 3,367.6 MiB/s` (`0.900×`), `ratgnix` `887 → 871 MiB/s`.
+    - Routing loop multiplies through `mul26_lane_v` (masking both `u64x4` operands to 32 bits as vectors, computing `5 * b` as `((b << 2) + b) & m32`, and parallelizing `carry26_4`) eliminated all `vpsllq $0x20` instructions and dropped `blocks` to **50 `vpmuludq`s** (25 in loop + 25 in lane fold) and `215` `(%rsp)` refs (vs `447` scalar, `407` 8-way).
+- **Dropped experiment:** direct TLS record experiment (`perf/tls-direct` `8892efb`, run `50540895803`, `AMD EPYC 9V74`) was flat/noise (`656` vs `672 MiB/s`, `1.52 s/GiB` both; `no TLS` `1,615` vs `1,682 MiB/s`) and was discarded.
+- **Verification (`proof/poly1305-simd` at `114b864`, CI run `50546112873`, 8m20s):** `Check Rattle proofs` passed with `verdict.json: OK`, `Ran 511 tests in 227.642s — OK (skipped=7)`, and all 9 deliberate proof faults rejected (`can_replay, can_attempt, gap, round_robin, event_at, milliseconds, find_end, impl-Decoder-next, response_body`). `crates/tls` keeps `#![never_panics]`.
+
+### Measured on `ubuntu-24.04` AVX2 (`tools/tlscheck` `-O3 --whole-program` and `tools/tlsbench.py`, 5 rounds × 128 MiB)
+
+Head-to-head same-runner comparison (disposable run `50544979735`, **`AMD EPYC 9V74 80-Core Processor`**):
+
+| Variant | `blocks` `vpmuludq` / `vpsllq` / `rsp` | `poly1305` | `seal` | `open` | `chacha20` | `ratgnix` hs/s (CPU) | `ratgnix` download | `nginx unbuf, same` | `nginx, same` | `nginx, its` | `no TLS` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `main` (`e2d4108`, scalar 8-way 2^44) | 0 / 0 / 447 (1,925 lines) | 2,862.7 MiB/s (545.8 ms) | 1,376.0 MiB/s (567.8 ms) | 687.0 MiB/s (1,137.2 ms) | 2,740.5 MiB/s | 1,111 (230 µs) | 654 MiB/s (1.52 s) | 326 MiB/s (3.12 s) | 731 MiB/s (1.36 s) | 860 MiB/s (1.20 s) | 1,741 MiB/s (0.56 s) |
+| **4-way `u64x4` (`772e358`, merged as `114b864`)** | **50 / 0 / 215 (1,307 lines)** | **4,951.0 MiB/s (315.6 ms)** | **1,733.1 MiB/s (450.8 ms)** | **866.2 MiB/s (902.0 ms)** | 2,742.4 MiB/s | **1,114 (230 µs)** | **721 MiB/s (1.44 s)** | 330 MiB/s (3.12 s) | 716 MiB/s (1.44 s) | 784 MiB/s (1.28 s) | 1,737 MiB/s (0.56 s) |
+| 8-way `u64x4` (`2551ca3`, not merged) | 50 / 0 / 407 (2,012 lines) | 4,517.5 MiB/s (345.9 ms) | 1,673.9 MiB/s (466.7 ms) | 835.8 MiB/s (934.8 ms) | 2,742.9 MiB/s | 1,119 (228 µs) | 740 MiB/s (1.36 s) | 329 MiB/s (3.12 s) | 696 MiB/s (1.44 s) | 813 MiB/s (1.20 s) | 1,723 MiB/s (0.64 s) |
+
+On `AMD EPYC 9V74`, 4-way AVX2 `u64x4` gained **+72.9%** on `poly1305` (`−42.2%` CPU time), **+26.0%** on `seal`, **+26.1%** on `open`, and **+10.2%** end-to-end TLS 1.3 download (`2.18×` `nginx unbuffered, same suite`, edging buffered `nginx, same suite` at `721` vs `716 MiB/s` and `1,114 hs/s / 230 µs` vs `1,080 hs/s / 299 µs`). Both `test_tls.py` runs passed (`42/42` each).
+
+*(Earlier baseline `e2d4108` on `AMD EPYC 7763`, run `50541910845`, already led buffered `nginx` on both suites: `553 MiB/s (1.84 s)` vs `nginx, same` `389 (2.56 s)` and `nginx, its` `456 (2.24 s)`, `877 hs/s (283 µs)` vs `832 (407 µs)` / `820 (416 µs)`. On `Intel Xeon Platinum 8573C` (`50542938242`) and `Intel Xeon 6975P-C` (`50543951586`), `e2d4108` was `655 vs 796/928` and `887 vs 1,126/1,392 MiB/s`; the new 4-way `u64x4` code has not yet been re-measured on an Intel runner.)*
+
+### Remaining open gaps
+
+- **58 root `src/` functions not marked `#[never_panics]`:** `main`, `serve`, `balance::{responded,finish,pick}`, and their 53 transitive callers remain blocked on opaque `@rattle//library/std` preconditions (`env::Args::next`, `thread::Builder::spawn`, `thread::JoinHandle::join`, `sync::Mutex::lock`).
+- **Full specification proofs (`P3–P15`):** counting-allocator test (`P3`), AnTT protocol/crypto functional specs beyond existing contracts (`P4–P14`), and timeout liveness (`P15`) remain open.
+- **Performance limits tied to runtime/stdlib/asm/hardware:** `chacha20` (`~2.74 GiB/s` on `EPYC 9V74`) is now the majority of TLS record encryption time (`~64%` of `seal`); OpenSSL asm P-256 signing remains faster than pure-Rattle P-256; Intel runner TLS 1.3 gap with the new 4-way Poly1305 has not yet been measured; `ubuntu-24.04`'s `curl 8.5.0` lacks HTTP/3 so HTTP/3 cannot be re-benchmarked on CI; Rattle's stdlib lacks `sendmmsg`/`recvmmsg`/`quic_gso`; startup pool/runtime RSS stays higher than nginx (`43` vs `12 MiB` on HTTP/1.1).
+- **Other open items:** pre-ACK early HTTP/2 answers larger than `send_window` remain open; no constant-time/side-channel claim; preview Rattle compiler and machine model remain unaudited.
