@@ -1431,11 +1431,22 @@ impl Worker {
             let mut b = NONE;
             let mut reused = false;
             while !fresh && group.keepalive != 0 {
-                let index = match self.idle.socket(self.pools[group_index].idle[chosen]) {
-                    Some(index) => index,
-                    None => break,
+                let head = self.pools[group_index].idle[chosen];
+                if head == NONE {
+                    break;
+                }
+                let index = match self.idle.socket(head) {
+                    Some(index) if index < self.conns.len()
+                        && self.conns[index].group as usize == group_index
+                        && self.conns[index].backend as usize == chosen
+                        && self.conns[index].idle_at == head && self.unlink_idle(index) => index,
+                    _ => {
+                        self.poll_failed = true;
+                        health.finish(held, None);
+                        self.fail_exchange(shared, c, 503);
+                        return;
+                    }
                 };
-                self.unlink_idle(index);
                 // The read edge may be in a later epoll batch. Only an
                 // empty, open socket may cross an exchange boundary.
                 let mut probe = [0u8; 1];
@@ -1584,6 +1595,9 @@ impl Worker {
                 self.detach(b);
                 return;
             }
+            // The index has room for every group up to its limit, or for
+            // every slot in the worker. A live exchange owns this slot.
+            self.poll_failed = true;
         }
         self.close(b);
     }
@@ -1591,24 +1605,37 @@ impl Worker {
     /// Close the longest-idle socket across all groups to free its slot.
     fn evict_idle(&mut self) -> bool {
         if let Some(index) = self.idle.oldest() {
-            self.drop_idle(index);
-            return true;
+            return self.drop_idle(index);
         }
         false
     }
 
-    fn unlink_idle(&mut self, b: usize) {
+    fn unlink_idle(&mut self, b: usize) -> bool {
+        if b >= self.conns.len() || self.conns[b].kind != BACKEND || self.conns[b].state != IDLE {
+            return false;
+        }
         let group = self.conns[b].group as usize;
         let chosen = self.conns[b].backend as usize;
+        if group >= self.pools.len() {
+            return false;
+        }
         let pool = &mut self.pools[group];
-        self.idle.remove(&mut pool.idle[chosen], self.conns[b].idle_at);
+        if chosen >= pool.idle.len() || pool.idle_count == 0
+            || !self.idle.remove(&mut pool.idle[chosen], self.conns[b].idle_at, b) {
+            return false;
+        }
         self.conns[b].idle_at = NONE;
         pool.idle_count -= 1;
+        true
     }
 
-    fn drop_idle(&mut self, b: usize) {
-        self.unlink_idle(b);
+    fn drop_idle(&mut self, b: usize) -> bool {
+        if !self.unlink_idle(b) {
+            self.poll_failed = true;
+            return false;
+        }
         self.close(b);
+        true
     }
 
     /// The backend of this exchange failed. Tries another if the rules of

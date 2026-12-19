@@ -24,9 +24,9 @@ pub struct Index {
 }
 
 fn capacity(config: &Config) -> usize {
-    let mut count = 0;
+    let mut count = 0usize;
     for group in &config.groups {
-        count += group.keepalive;
+        count = count.saturating_add(group.keepalive);
     }
     count.min(config.connections)
 }
@@ -55,22 +55,35 @@ impl Index {
         Some(Index { entries, free, oldest: NONE, newest: NONE })
     }
 
+    #[total]
     pub fn socket(&self, position: u32) -> Option<usize> {
-        if position == NONE {
+        if position == NONE || position as usize >= self.entries.len() {
             return None;
         }
-        Some(self.entries[position as usize].socket as usize)
+        let socket = self.entries[position as usize].socket;
+        if socket == NONE { None } else { Some(socket as usize) }
     }
 
+    #[total]
     pub fn oldest(&self) -> Option<usize> {
         self.socket(self.oldest)
     }
 
     /// The caller owns one head per peer. On return it points to the new
     /// entry and the corresponding socket remembers that position.
+    #[total]
     pub fn insert(&mut self, head: &mut u32, socket: usize) -> Option<u32> {
         let at = self.free;
-        if at == NONE {
+        let n = self.entries.len();
+        if at == NONE || at as usize >= n || socket >= NONE as usize
+            || self.entries[at as usize].socket != NONE
+            || (*head != NONE && (*head as usize >= n
+                || self.entries[*head as usize].socket == NONE
+                || self.entries[*head as usize].prev != NONE))
+            || (self.newest == NONE) != (self.oldest == NONE)
+            || (self.newest != NONE && (self.newest as usize >= n
+                || self.entries[self.newest as usize].socket == NONE
+                || self.entries[self.newest as usize].newer != NONE)) {
             return None;
         }
         self.free = self.entries[at as usize].next;
@@ -92,8 +105,29 @@ impl Index {
 
     /// Unlink both ways before recycling the position. No socket can be
     /// checked out, evicted or timed out without taking this path.
-    pub fn remove(&mut self, head: &mut u32, at: u32) {
+    #[total]
+    pub fn remove(&mut self, head: &mut u32, at: u32, socket: usize) -> bool {
+        let n = self.entries.len();
+        if at == NONE || at as usize >= n {
+            return false;
+        }
         let entry = self.entries[at as usize];
+        // Check local ownership and every link before the first mutation.
+        // Reject a stale position even if another socket has recycled it.
+        if entry.socket == NONE || entry.socket as usize != socket
+            || (entry.prev == NONE) != (*head == at)
+            || (entry.older == NONE) != (self.oldest == at)
+            || (entry.newer == NONE) != (self.newest == at)
+            || (entry.prev != NONE && (entry.prev as usize >= n
+                || self.entries[entry.prev as usize].next != at))
+            || (entry.next != NONE && (entry.next as usize >= n
+                || self.entries[entry.next as usize].prev != at))
+            || (entry.older != NONE && (entry.older as usize >= n
+                || self.entries[entry.older as usize].newer != at))
+            || (entry.newer != NONE && (entry.newer as usize >= n
+                || self.entries[entry.newer as usize].older != at)) {
+            return false;
+        }
         if entry.prev == NONE {
             *head = entry.next;
         } else {
@@ -115,5 +149,6 @@ impl Index {
         self.entries[at as usize].socket = NONE;
         self.entries[at as usize].next = self.free;
         self.free = at;
+        true
     }
 }
