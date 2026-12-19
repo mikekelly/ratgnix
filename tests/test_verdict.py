@@ -67,7 +67,9 @@ class Verdict(unittest.TestCase):
     def test_proves_the_crate_and_its_test_variant_separately(self):
         tests = action("h2check", "theorem", "--tests")
         tests["arguments"][5] = PREFIX + "tools/h2check/h2check.tests.theorem"
-        self.graph["actions"].append(tests)
+        linked = action("h2check", "theorem", "--tests")
+        linked["arguments"][5] = PREFIX + "tools/h2check/h2check.tests.linked-theorem"
+        self.graph["actions"].extend([tests, linked])
         self.verify()
         self.graph["actions"].remove(self.proofs["h2check"])
         with self.assertRaisesRegex(ValueError, "missing required theorem"):

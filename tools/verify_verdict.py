@@ -79,8 +79,11 @@ def verify(graph, bindir):
         tests = "--tests" in args
         if tests and (step != "theorem" or args.count("--tests") != 1):
             raise ValueError("unexpected test variant in " + output)
-        expected = prefix + crate_path(crate) + (".tests" if tests else "") + "." + step
-        if output != expected:
+        # A second, linked test variant embeds the contracts for the
+        # upstream test harness (bazel/proofs.bzl, prove_crate).
+        base = prefix + crate_path(crate)
+        expected = {base + ".tests.theorem", base + ".tests.linked-theorem"} if tests else {base + "." + step}
+        if output not in expected:
             raise ValueError("unexpected output " + output)
         for i, arg in enumerate(args):
             if arg.split("=", 1)[0] in ("--axiom", "--unproved", "--if-io-tests"):
@@ -91,9 +94,9 @@ def verify(graph, bindir):
                     raise ValueError("unexpected unproved module in " + output)
                 omitted.add(crate + "::" + args[i + 1])
         if tests:
-            if crate in test_theorems:
+            if output in test_theorems:
                 raise ValueError("duplicate test theorem for " + crate)
-            test_theorems.add(crate)
+            test_theorems.add(output)
         elif step == "typing":
             if crate in typings:
                 raise ValueError("duplicate typing for " + crate)
