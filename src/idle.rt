@@ -1,0 +1,119 @@
+//! A worker's idle upstream connections. Each live entry belongs to two
+//! lists. Checkout takes the newest socket of a peer. Eviction takes the
+//! oldest socket of the whole worker. Timeout removes a known entry.
+#![dialect(Rust)]
+
+use crate::config::Config;
+
+const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct Entry {
+    socket: u32,
+    prev: u32,
+    next: u32,
+    older: u32,
+    newer: u32,
+}
+
+pub struct Index {
+    entries: Vec<Entry>,
+    free: u32,
+    oldest: u32,
+    newest: u32,
+}
+
+fn capacity(config: &Config) -> usize {
+    let mut count = 0;
+    for group in &config.groups {
+        count += group.keepalive;
+    }
+    count.min(config.connections)
+}
+
+/// Space in the lists and their per-peer heads, excluding slot metadata.
+pub fn bytes(config: &Config) -> usize {
+    let mut count = 0;
+    for group in &config.groups {
+        if group.keepalive > 0 {
+            count += group.backends.len();
+        }
+    }
+    count * 4 + capacity(config) * 20
+}
+
+impl Index {
+    pub fn new(config: &Config) -> Option<Index> {
+        let cap = capacity(config);
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(cap).ok()?;
+        let mut free = NONE;
+        for i in 0..cap {
+            entries.push(Entry { socket: NONE, prev: NONE, next: free, older: NONE, newer: NONE });
+            free = i as u32;
+        }
+        Some(Index { entries, free, oldest: NONE, newest: NONE })
+    }
+
+    pub fn socket(&self, position: u32) -> Option<usize> {
+        if position == NONE {
+            return None;
+        }
+        Some(self.entries[position as usize].socket as usize)
+    }
+
+    pub fn oldest(&self) -> Option<usize> {
+        self.socket(self.oldest)
+    }
+
+    /// The caller owns one head per peer. On return it points to the new
+    /// entry and the corresponding socket remembers that position.
+    pub fn insert(&mut self, head: &mut u32, socket: usize) -> Option<u32> {
+        let at = self.free;
+        if at == NONE {
+            return None;
+        }
+        self.free = self.entries[at as usize].next;
+        self.entries[at as usize] = Entry {
+            socket: socket as u32, prev: NONE, next: *head, older: self.newest, newer: NONE,
+        };
+        if *head != NONE {
+            self.entries[*head as usize].prev = at;
+        }
+        *head = at;
+        if self.newest == NONE {
+            self.oldest = at;
+        } else {
+            self.entries[self.newest as usize].newer = at;
+        }
+        self.newest = at;
+        Some(at)
+    }
+
+    /// Unlink both ways before recycling the position. No socket can be
+    /// checked out, evicted or timed out without taking this path.
+    pub fn remove(&mut self, head: &mut u32, at: u32) {
+        let entry = self.entries[at as usize];
+        if entry.prev == NONE {
+            *head = entry.next;
+        } else {
+            self.entries[entry.prev as usize].next = entry.next;
+        }
+        if entry.next != NONE {
+            self.entries[entry.next as usize].prev = entry.prev;
+        }
+        if entry.older == NONE {
+            self.oldest = entry.newer;
+        } else {
+            self.entries[entry.older as usize].newer = entry.newer;
+        }
+        if entry.newer == NONE {
+            self.newest = entry.older;
+        } else {
+            self.entries[entry.newer as usize].older = entry.older;
+        }
+        self.entries[at as usize].socket = NONE;
+        self.entries[at as usize].next = self.free;
+        self.free = at;
+    }
+}

@@ -4,6 +4,7 @@
 
 mod balance;
 mod config;
+mod idle;
 mod sys;
 mod worker;
 
@@ -98,13 +99,10 @@ fn main() -> ExitCode {
 fn resources(parsed: &config::Config, workers: usize) {
     let buffers = workers * parsed.connections * (2 * config::BUFFER);
     let mut history = 0usize;
-    let mut idle = 0usize;
+    let idle = idle::bytes(parsed) * workers;
     for group in &parsed.groups {
         for backend in &group.backends {
             history += balance::window_slots(backend) * 8;
-            if !backend.down {
-                idle += group.keepalive.min(parsed.connections) * 4 * workers;
-            }
         }
     }
     // Standard descriptors, signalfd, one poller per worker and its

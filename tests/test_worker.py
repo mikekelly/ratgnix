@@ -1,6 +1,8 @@
 """Worker invariants under real socket backpressure and connection reuse."""
 
+import json
 import os
+import random
 import signal
 import socket
 import struct
@@ -65,6 +67,75 @@ class Worker(unittest.TestCase):
                 with self.subTest(name=name):
                     client.send(request(host=name))
                     self.assertEqual(client.response().body, expected)
+
+    def test_evicts_oldest_idle_socket_across_groups(self):
+        origin = Origin("a")
+        self.addCleanup(origin.close)
+        groups = ["upstream g%d { server 127.0.0.1:%d; keepalive 1; }" % (i, origin.port) for i in range(15)]
+        routes = ["location = /echo/%d { proxy_pass http://g%d; }" % (i, i) for i in range(15)]
+        port = self.start(" ".join(routes) + " location = /ready { return 204; }", " ".join(groups))
+        with Client(port, timeout=2) as client:
+            def connection(i):
+                client.send(request(target="/echo/%d" % i))
+                return json.loads(client.response().body)["connection"]
+
+            oldest = connection(14)
+            ids = [connection(i) for i in range(14)]
+            # Check out a socket in the middle and put it back last.
+            self.assertEqual(connection(7), ids[7])
+            with Client(port, timeout=2) as other:
+                other.send(request(target="/ready"))
+                self.assertEqual(other.response().status, 204)
+                self.assertEqual(connection(0), ids[0])
+                self.assertEqual(connection(7), ids[7])
+                self.assertNotEqual(connection(14), oldest)
+
+    def test_idle_list_survives_expiry_in_arbitrary_order(self):
+        class Tracked(Origin):
+            def __init__(self):
+                self.sockets = {}
+                super().__init__("a")
+
+            def _serve(self, conn, number):
+                with self.lock:
+                    self.sockets[number] = conn
+                super()._serve(conn, number)
+
+        origin = Tracked()
+        self.addCleanup(origin.close)
+        port = self.start("location / { proxy_pass http://app; }",
+                          "upstream app { server 127.0.0.1:%d; keepalive 6; }" % origin.port)
+        clients = [Client(port, timeout=3) for _ in range(6)]
+        for client in clients:
+            self.addCleanup(client.close)
+        rng = random.Random(71039)
+        cached = []
+        for step in range(24):
+            # Discard arbitrary peers, including the head and tail, between
+            # epochs. No concurrent order is assumed when clients connect.
+            for _ in range(step % 4):
+                victim = cached.pop(rng.randrange(len(cached)))
+                origin.sockets[victim].shutdown(socket.SHUT_RDWR)
+            before = origin.requests
+            for client in clients:
+                client.send(request("POST", "/echo", headers=[("Content-Length", "1")]))
+            # Holding the last byte requires a distinct socket per request.
+            until = time.monotonic() + 2
+            while origin.requests < before + len(clients) and time.monotonic() < until:
+                time.sleep(0.002)
+            self.assertEqual(origin.requests, before + len(clients))
+            rng.shuffle(clients)
+            returned = []
+            for client in clients:
+                client.send(b"a")
+                seen = json.loads(client.response().body)
+                self.assertEqual(seen["body_length"], 1)
+                returned.append(seen["connection"])
+            self.assertEqual(len(set(returned)), len(clients))
+            self.assertLessEqual(set(cached), set(returned))
+            cached = returned
+            clients[0].send(request())
+            self.assertEqual(json.loads(clients[0].response().body)["connection"], cached[-1])
 
     def test_head_method_does_not_leak_into_next_header_timeout(self):
         port = self.start('client_header_timeout 150ms; location / { return 200 "ok"; }')

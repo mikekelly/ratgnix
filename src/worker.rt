@@ -10,6 +10,7 @@
 
 use crate::balance::{self, Health, Reservation, Tier};
 use crate::config::{Config, Server, BUFFER};
+use crate::idle;
 use crate::sys::{self, Address};
 use http::body::{self, Decoder};
 use http::emit::{self, Values, Writer};
@@ -199,6 +200,8 @@ struct Conn {
     queued: bool,
     /// The other slot of the exchange, or `NONE`.
     peer: u32,
+    /// A cached backend's entry, until checkout or close.
+    idle_at: u32,
     deadline: u64,
     input: Buf,
     output: Buf,
@@ -301,6 +304,7 @@ impl Conn {
             failed: false,
             queued: false,
             peer: NONE,
+            idle_at: NONE,
             deadline: NEVER,
             input: Buf::empty(),
             output: Buf::empty(),
@@ -403,7 +407,7 @@ impl Conn {
 /// connections to each backend.
 struct Pool {
     tier: Tier,
-    idle: Vec<Vec<u32>>,
+    idle: Vec<u32>,
     idle_count: usize,
 }
 
@@ -426,6 +430,7 @@ pub struct Worker {
     current: Vec<u32>,
     paused: bool,
     pools: Vec<Pool>,
+    idle: idle::Index,
     request: Request,
     response: Response,
     path: Vec<u8>,
@@ -648,12 +653,11 @@ impl Worker {
         let mut pools = Vec::with_capacity(shared.config.groups.len());
         for group in &shared.config.groups {
             let mut weights = Vec::with_capacity(group.backends.len());
-            let mut idle = Vec::with_capacity(group.backends.len());
+            let idle = if group.keepalive == 0 { Vec::new() } else { vec![NONE; group.backends.len()] };
             let mut primary = 0u64;
             let mut backup = 0u64;
             for (index, backend) in group.backends.iter().enumerate() {
                 weights.push(backend.weight);
-                idle.push(reserved(if backend.down { 0 } else { group.keepalive.min(slots) })?);
                 if !backend.down {
                     if backend.backup {
                         backup |= 1u64 << index;
@@ -706,6 +710,7 @@ impl Worker {
             current: reserved(slots)?,
             paused: false,
             pools,
+            idle: idle::Index::new(&shared.config)?,
             request: Request::new(),
             response: Response::new(),
             path: vec![0u8; request::MAX_TARGET + 1],
@@ -1407,13 +1412,12 @@ impl Worker {
             // Prefer an idle connection to the chosen backend.
             let mut b = NONE;
             let mut reused = false;
-            while !fresh {
-                let candidate = match self.pools[group_index].idle[chosen].pop() {
-                    Some(candidate) => candidate,
+            while !fresh && group.keepalive != 0 {
+                let index = match self.idle.socket(self.pools[group_index].idle[chosen]) {
+                    Some(index) => index,
                     None => break,
                 };
-                self.pools[group_index].idle_count -= 1;
-                let index = candidate as usize;
+                self.unlink_idle(index);
                 // The read edge may be in a later epoll batch. Only an
                 // empty, open socket may cross an exchange boundary.
                 let mut probe = [0u8; 1];
@@ -1422,7 +1426,7 @@ impl Worker {
                     self.close(index);
                     continue;
                 }
-                b = candidate;
+                b = index as u32;
                 reused = true;
                 break;
             }
@@ -1553,48 +1557,39 @@ impl Worker {
         self.conns[b].peer = NONE;
         let limit = shared.config.groups[group].keepalive;
         let pool = &mut self.pools[group];
-        if keep && !self.stopping && pool.idle_count < limit && pool.idle[chosen].len() < pool.idle[chosen].capacity() {
-            pool.idle[chosen].push(b as u32);
-            pool.idle_count += 1;
-            self.conns[b].state = IDLE;
-            self.conns[b].deadline = self.now + IDLE_BACKEND_MS;
-            self.detach(b);
-        } else {
-            self.close(b);
+        if keep && !self.stopping && pool.idle_count < limit {
+            if let Some(position) = self.idle.insert(&mut pool.idle[chosen], b) {
+                pool.idle_count += 1;
+                self.conns[b].idle_at = position;
+                self.conns[b].state = IDLE;
+                self.conns[b].deadline = self.now + IDLE_BACKEND_MS;
+                self.detach(b);
+                return;
+            }
         }
+        self.close(b);
     }
 
-    /// Closes one idle backend connection, of any group, to free its slot.
+    /// Close the longest-idle socket across all groups to free its slot.
     fn evict_idle(&mut self) -> bool {
-        let mut group = 0;
-        while group < self.pools.len() {
-            let mut chosen = 0;
-            while chosen < self.pools[group].idle.len() {
-                if let Some(index) = self.pools[group].idle[chosen].pop() {
-                    self.pools[group].idle_count -= 1;
-                    self.close(index as usize);
-                    return true;
-                }
-                chosen += 1;
-            }
-            group += 1;
+        if let Some(index) = self.idle.oldest() {
+            self.drop_idle(index);
+            return true;
         }
         false
     }
 
-    fn drop_idle(&mut self, b: usize) {
+    fn unlink_idle(&mut self, b: usize) {
         let group = self.conns[b].group as usize;
         let chosen = self.conns[b].backend as usize;
-        let list = &mut self.pools[group].idle[chosen];
-        let mut i = 0;
-        while i < list.len() {
-            if list[i] == b as u32 {
-                list.swap_remove(i);
-                self.pools[group].idle_count -= 1;
-                break;
-            }
-            i += 1;
-        }
+        let pool = &mut self.pools[group];
+        self.idle.remove(&mut pool.idle[chosen], self.conns[b].idle_at);
+        self.conns[b].idle_at = NONE;
+        pool.idle_count -= 1;
+    }
+
+    fn drop_idle(&mut self, b: usize) {
+        self.unlink_idle(b);
         self.close(b);
     }
 

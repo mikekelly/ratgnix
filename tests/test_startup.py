@@ -55,7 +55,20 @@ class Startup(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         # Two workers, two distinct listeners, one shared failure history.
         self.assertIn(b"workers=2 buffers_bytes=2097152 failure_history_bytes=16 "
-                      b"idle_index_bytes=256 descriptors=42\n", result.stderr)
+                      b"idle_index_bytes=664 descriptors=42\n", result.stderr)
+
+    def test_idle_index_scales_with_slots_and_peers(self):
+        # There is just one set of links per slot. The heads use four
+        # bytes per configured peer regardless of the keepalive limit.
+        for limit in (0, 1, 1024):
+            text = """worker_processes 64; events { worker_connections 65536; }
+                      http { %s server { listen 8080; } }""" % " ".join(
+                          "upstream g%d { %s keepalive %d; }" % (
+                              i, "server 127.0.0.1:80; " * 64, limit) for i in range(64))
+            result = self.run_config(text, options=("-t",))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            size = (min(64 * limit, 65536) * 20 + 64 * 64 * 4) * 64 if limit else 0
+            self.assertIn(b"idle_index_bytes=%d " % size, result.stderr)
 
     def test_insufficient_address_space(self):
         # The Rattle runtime itself needs more than 256 MiB of virtual
