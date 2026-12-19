@@ -1,0 +1,293 @@
+//! Frames, and the order of them on a request stream. A stream's bytes
+//! come in pieces of any size, so everything here is told bytes as they
+//! come and keeps its place between them.
+#![dialect(Rust)]
+
+use http::emit::Writer;
+
+pub const DATA: u64 = 0x00;
+pub const HEADERS: u64 = 0x01;
+pub const CANCEL_PUSH: u64 = 0x03;
+pub const SETTINGS: u64 = 0x04;
+pub const PUSH_PROMISE: u64 = 0x05;
+pub const GOAWAY: u64 = 0x07;
+pub const MAX_PUSH_ID: u64 = 0x0d;
+
+// The kinds of stream of one way, as each says in its first bytes.
+pub const CONTROL_STREAM: u64 = 0x00;
+pub const PUSH_STREAM: u64 = 0x01;
+pub const ENCODER_STREAM: u64 = 0x02;
+pub const DECODER_STREAM: u64 = 0x03;
+
+// Errors (RFC 9114 section 8.1 and RFC 9204 section 6).
+pub const NO_ERROR: u64 = 0x100;
+pub const GENERAL_PROTOCOL_ERROR: u64 = 0x101;
+pub const INTERNAL_ERROR: u64 = 0x102;
+pub const STREAM_CREATION_ERROR: u64 = 0x103;
+pub const CLOSED_CRITICAL_STREAM: u64 = 0x104;
+pub const FRAME_UNEXPECTED: u64 = 0x105;
+pub const FRAME_ERROR: u64 = 0x106;
+pub const EXCESSIVE_LOAD: u64 = 0x107;
+pub const ID_ERROR: u64 = 0x108;
+pub const SETTINGS_ERROR: u64 = 0x109;
+pub const MISSING_SETTINGS: u64 = 0x10a;
+pub const REQUEST_REJECTED: u64 = 0x10b;
+pub const REQUEST_CANCELLED: u64 = 0x10c;
+pub const REQUEST_INCOMPLETE: u64 = 0x10d;
+pub const MESSAGE_ERROR: u64 = 0x10e;
+pub const DECOMPRESSION_FAILED: u64 = 0x200;
+pub const ENCODER_STREAM_ERROR: u64 = 0x201;
+pub const DECODER_STREAM_ERROR: u64 = 0x202;
+
+/// Whether a frame of this type is one that HTTP/2 had and HTTP/3 has
+/// not, which no stream may carry.
+pub fn retired(kind: u64) -> bool {
+    kind == 0x02 || kind == 0x06 || kind == 0x08 || kind == 0x09
+}
+
+/// One of QUIC's variable-length integers, a byte at a time.
+#[derive(Clone, Copy)]
+pub struct Number {
+    value: u64,
+    /// How many of its bytes are still to come.
+    left: u8,
+}
+
+impl Number {
+    pub fn new() -> Number {
+        Number { value: 0, left: 0 }
+    }
+
+    /// Whether no integer has been begun and not finished.
+    pub fn idle(&self) -> bool {
+        self.left == 0
+    }
+
+    /// Takes the next byte, and returns the integer if that ends it.
+    pub fn push(&mut self, byte: u8) -> Option<u64> {
+        if self.left == 0 {
+            self.value = (byte & 0x3f) as u64;
+            // One, two, four or eight bytes, by the first two bits.
+            self.left = match byte >> 6 {
+                0 => 0,
+                1 => 1,
+                2 => 3,
+                _ => 7,
+            };
+        } else {
+            self.value = (self.value << 8) | byte as u64;
+            self.left -= 1;
+        }
+        if self.left == 0 {
+            Some(self.value)
+        } else {
+            None
+        }
+    }
+}
+
+/// One of QUIC's variable-length integers in the fewest bytes.
+pub fn put_number(out: &mut Writer, value: u64) {
+    if value < 1 << 6 {
+        out.byte(value as u8);
+    } else if value < 1 << 14 {
+        out.byte(0x40 | (value >> 8) as u8);
+        out.byte(value as u8);
+    } else if value < 1 << 30 {
+        out.byte(0x80 | (value >> 24) as u8);
+        out.byte((value >> 16) as u8);
+        out.byte((value >> 8) as u8);
+        out.byte(value as u8);
+    } else if value < 1 << 62 {
+        out.byte(0xc0 | (value >> 56) as u8);
+        let mut shift = 56u32;
+        while shift > 0 {
+            shift -= 8;
+            out.byte((value >> shift) as u8);
+        }
+    } else {
+        out.full = true;
+    }
+}
+
+/// The most bytes that the start of a frame takes.
+pub const HEADER: usize = 9;
+
+/// The start of a frame whose payload is `length` bytes.
+pub fn put_header(out: &mut Writer, kind: u64, length: u64) {
+    put_number(out, kind);
+    put_number(out, length);
+}
+
+/// How many bytes `open` writes.
+pub const OPENING: usize = 5;
+
+/// Starts a frame whose length is not known yet, and returns where its
+/// payload starts. `close` writes the length when the payload is there.
+pub fn open(out: &mut Writer, kind: u8) -> usize {
+    out.byte(kind & 0x3f);
+    out.put(&[0x80, 0, 0, 0]);
+    out.length
+}
+
+pub fn close(out: &mut Writer, start: usize) {
+    if out.full || start < 4 || out.length < start || out.length > out.buffer.len() {
+        out.full = true;
+        return;
+    }
+    let length = out.length - start;
+    if length >= 1 << 30 {
+        out.full = true;
+        return;
+    }
+    out.buffer[start - 4] = 0x80 | (length >> 24) as u8;
+    out.buffer[start - 3] = (length >> 16) as u8;
+    out.buffer[start - 2] = (length >> 8) as u8;
+    out.buffer[start - 1] = length as u8;
+}
+
+// What a step over a request stream's bytes found.
+/// Nothing for the caller: the start of a frame, or a frame to pass over.
+pub const NOTHING: u8 = 0;
+/// Some of the request's field section, and `last` with the end of it.
+pub const HEAD: u8 = 1;
+/// Some of the request's content.
+pub const BODY: u8 = 2;
+/// Some of the trailer section, and `last` with the end of it.
+pub const TRAILERS: u8 = 3;
+/// A field section longer than the caller keeps. It is not told of, and
+/// neither is anything after it.
+pub const LONG: u8 = 4;
+/// A frame that may not be where it is: a connection error, `error`.
+pub const FAILED: u8 = 5;
+
+pub struct Step {
+    pub kind: u8,
+    /// What the step found is the bytes from `from` to `used`, and the
+    /// caller has no more use for any byte before `used`.
+    pub from: usize,
+    pub used: usize,
+    pub last: bool,
+    pub error: u64,
+}
+
+const KIND: u8 = 0;
+const LENGTH: u8 = 1;
+const PAYLOAD: u8 = 2;
+
+// How far the request has come.
+const FIRST: u8 = 0;
+const CONTENT: u8 = 1;
+const ENDED: u8 = 2;
+const DEAF: u8 = 3;
+
+/// The frames of a request stream: a field section, content, and perhaps
+/// a trailer section, with frames of kinds unknown among them.
+#[derive(Clone, Copy)]
+pub struct Frames {
+    number: Number,
+    state: u8,
+    stage: u8,
+    /// The frame that is being read: its type, what its payload is to
+    /// the caller, and how much of the payload is still to come.
+    kind: u64,
+    passing: u8,
+    left: u64,
+}
+
+impl Frames {
+    pub fn new() -> Frames {
+        Frames { number: Number::new(), state: KIND, stage: FIRST, kind: 0, passing: NOTHING, left: 0 }
+    }
+
+    fn failed(&mut self, used: usize, error: u64) -> Step {
+        self.stage = DEAF;
+        Step { kind: FAILED, from: used, used, last: false, error }
+    }
+
+    /// Reads on from where the last step ended, to the end of `bytes` or
+    /// of a frame, whichever is first. A field section of more than
+    /// `limit` bytes is `LONG`.
+    pub fn next(&mut self, bytes: &[u8], limit: usize) -> Step {
+        let mut at = 0;
+        if self.stage == DEAF {
+            return Step { kind: NOTHING, from: bytes.len(), used: bytes.len(), last: false, error: 0 };
+        }
+        while self.state != PAYLOAD {
+            if at >= bytes.len() {
+                return Step { kind: NOTHING, from: at, used: at, last: false, error: 0 };
+            }
+            let found = self.number.push(bytes[at]);
+            at += 1;
+            let value = match found {
+                Some(value) => value,
+                None => continue,
+            };
+            if self.state == KIND {
+                self.kind = value;
+                self.state = LENGTH;
+                continue;
+            }
+            self.left = value;
+            self.state = PAYLOAD;
+            let kind = self.kind;
+            if kind == DATA {
+                if self.stage != CONTENT {
+                    return self.failed(at, FRAME_UNEXPECTED);
+                }
+                self.passing = BODY;
+            } else if kind == HEADERS {
+                if self.stage == ENDED {
+                    return self.failed(at, FRAME_UNEXPECTED);
+                }
+                self.passing = if self.stage == FIRST { HEAD } else { TRAILERS };
+                if value > limit as u64 {
+                    self.stage = DEAF;
+                    return Step { kind: LONG, from: bytes.len(), used: bytes.len(), last: false, error: 0 };
+                }
+            } else if kind == CANCEL_PUSH || kind == SETTINGS || kind == PUSH_PROMISE || kind == GOAWAY || kind == MAX_PUSH_ID
+                || retired(kind)
+            {
+                return self.failed(at, FRAME_UNEXPECTED);
+            } else {
+                self.passing = NOTHING;
+            }
+        }
+        let rest = bytes.len() - at;
+        let count = if self.left < rest as u64 { self.left as usize } else { rest };
+        self.left -= count as u64;
+        let kind = self.passing;
+        let last = self.left == 0;
+        if last {
+            self.state = KIND;
+            if kind == HEAD {
+                self.stage = CONTENT;
+            } else if kind == TRAILERS {
+                self.stage = ENDED;
+            }
+        }
+        Step { kind, from: at, used: at + count, last, error: 0 }
+    }
+
+    /// Whether the request's field section has been read to its end.
+    pub fn begun(&self) -> bool {
+        self.stage == CONTENT || self.stage == ENDED
+    }
+
+    /// The stream has ended where the last step did. Zero if it may end
+    /// there. `FRAME_ERROR` if it ends inside a frame, which is the
+    /// connection's error, and `REQUEST_INCOMPLETE` if it ends before
+    /// there is a request, which is the stream's.
+    pub fn finish(&self) -> u64 {
+        if self.stage == DEAF {
+            return 0;
+        }
+        if self.state != KIND || !self.number.idle() {
+            return FRAME_ERROR;
+        }
+        if self.stage == FIRST {
+            return REQUEST_INCOMPLETE;
+        }
+        0
+    }
+}

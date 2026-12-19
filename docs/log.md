@@ -331,3 +331,39 @@ The new paths are tested against the Python reference at the lengths around eigh
 - Bytes that come out of order are not kept.
 - No pacing, no path MTU discovery, no ECN, no 0-RTT, no migration, no stateless reset.
 
+
+## 2026-12-19 · HTTP/3's syntax, before any socket
+
+### What was built
+
+[`crates/h3`](../crates/h3) is HTTP/3's frames and QPACK in about 950 lines of Rattle, and 400 more that [`tools/gen-qpack.py`](../tools/gen-qpack.py) writes from the text of RFC 9204: the frames of a request stream and the order they may come in, the client's control stream and its settings, the two streams QPACK has, field sections read and written with the static table alone, a request's section as an HTTP/1.1 head, and a response's head as a `HEADERS` frame. It does no IO and knows nothing of QUIC.
+
+[`tools/h3check`](../tools/h3check/src/main.rt) runs each part on bytes from standard input. `quiccheck serve` has a new mode, `http`, which is HTTP/3 on the connection of the last entry: a request is answered with the request as the proxy would send it to a backend, so a test or curl sees exactly what a backend would.
+
+### Decisions
+
+- **One set of rules for a request.** HTTP/2 and HTTP/3 ask the same of a request's fields, and `crates/h2` already checks them and writes the HTTP/1.1 head. So a QPACK section is not decoded here. It is written again as an HPACK block in which every field is a literal, and HTTP/2's decoder and checker do the rest. A literal's string is copied as it is, coded or not, because the two share one Huffman code. A field of the static table is written out, which is why the block can be longer than the section: at most 128 fields of at most 76 bytes, and the scratch it is written in is sized for that.
+- **No dynamic table**, as for the responses of HTTP/2. A section then depends on nothing but itself, a stream is never blocked on another, and the client's encoder and decoder streams have almost nothing they may say.
+- **What is too large is refused, not fatal.** With no table to fall out of step, a section the server will not read costs the client a `431` and not its connection.
+- **Parsers keep their place.** A stream's bytes come in pieces of any size. The frame reader and the control stream reader are told the bytes as they come and hold a few words between them, so nothing waits in a buffer to be whole but a request's field section.
+
+### What the tests found
+
+- Nothing in the crate, so far. Every failure on the first runs was in the tests: a model of the control stream that gave up where it should have waited, a prefix one byte short, a line count. That is less comforting than it sounds, since the tests' own codec and the crate were written from one reading of the RFCs, and a shared misreading would not show.
+- curl is the check that does not share it, and it found a fault in the harness: a `HEAD` request was answered with a `DATA` frame, which nghttp3 refuses as malformed. The worker must not do that either, and the harness now shows how.
+- The tests read the static table from the crate's source, so a wrong row would be wrong in both. One test now has curl read every row the server can write, and write every row back. With `sameorigin` misspelled in the table that test fails and no other does.
+
+### Evidence
+
+- 45 tests in `tests/test_h3.py`. Requests however each field is written, 4,000 of them compared with what HTTP/2 makes of the same fields. Sections that are not sections, and 6,000 with bytes changed, compared with a decoder written apart. The frames of request and control streams against models, cut at every byte and at random. The request and control columns of [RFC 9114's table](https://www.rfc-editor.org/rfc/rfc9114#section-7.2) of which frame may be where. The server pushes nothing, so the third column has no stream to be about. Response heads compared with HTTP/2's for the same backend head.
+- Over a connection: requests, content, trailers, each refusal and each reset, the client's three other streams and every way they end the connection, more requests than the first stream limit, loss, and connections of streams at random.
+- curl 8.14 with `--http3-only`: a request whose head comes back as sent, 1.5 MB uploaded two ways, 3 MB downloaded, `HEAD`, all 74 rows of the static table that are fields with their values in each direction, each name with another value, and the 12 final statuses the table has. The hosted run's curl has no HTTP/3 and skips these, so they have run on the unproved build only.
+- The generated tests once at many times their usual size, in 306 s: 60,000 requests against HTTP/2's reading, 200,000 changed sections, 20,000 cuttings of streams, 60 patterns of loss and 1,500 connections of streams at random. Nothing failed.
+- The whole suite is 452 tests and passes on the unproved build in 203 s.
+
+### Known gaps
+
+- Not behind a listener yet: the worker is the next stage.
+- The client's `SETTINGS_MAX_FIELD_SECTION_SIZE` is read and not kept to.
+- Each request field is copied once more than HTTP/2's is.
+- curl is the only client that was not written here, and only on the unproved build. No browser has been tried.

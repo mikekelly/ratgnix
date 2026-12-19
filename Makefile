@@ -4,11 +4,11 @@ RATTLE ?= ../rattle/rattle
 OUT ?= build
 BAZEL ?= bazel
 
-.PHONY: all check dev fast h1check h2check tlscheck quiccheck test loadgen
+.PHONY: all check dev fast h1check h2check h3check tlscheck quiccheck test loadgen
 all: check
 
 check:
-	$(BAZEL) build //:ratgnix //tools/h1check //tools/h2check //tools/tlscheck //tools/quiccheck
+	$(BAZEL) build //:ratgnix //tools/h1check //tools/h2check //tools/h3check //tools/tlscheck //tools/quiccheck
 
 libs := $(RATTLE)/library
 inputs := core=$(libs)/core/src/lib.rt \
@@ -23,6 +23,7 @@ crates := http=crates/http/src/lib.rt,core,std \
           h2=crates/h2/src/lib.rt,core,std,http
 secure := tls=crates/tls/src/lib.rt,core,std
 quic := quic=crates/quic/src/lib.rt,core,std,tls
+h3 := h3=crates/h3/src/lib.rt,core,std,http,h2
 
 fast: flags = -O3 --whole-program
 dev fast:
@@ -31,7 +32,7 @@ dev fast:
 		--library-crates core,os,access,heap,global,alloc,std \
 		--output $(OUT)/ratgnix-$@ $(inputs) $(crates) $(secure) ratgnix=src/main.rt,core,std,http,h2,tls
 
-# The harnesses that tests drive: see tools/h1check and tools/h2check.
+# The harnesses that tests drive: see each one's first lines under tools.
 h1check:
 	mkdir -p $(OUT)
 	$(RATTLE)/build/rattle build --unproved --crate-name h1check \
@@ -44,6 +45,12 @@ h2check:
 		--library-crates core,os,access,heap,global,alloc,std \
 		--output $(OUT)/h2check $(inputs) $(crates) h2check=tools/h2check/src/main.rt,core,std,http,h2
 
+h3check:
+	mkdir -p $(OUT)
+	$(RATTLE)/build/rattle build --unproved --crate-name h3check \
+		--library-crates core,os,access,heap,global,alloc,std \
+		--output $(OUT)/h3check $(inputs) $(crates) $(h3) h3check=tools/h3check/src/main.rt,core,std,http,h2,h3
+
 tlscheck:
 	mkdir -p $(OUT)
 	$(RATTLE)/build/rattle build --unproved $(TLSFLAGS) --crate-name tlscheck \
@@ -54,14 +61,15 @@ quiccheck:
 	mkdir -p $(OUT)
 	$(RATTLE)/build/rattle build --unproved $(QUICFLAGS) --crate-name quiccheck \
 		--library-crates core,os,access,heap,global,alloc,std \
-		--output $(OUT)/quiccheck $(inputs) $(secure) $(quic) quiccheck=tools/quiccheck/src/main.rt,core,std,tls,quic
+		--output $(OUT)/quiccheck $(inputs) $(crates) $(h3) $(secure) $(quic) \
+		quiccheck=tools/quiccheck/src/main.rt,core,std,http,h2,h3,tls,quic
 
 # Runs the suite against the unproved build. Set RATGNIX, H1CHECK, H2CHECK,
-# TLSCHECK and QUICCHECK to test other executables, such as the ones
-# `make check` leaves in bazel-bin.
-test: dev h1check h2check tlscheck quiccheck
+# H3CHECK, TLSCHECK and QUICCHECK to test other executables, such as the
+# ones `make check` leaves in bazel-bin.
+test: dev h1check h2check h3check tlscheck quiccheck
 	RATGNIX=$(abspath $(OUT))/ratgnix-dev H1CHECK=$(abspath $(OUT))/h1check H2CHECK=$(abspath $(OUT))/h2check \
-		TLSCHECK=$(abspath $(OUT))/tlscheck QUICCHECK=$(abspath $(OUT))/quiccheck \
+		H3CHECK=$(abspath $(OUT))/h3check TLSCHECK=$(abspath $(OUT))/tlscheck QUICCHECK=$(abspath $(OUT))/quiccheck \
 		python3 -m unittest discover -s tests $(TESTFLAGS)
 
 # A small load generator for tools/bench.py. See its first lines.

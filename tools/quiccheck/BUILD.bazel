@@ -4,6 +4,9 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 rattle_binary(
     name = "quiccheck",
     deps = [
+        "//crates/h2",
+        "//crates/h3",
+        "//crates/http",
         "//crates/quic",
         "//crates/tls",
         "@rattle//library/std",

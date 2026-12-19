@@ -1,0 +1,251 @@
+//! A test harness for the `h3` crate. It reads inputs on standard input,
+//! each four bytes of length, low byte first, and then its bytes, and
+//! prints what the crate decides, one fact per line, for tests to compare.
+//!
+//!   h3check fields       encode names and values in turn as a field section
+//!   h3check request      each input is a byte that says whether the stream
+//!                        ends with the section, and a field section: the
+//!                        HTTP/1.1 head it is written as, or why it is not
+//!   h3check trailers     each input is a section, checked as trailers
+//!   h3check response     write an HTTP/1 response head as a HEADERS frame
+//!   h3check local S N    the frame of a local response: status and length
+//!   h3check stream N     the inputs are a request stream's bytes in the
+//!                        pieces they came in: what each piece holds, when
+//!                        no field section may be longer than N
+//!   h3check control      the inputs are a control stream's bytes in pieces
+//!   h3check encoder      and those of a QPACK encoder stream
+//!   h3check decoder      and those of a QPACK decoder stream
+//!   h3check written      the frames this server writes, as bytes
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use h2::hpack::{List, Table};
+use h3::control::{self, Control, Decoder};
+use h3::frame::{self, Frames};
+use h3::{qpack, request, respond};
+use http::emit::{Set, Writer, V_LITERAL};
+use http::response::{self, Response};
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+
+fn escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8] = b"0123456789abcdef";
+    for &byte in bytes {
+        if byte >= 0x20 && byte < 0x7f && byte != b'\\' {
+            out.push(byte);
+        } else {
+            out.push(b'\\');
+            out.push(b'x');
+            out.push(HEX[(byte >> 4) as usize]);
+            out.push(HEX[(byte & 15) as usize]);
+        }
+    }
+}
+
+fn line(out: &mut Vec<u8>, key: &str, value: &[u8]) {
+    out.extend_from_slice(key.as_bytes());
+    out.push(b'=');
+    escaped(out, value);
+    out.push(b'\n');
+}
+
+fn number(out: &mut Vec<u8>, key: &str, value: u64) {
+    line(out, key, value.to_string().as_bytes());
+}
+
+fn inputs(input: &[u8]) -> Vec<&[u8]> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at + 4 <= input.len() {
+        let length = input[at] as usize | (input[at + 1] as usize) << 8 | (input[at + 2] as usize) << 16 | (input[at + 3] as usize) << 24;
+        at += 4;
+        if length > input.len() - at {
+            break;
+        }
+        found.push(&input[at..at + length]);
+        at += length;
+    }
+    found
+}
+
+/// Writes fields as this server encodes them: the inputs are names and
+/// values in turn. A name of `:status` writes its value as a status.
+fn check_fields(input: &[u8], out: &mut Vec<u8>) {
+    let items = inputs(input);
+    let mut buffer = vec![0u8; 65536];
+    let mut writer = Writer::new(&mut buffer, 0);
+    qpack::begin(&mut writer);
+    let mut i = 0;
+    while i + 1 < items.len() {
+        if items[i] == b":status" {
+            let status = std::str::from_utf8(items[i + 1]).ok().and_then(|text| text.parse::<u16>().ok());
+            qpack::put_status(&mut writer, status.unwrap_or(0));
+        } else {
+            qpack::put_field(&mut writer, items[i], items[i + 1]);
+        }
+        i += 2;
+    }
+    let (length, full) = (writer.length, writer.full);
+    number(out, "full", full as u64);
+    line(out, "block", &buffer[..length]);
+}
+
+fn check_requests(input: &[u8], trailers: bool, out: &mut Vec<u8>) {
+    let mut table = Table::new();
+    let mut list = List::new();
+    let mut scratch = vec![0u8; request::scratch(16384)];
+    let mut buffer = vec![0u8; 32768];
+    for item in inputs(input) {
+        if trailers {
+            number(out, "status", request::trailers(item, &mut scratch, &mut table, &mut list) as u64);
+        } else if !item.is_empty() {
+            let mut writer = Writer::new(&mut buffer, 0);
+            let built = request::head(&item[1..], item[0] != 0, &mut scratch, &mut table, &mut list, &mut writer);
+            let length = writer.length;
+            number(out, "status", built.status as u64);
+            if built.status == request::READY {
+                number(out, "has_length", built.has_length as u64);
+                number(out, "length", built.length);
+                line(out, "head", &buffer[..length]);
+            }
+        }
+        // Nothing a request says is kept for the next.
+        number(out, "table", table.count() as u64);
+        out.extend_from_slice(b"--\n");
+    }
+}
+
+fn check_response(input: &[u8], out: &mut Vec<u8>) {
+    let mut parsed = Response::new();
+    if !response::parse(input, &mut parsed) {
+        return line(out, "ok", b"0");
+    }
+    let added = [
+        Set { name: b"X-Added".to_vec(), text: b"by the proxy".to_vec(), variable: V_LITERAL },
+        Set { name: b"Server".to_vec(), text: b"".to_vec(), variable: V_LITERAL },
+    ];
+    let mut buffer = vec![0u8; 32768];
+    let mut writer = Writer::new(&mut buffer, 0);
+    respond::head(&mut writer, input, &parsed, &added);
+    let (length, full) = (writer.length, writer.full);
+    line(out, "ok", b"1");
+    number(out, "full", full as u64);
+    line(out, "frame", &buffer[..length]);
+}
+
+fn check_local(status: u16, length: usize, out: &mut Vec<u8>) {
+    let added = [Set { name: b"Location".to_vec(), text: b"/elsewhere".to_vec(), variable: V_LITERAL }];
+    let mut buffer = vec![0u8; 1024];
+    let mut writer = Writer::new(&mut buffer, 0);
+    respond::local(&mut writer, status, length, b"Sun, 06 Nov 1994 08:49:37 GMT", &added);
+    respond::proceed(&mut writer);
+    let (length, full) = (writer.length, writer.full);
+    number(out, "full", full as u64);
+    line(out, "frames", &buffer[..length]);
+}
+
+fn check_stream(input: &[u8], limit: usize, out: &mut Vec<u8>) {
+    let mut frames = Frames::new();
+    for piece in inputs(input) {
+        let mut at = 0;
+        while at < piece.len() {
+            let step = frames.next(&piece[at..], limit);
+            if step.from > step.used || step.used > piece.len() - at || (step.used == 0 && step.kind == frame::NOTHING) {
+                return line(out, "step", b"out of bounds");
+            }
+            let part = &piece[at + step.from..at + step.used];
+            match step.kind {
+                frame::HEAD => line(out, if step.last { "head." } else { "head" }, part),
+                frame::BODY => line(out, if step.last { "body." } else { "body" }, part),
+                frame::TRAILERS => line(out, if step.last { "trailers." } else { "trailers" }, part),
+                frame::LONG => line(out, "long", b""),
+                frame::FAILED => number(out, "failed", step.error),
+                _ => {}
+            }
+            at += step.used;
+            if step.kind == frame::FAILED {
+                return;
+            }
+        }
+        out.extend_from_slice(b"--\n");
+    }
+    number(out, "begun", frames.begun() as u64);
+    number(out, "finish", frames.finish());
+}
+
+fn check_control(input: &[u8], out: &mut Vec<u8>) {
+    let mut found = Control::new();
+    for piece in inputs(input) {
+        let error = found.take(piece);
+        if error != 0 {
+            return number(out, "error", error);
+        }
+    }
+    number(out, "settled", found.settled() as u64);
+    number(out, "has_limit", found.has_limit as u64);
+    number(out, "limit", found.limit);
+    number(out, "going", found.going as u64);
+}
+
+fn check_qpack_stream(input: &[u8], encoder: bool, out: &mut Vec<u8>) {
+    let mut decoder = Decoder::new();
+    for piece in inputs(input) {
+        let error = if encoder { control::encoder(piece) } else { decoder.take(piece) };
+        if error != 0 {
+            return number(out, "error", error);
+        }
+    }
+    number(out, "error", 0);
+}
+
+fn written(out: &mut Vec<u8>) {
+    let mut buffer = vec![0u8; 256];
+    let mut writer = Writer::new(&mut buffer, 0);
+    for value in [0u64, 63, 64, 16383, 16384, (1 << 30) - 1, 1 << 30, (1 << 62) - 1] {
+        frame::put_number(&mut writer, value);
+    }
+    frame::put_header(&mut writer, frame::DATA, 70000);
+    let start = frame::open(&mut writer, frame::HEADERS as u8);
+    writer.put(b"abc");
+    frame::close(&mut writer, start);
+    let (length, full) = (writer.length, writer.full);
+    number(out, "full", full as u64);
+    line(out, "bytes", &buffer[..length]);
+    let mut writer = Writer::new(&mut buffer, 0);
+    frame::put_number(&mut writer, 1 << 62);
+    number(out, "full", writer.full as u64);
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let mut input = Vec::new();
+    if io::stdin().read_to_end(&mut input).is_err() || args.len() < 2 {
+        return ExitCode::FAILURE;
+    }
+    let mut out = Vec::new();
+    if args[1] == "fields" {
+        check_fields(&input, &mut out);
+    } else if args[1] == "request" {
+        check_requests(&input, false, &mut out);
+    } else if args[1] == "trailers" {
+        check_requests(&input, true, &mut out);
+    } else if args[1] == "response" {
+        check_response(&input, &mut out);
+    } else if args[1] == "local" && args.len() == 4 {
+        check_local(args[2].parse::<u16>().unwrap_or(0), args[3].parse::<usize>().unwrap_or(0), &mut out);
+    } else if args[1] == "stream" && args.len() == 3 {
+        check_stream(&input, args[2].parse::<usize>().unwrap_or(0), &mut out);
+    } else if args[1] == "control" {
+        check_control(&input, &mut out);
+    } else if args[1] == "encoder" {
+        check_qpack_stream(&input, true, &mut out);
+    } else if args[1] == "decoder" {
+        check_qpack_stream(&input, false, &mut out);
+    } else if args[1] == "written" {
+        written(&mut out);
+    } else {
+        return ExitCode::FAILURE;
+    }
+    let _ = io::stdout().write_all(&out);
+    ExitCode::SUCCESS
+}

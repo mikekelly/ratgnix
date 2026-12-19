@@ -1,0 +1,72 @@
+//! Response heads as HEADERS frames. As for HTTP/2, a field section names
+//! no table entry of its own, so sections can be written in any order.
+#![dialect(Rust)]
+
+use crate::frame;
+use crate::qpack;
+use http::emit::{Set, Writer};
+use http::head::DROPPED;
+use http::response::Response;
+
+fn put_length(out: &mut Writer, length: u64) {
+    let mut digits = [0u8; 20];
+    let mut text = Writer::new(&mut digits, 0);
+    text.decimal(length);
+    let count = text.length;
+    qpack::put_field(out, b"content-length", &digits[..count]);
+}
+
+/// The frame for a backend's response head. The fields that belong to the
+/// backend's connection were marked `DROPPED` when the head was parsed.
+pub fn head(out: &mut Writer, head: &[u8], response: &Response, added: &[Set]) {
+    let start = frame::open(out, frame::HEADERS as u8);
+    qpack::begin(out);
+    qpack::put_status(out, response.status);
+    let mut i = 0;
+    while i < response.count && i < response.fields.len() {
+        let field = &response.fields[i];
+        if field.kind != DROPPED {
+            qpack::put_field(out, field.name.of(head), field.value.of(head));
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < added.len() {
+        qpack::put_field(out, &added[i].name, &added[i].text);
+        i += 1;
+    }
+    if response.has_length && response.status != 204 && response.status >= 200 {
+        put_length(out, response.length);
+    }
+    frame::close(out, start);
+}
+
+/// The frame for a response the proxy makes itself, with a body of
+/// `length` bytes.
+pub fn local(out: &mut Writer, status: u16, length: usize, date: &[u8], added: &[Set]) {
+    let start = frame::open(out, frame::HEADERS as u8);
+    qpack::begin(out);
+    qpack::put_status(out, status);
+    qpack::put_field(out, b"server", b"ratgnix");
+    qpack::put_field(out, b"date", date);
+    qpack::put_field(out, b"content-type", b"text/plain");
+    let mut i = 0;
+    while i < added.len() {
+        qpack::put_field(out, &added[i].name, &added[i].text);
+        i += 1;
+    }
+    if status == 205 {
+        put_length(out, 0);
+    } else if status != 204 && status != 304 {
+        put_length(out, length as u64);
+    }
+    frame::close(out, start);
+}
+
+/// The frame that tells a client to send the body it is holding back.
+pub fn proceed(out: &mut Writer) {
+    let start = frame::open(out, frame::HEADERS as u8);
+    qpack::begin(out);
+    qpack::put_status(out, 100);
+    frame::close(out, start);
+}

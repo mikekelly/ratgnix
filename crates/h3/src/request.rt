@@ -1,0 +1,78 @@
+//! A request's field section as the head of an HTTP/1.1 request.
+#![dialect(Rust)]
+
+use crate::qpack;
+use h2::hpack::{self, List, Table};
+use h2::request::Built;
+use http::emit::Writer;
+
+/// The head is written.
+pub const READY: u16 = h2::request::READY;
+/// The fields break HTTP's rules for a request, which is the stream's
+/// error (`MESSAGE_ERROR`).
+pub const MALFORMED: u16 = h2::request::MALFORMED;
+/// The section is not a field section, which is the connection's error
+/// (`DECOMPRESSION_FAILED`).
+pub const BROKEN: u16 = 2;
+/// The status that refuses a section too large to read.
+pub const TOO_LARGE: u16 = 431;
+
+/// How many bytes `scratch` must have for any section the caller keeps:
+/// the section's own length, and room for as many fields of the static
+/// table as a list holds, each written out.
+pub fn scratch(section: usize) -> usize {
+    section + hpack::MAX_LIST_FIELDS * (crate::tables::STATIC_LONGEST + 8)
+}
+
+fn refused(status: u16) -> Built {
+    Built { status, has_length: false, length: 0 }
+}
+
+/// Reads the field section `block` into `list`. `table` is an HPACK table
+/// that nothing is ever put in.
+fn fields(block: &[u8], scratch: &mut [u8], table: &mut Table, list: &mut List) -> u16 {
+    list.clear();
+    let (status, length) = {
+        let mut writer = Writer::new(scratch, 0);
+        let status = qpack::transcode(block, hpack::MAX_LIST_FIELDS, &mut writer);
+        (status, writer.length)
+    };
+    if status == qpack::MALFORMED {
+        return BROKEN;
+    }
+    if status != qpack::DECODED || length > scratch.len() {
+        return TOO_LARGE;
+    }
+    // The block is well formed, since it was just written. What can still
+    // be wrong is a string that is not Huffman code.
+    match hpack::decode(&scratch[..length], table, list) {
+        hpack::DECODED => READY,
+        hpack::MALFORMED => BROKEN,
+        _ => TOO_LARGE,
+    }
+}
+
+/// Checks a request's field section and writes it as an HTTP/1.1 head.
+/// `ends` says that the stream ended with the section, so that no body
+/// follows. The status is `READY`, `MALFORMED`, `BROKEN`, or that of the
+/// response that refuses the request.
+pub fn head(block: &[u8], ends: bool, scratch: &mut [u8], table: &mut Table, list: &mut List, out: &mut Writer) -> Built {
+    let status = fields(block, scratch, table, list);
+    if status != READY {
+        return refused(status);
+    }
+    h2::request::build(list, ends, out)
+}
+
+/// Checks a trailer section, which the proxy passes on none of.
+/// `READY`, `MALFORMED` or `BROKEN`.
+pub fn trailers(block: &[u8], scratch: &mut [u8], table: &mut Table, list: &mut List) -> u16 {
+    let status = fields(block, scratch, table, list);
+    if status == BROKEN {
+        return BROKEN;
+    }
+    if status != READY || !h2::request::valid_trailers(list) {
+        return MALFORMED;
+    }
+    READY
+}

@@ -1,0 +1,270 @@
+//! What a client says on its three streams of one way: the control
+//! stream, and the two that QPACK has. Nothing is kept of any of them but
+//! a place in the frame being read and the few settings that matter.
+#![dialect(Rust)]
+
+use crate::frame::{self, Number};
+
+// Settings (RFC 9114 section 7.2.4.1 and RFC 9204 section 5).
+pub const TABLE_CAPACITY: u64 = 0x01;
+pub const MAX_FIELD_SECTION_SIZE: u64 = 0x06;
+pub const BLOCKED_STREAMS: u64 = 0x07;
+
+/// How many settings one frame may hold. Each is remembered until the
+/// frame ends, to see that none comes twice.
+pub const SETTINGS: usize = 16;
+
+const KIND: u8 = 0;
+const LENGTH: u8 = 1;
+/// A frame of settings: an identifier, then its value.
+const NAME: u8 = 2;
+const VALUE: u8 = 3;
+/// A frame that is one integer.
+const ONE: u8 = 4;
+/// A frame of a kind unknown, which is passed over.
+const OTHER: u8 = 5;
+
+/// The control stream after the byte that says what it is.
+pub struct Control {
+    number: Number,
+    state: u8,
+    kind: u64,
+    left: u64,
+    settled: bool,
+    seen: [u64; SETTINGS],
+    count: usize,
+    name: u64,
+    /// The largest field section the client will read, if it said.
+    pub has_limit: bool,
+    pub limit: u64,
+    /// The client is going away: it said so, and after which push.
+    pub going: bool,
+    going_at: u64,
+    has_pushes: bool,
+    pushes: u64,
+}
+
+impl Control {
+    pub fn new() -> Control {
+        Control {
+            number: Number::new(),
+            state: KIND,
+            kind: 0,
+            left: 0,
+            settled: false,
+            seen: [0; SETTINGS],
+            count: 0,
+            name: 0,
+            has_limit: false,
+            limit: 0,
+            going: false,
+            going_at: 0,
+            has_pushes: false,
+            pushes: 0,
+        }
+    }
+
+    /// Whether the client's settings have come.
+    pub fn settled(&self) -> bool {
+        self.settled
+    }
+
+    /// Reads the stream's next bytes. Zero, or the error that ends the
+    /// connection.
+    pub fn take(&mut self, bytes: &[u8]) -> u64 {
+        let mut at = 0;
+        while at < bytes.len() {
+            if self.state == OTHER {
+                let rest = bytes.len() - at;
+                let count = if self.left < rest as u64 { self.left as usize } else { rest };
+                self.left -= count as u64;
+                at += count;
+                if self.left == 0 {
+                    self.state = KIND;
+                }
+                continue;
+            }
+            let found = self.number.push(bytes[at]);
+            at += 1;
+            if self.state != KIND && self.state != LENGTH {
+                // A byte of the payload. An integer that the frame ends
+                // inside of is no integer.
+                if self.left == 0 {
+                    return frame::FRAME_ERROR;
+                }
+                self.left -= 1;
+                if self.left == 0 && found.is_none() {
+                    return frame::FRAME_ERROR;
+                }
+            }
+            let value = match found {
+                Some(value) => value,
+                None => continue,
+            };
+            let error = match self.state {
+                KIND => {
+                    self.kind = value;
+                    self.state = LENGTH;
+                    0
+                }
+                LENGTH => self.begin(value),
+                NAME => self.named(value),
+                VALUE => self.valued(value),
+                _ => self.one(value),
+            };
+            if error != 0 {
+                return error;
+            }
+        }
+        0
+    }
+
+    /// A frame of `length` bytes begins.
+    fn begin(&mut self, length: u64) -> u64 {
+        self.left = length;
+        let kind = self.kind;
+        if kind == frame::SETTINGS {
+            if self.settled {
+                return frame::FRAME_UNEXPECTED;
+            }
+            self.settled = true;
+            self.count = 0;
+            self.state = if length == 0 { KIND } else { NAME };
+            return 0;
+        }
+        if !self.settled {
+            return frame::MISSING_SETTINGS;
+        }
+        if kind == frame::DATA || kind == frame::HEADERS || kind == frame::PUSH_PROMISE || frame::retired(kind) {
+            return frame::FRAME_UNEXPECTED;
+        }
+        if kind == frame::CANCEL_PUSH || kind == frame::GOAWAY || kind == frame::MAX_PUSH_ID {
+            if length == 0 {
+                return frame::FRAME_ERROR;
+            }
+            self.state = ONE;
+            return 0;
+        }
+        self.state = if length == 0 { KIND } else { OTHER };
+        0
+    }
+
+    fn named(&mut self, name: u64) -> u64 {
+        if self.left == 0 {
+            // An identifier and no value.
+            return frame::FRAME_ERROR;
+        }
+        // The settings that HTTP/2 had and HTTP/3 has not.
+        if name == 0x00 || (name >= 0x02 && name <= 0x05) {
+            return frame::SETTINGS_ERROR;
+        }
+        let mut i = 0;
+        while i < self.count && i < SETTINGS {
+            if self.seen[i] == name {
+                return frame::SETTINGS_ERROR;
+            }
+            i += 1;
+        }
+        if self.count >= SETTINGS {
+            return frame::EXCESSIVE_LOAD;
+        }
+        self.seen[self.count] = name;
+        self.count += 1;
+        self.name = name;
+        self.state = VALUE;
+        0
+    }
+
+    fn valued(&mut self, value: u64) -> u64 {
+        // The table's capacity and the blocked streams are limits on what
+        // this server may do with a table that it never uses.
+        if self.name == MAX_FIELD_SECTION_SIZE {
+            self.has_limit = true;
+            self.limit = value;
+        }
+        self.state = if self.left == 0 { KIND } else { NAME };
+        0
+    }
+
+    /// A frame that is one integer has been read.
+    fn one(&mut self, value: u64) -> u64 {
+        if self.left != 0 {
+            return frame::FRAME_ERROR;
+        }
+        self.state = KIND;
+        if self.kind == frame::CANCEL_PUSH {
+            // No push was ever promised.
+            return frame::ID_ERROR;
+        }
+        if self.kind == frame::GOAWAY {
+            if self.going && value > self.going_at {
+                return frame::ID_ERROR;
+            }
+            self.going = true;
+            self.going_at = value;
+            return 0;
+        }
+        // MAX_PUSH_ID, which may not go down.
+        if self.has_pushes && value < self.pushes {
+            return frame::ID_ERROR;
+        }
+        self.has_pushes = true;
+        self.pushes = value;
+        0
+    }
+}
+
+/// The client's QPACK encoder stream after the byte that says what it is.
+/// This server's table has no room, so an encoder has nothing to say but
+/// that it knows: any instruction but "the capacity is zero" is an error.
+/// Returns zero or the error that ends the connection.
+pub fn encoder(bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x20 {
+            return frame::ENCODER_STREAM_ERROR;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// The client's QPACK decoder stream after the byte that says what it is.
+/// No field section this server writes names a table entry, so there is
+/// nothing to acknowledge and no count to raise. A decoder may still say
+/// that it gave a stream up.
+pub struct Decoder {
+    /// Inside the number of the stream given up.
+    inside: bool,
+    bytes: u8,
+}
+
+impl Decoder {
+    pub fn new() -> Decoder {
+        Decoder { inside: false, bytes: 0 }
+    }
+
+    /// Reads the stream's next bytes. Zero, or the error that ends the
+    /// connection.
+    pub fn take(&mut self, bytes: &[u8]) -> u64 {
+        let mut i = 0;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            i += 1;
+            if self.inside {
+                // An integer of 62 bits ends within nine more bytes.
+                self.bytes += 1;
+                if self.bytes > 9 {
+                    return frame::DECODER_STREAM_ERROR;
+                }
+                self.inside = byte & 0x80 != 0;
+            } else if byte & 0xc0 == 0x40 {
+                self.inside = byte & 0x3f == 0x3f;
+                self.bytes = 0;
+            } else {
+                return frame::DECODER_STREAM_ERROR;
+            }
+        }
+        0
+    }
+}

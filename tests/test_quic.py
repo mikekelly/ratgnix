@@ -772,11 +772,10 @@ NUMBERS = (("bytes", 20), ("window", 1 << 20), ("stream_window", 65536), ("strea
            ("handshake", 10000))
 
 
-@unittest.skipUnless(OPENSSL, "openssl is not installed")
-class Served(unittest.TestCase):
+class Serving:
     """One connection of the server's, with no socket and with a clock
     that only moves when the test waits: `quiccheck serve`. What is said
-    here of time is exact, and nothing here sleeps."""
+    of time is exact, and nothing sleeps. For test cases to be made of."""
 
     @classmethod
     def setUpClass(cls):
@@ -865,6 +864,9 @@ class Served(unittest.TestCase):
                 send(at, part)
         self.fail("the server never took the stream")
 
+
+@unittest.skipUnless(OPENSSL, "openssl is not installed")
+class Served(Serving, unittest.TestCase):
     # The handshake.
 
     def test_a_handshake_and_streams(self):

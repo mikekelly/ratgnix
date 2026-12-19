@@ -95,7 +95,7 @@ Sizes take `k` and `m`. Times take `ms`, `s`, `m` and `h`, and a bare number is 
 | Client | TLS 1.3 ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446)) | `TLS_CHACHA20_POLY1305_SHA256`, X25519 key exchange and ECDSA P-256 certificates (`ecdsa_secp256r1_sha256`), one of each. SNI and ALPN. No client certificates, resumption, early data or older versions. `TLS_AES_128_GCM_SHA256` and P-256 key exchange, which [RFC 8446 §9.1](https://www.rfc-editor.org/rfc/rfc8446#section-9.1) requires, are not offered: a client that offers neither X25519 nor ChaCha20-Poly1305 is refused with `handshake_failure`. Current browsers, curl, OpenSSL, Go and rustls offer both. AES-128-GCM itself is written, without tables, for QUIC's first packets. At about 80 MiB/s it is a tenth as fast as the other suite, which is why it is not offered yet. |
 | Backend | HTTP/1.1 | Cleartext, persistent connections, one exchange at a time per connection. No TLS, HTTP/2 or name resolution towards backends. |
 
-TLS is written in Rattle ([`crates/tls`](../crates/tls)), with no foreign code under it, and so is QUIC's transport ([`crates/quic`](../crates/quic)). The transport is tested by itself and is not yet behind a listener: `listen ... quic` is still refused, and HTTP/3 is prospective. Rattle makes no claim about timing or other side channels, so neither does ratgnix: the code that touches secrets is written without branches or table lookups that depend on them, and nothing checks that the compiler keeps it so. See [the proof plan](properties.md#what-is-not-claimed).
+TLS is written in Rattle ([`crates/tls`](../crates/tls)), with no foreign code under it, and so is QUIC's transport ([`crates/quic`](../crates/quic)). HTTP/3's frames and QPACK are in [`crates/h3`](../crates/h3). Both are tested by themselves and against curl, and neither is behind a listener yet: `listen ... quic` is still refused. Rattle makes no claim about timing or other side channels, so neither does ratgnix: the code that touches secrets is written without branches or table lookups that depend on them, and nothing checks that the compiler keeps it so. See [the proof plan](properties.md#what-is-not-claimed).
 
 Not in v0: `Upgrade` tunnelling (WebSocket), `CONNECT`, trailers (parsed and dropped, so no gRPC), 1xx responses from backends other than the proxy's own `100 Continue`, RSA certificates, active health checks, redirects with variables, and name resolution. WebSocket tunnelling is the first item after the milestones below.
 
@@ -165,7 +165,7 @@ Not done: RSA certificates, AES-GCM, P-256 key exchange, session tickets and res
 
 ### QUIC connections
 
-[`crates/quic`](../crates/quic) is one QUIC connection as a server holds it, with no socket and no clock of its own. The worker is to give it each datagram and the time, and ask it for datagrams to send and for when to be woken. What follows is what the crate does today, driven by tests and by real clients through [`tools/quiccheck`](../tools/quiccheck/src/main.rt). The UDP listener, the tables that find a connection by its ID, and HTTP/3 itself are the next stage.
+[`crates/quic`](../crates/quic) is one QUIC connection as a server holds it, with no socket and no clock of its own. The worker is to give it each datagram and the time, and ask it for datagrams to send and for when to be woken. What follows is what the crate does today, driven by tests and by real clients through [`tools/quiccheck`](../tools/quiccheck/src/main.rt). The UDP listener and the tables that find a connection by its ID are the next stage.
 
 - **Who holds what.** A connection holds keys, packet numbers, limits, and a record of each packet sent that has not been heard of, for 256 packets. It holds no stream. The caller keeps each stream's state and bytes, is shown each stream frame once the connection has checked it against the limits, and is told which of its own frames were acknowledged or lost. A stream's output buffer is also what is sent again, so nothing is copied to be kept, and a stream has no more in flight than its buffer holds.
 - **Nothing dropped is acknowledged.** A packet is acknowledged only when everything in it was kept. Stream bytes that come ahead of the ones they follow are not kept: their packet is treated as lost, and the client sends them again. That is the simplest thing that is right, and it makes an upload over a path that reorders or loses packets slower than it need be.
@@ -176,6 +176,19 @@ Not done: RSA certificates, AES-GCM, P-256 key exchange, session tickets and res
 - **Closing.** An error is answered with `CONNECTION_CLOSE` once, in every kind of packet the client can then read, and the connection is forgotten. An idle connection ends without a word, at the shorter of the two sides' timeouts.
 
 Not done: 0-RTT, migration and `preferred_address`, path MTU discovery, ECN, pacing, keeping stream bytes that come out of order, stateless reset, key updates of the server's own, and answering late packets of a closed connection.
+
+### HTTP/3 syntax
+
+[`crates/h3`](../crates/h3) is HTTP/3's frames and QPACK, with no IO: what the worker is to put between a QUIC connection's streams and the code that carries an exchange. Like the transport it is driven today by tests and by curl, through [`tools/h3check`](../tools/h3check/src/main.rt) and the `http` mode of `quiccheck serve`.
+
+- **A request is checked by the code that checks HTTP/2's.** A field section is written again as an HPACK block of literals, which `h2::hpack::decode` reads into the list that `h2::request::build` checks and writes as an HTTP/1.1 head. The two protocols have the same rules for a request, and here they cannot come to differ. A string keeps its coding on the way, since QPACK and HPACK share one Huffman code. The price is one more copy of each field.
+- **No dynamic table.** The server leaves its table's capacity at zero, so every section is read by itself. A section that requires an entry, has a base below nothing, names the dynamic table, names an entry the static table has not, holds a string longer than itself or Huffman code that is no code is `QPACK_DECOMPRESSION_FAILED`, which ends the connection. On its encoder stream a client may say that the capacity is zero and nothing else. On its decoder stream it may say that it gave a stream up and nothing else, since no section the server writes has anything to acknowledge.
+- **What is too large is refused and not fatal.** A section of more than 16,384 bytes †, or of more than 128 fields, or whose list is larger than HTTP/2's may be, is answered with `431`. Nothing is lost by not reading it, where HTTP/2 must end the connection because its table is then out of step.
+- **Request streams.** A field section, content, and perhaps trailers, which are checked and dropped. Frames of kinds unknown are passed over at any length without being kept. `DATA` before the fields, anything after trailers, a control stream's frames and the frame types that HTTP/2 had and HTTP/3 has not are `H3_FRAME_UNEXPECTED`. A stream that ends inside a frame is `H3_FRAME_ERROR`. One that ends before its field section is reset with `H3_REQUEST_INCOMPLETE`, and a malformed request with `H3_MESSAGE_ERROR`.
+- **The client's other streams.** One control stream, one for each of QPACK's two, and none that is pushed: another is `H3_STREAM_CREATION_ERROR`, and the end of any of the three is `H3_CLOSED_CRITICAL_STREAM`. `SETTINGS` come first and once. The settings HTTP/2 had and one that comes twice are `H3_SETTINGS_ERROR`, and a frame holds at most 16 †. `GOAWAY` and `MAX_PUSH_ID` are checked and mean nothing to a server that pushes nothing, and `CANCEL_PUSH` is `H3_ID_ERROR`. A stream of a kind unknown is asked to stop.
+- **Responses.** A field is the static table's entry if the table has it whole, the table's name and a literal value if it has the name, and a literal otherwise. Nothing is Huffman coded. `set-cookie` is marked as never to be indexed. What answers `HEAD` has no `DATA` frame.
+
+Not done: the client's `SETTINGS_MAX_FIELD_SECTION_SIZE` is read and not yet kept to, priorities ([RFC 9218](https://www.rfc-editor.org/rfc/rfc9218)) are passed over, and there is no push, no extended `CONNECT` and no datagrams.
 
 ## State and resource limits
 
@@ -211,6 +224,8 @@ All HTTP/1 slots and relay buffer capacity are reserved before the first `accept
 | QUIC packets sent and not yet heard of | 256 for each connection, 32 of them kept for packets that carry no stream's bytes | Send no more until some are |
 | QUIC handshakes in progress per worker | A quarter of the slots † | Answer with `Retry` |
 | QUIC streams, datagram size | 128 request streams, 1,200 bytes † | The client waits for stream credit |
+| HTTP/3 field section | 16,384 bytes † and 128 fields, and a list of 16 KiB as for HTTP/2 | `431`, and the connection goes on, since no table is left out of step |
+| HTTP/3 settings in the client's frame | 16 † | `H3_EXCESSIVE_LOAD` |
 | Attempts per request | `proxy_next_upstream_tries` | `502` or `504` |
 | Timers | Every connection has a deadline in every state | Close |
 

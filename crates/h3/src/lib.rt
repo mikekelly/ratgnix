@@ -1,0 +1,14 @@
+//! HTTP/3 syntax (RFC 9114) and QPACK (RFC 9204) with no IO: the frames
+//! of each kind of stream, and field sections to and from the HTTP/1 heads
+//! that the rest of the proxy works with. Everything here takes bytes and
+//! returns a decision. A request's fields are checked by the rules that
+//! check HTTP/2's, which are the same rules, in the same code.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod control;
+pub mod frame;
+pub mod qpack;
+pub mod request;
+pub mod respond;
+pub mod tables;

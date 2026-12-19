@@ -25,7 +25,7 @@ class Verdict(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.bin = pathlib.Path(temp.name)
         self.program = self.bin / "ratgnix"
-        libs = verifier.LIBRARY | {"http", "h2", "tls", "quic"}
+        libs = verifier.LIBRARY | {"http", "h2", "h3", "tls", "quic"}
         self.proofs = {name: action(name, "theorem") for name in libs | set(verifier.PROGRAMS)}
         self.executables = {}
         for name, path in verifier.PROGRAMS.items():

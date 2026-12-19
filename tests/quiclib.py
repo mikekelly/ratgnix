@@ -487,7 +487,9 @@ class Pipe:
             return
         self.process.stdin.close()
         self.process.stdout.close()
-        self.process.wait()
+        # A server that was stopped by a fault is not one that was done.
+        code = self.process.wait()
+        assert code == 0, "the server ended: %s" % code
 
 
 class Relay(threading.Thread):

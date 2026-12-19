@@ -1,0 +1,216 @@
+//! Field sections (RFC 9204) for an endpoint whose dynamic table has no
+//! room, and that says so: the static table and literals are all there
+//! is, so a field section is read by itself and any reference to the
+//! dynamic table is an error.
+//!
+//! A request's section is not decoded here. It is written again as an
+//! HPACK block of literals, which `h2::hpack::decode` reads into the list
+//! that `h2::request::build` checks, so that a request is held to the
+//! same rules by the same code whichever way it came. A string keeps its
+//! coding on the way, since the two share one Huffman code.
+#![dialect(Rust)]
+
+use crate::tables;
+use h2::hpack::put_integer;
+use http::chars;
+use http::emit::Writer;
+
+/// The section is written as a block.
+pub const DECODED: u8 = 0;
+/// The section is not one: the connection's error.
+pub const MALFORMED: u8 = 1;
+/// The section has more fields than are kept, or more bytes.
+pub const TOO_LARGE: u8 = 2;
+
+/// An integer with a prefix of `bits` bits, starting at `*at`. RFC 9204
+/// section 4.1.1 has a decoder read any of up to 62 bits.
+fn integer(block: &[u8], at: &mut usize, bits: u32) -> Option<u64> {
+    if *at >= block.len() || bits == 0 || bits > 8 {
+        return None;
+    }
+    let mask = (1u64 << bits) - 1;
+    let mut value = block[*at] as u64 & mask;
+    *at += 1;
+    if value < mask {
+        return Some(value);
+    }
+    let mut shift = 0u32;
+    loop {
+        if *at >= block.len() || shift > 56 {
+            return None;
+        }
+        let byte = block[*at] as u64;
+        *at += 1;
+        value += (byte & 0x7f) << shift;
+        if value >= 1 << 62 {
+            return None;
+        }
+        shift += 7;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+}
+
+/// A string whose length has a prefix of `bits` bits under the bit that
+/// says it is Huffman coded, written as HPACK writes one.
+fn string(block: &[u8], at: &mut usize, bits: u32, out: &mut Writer) -> bool {
+    if *at >= block.len() || bits == 0 || bits > 7 {
+        return false;
+    }
+    let coded = block[*at] & (1u8 << bits) != 0;
+    let length = match integer(block, at, bits) {
+        Some(length) => length,
+        None => return false,
+    };
+    if *at > block.len() || length > (block.len() - *at) as u64 {
+        return false;
+    }
+    let end = *at + length as usize;
+    put_integer(out, if coded { 0x80 } else { 0x00 }, 7, length as usize);
+    out.put(&block[*at..end]);
+    *at = end;
+    true
+}
+
+fn plain(out: &mut Writer, text: &[u8]) {
+    put_integer(out, 0x00, 7, text.len());
+    out.put(text);
+}
+
+/// Writes the field section `block` as an HPACK block that changes no
+/// table. No more than `fields` fields are written.
+pub fn transcode(block: &[u8], fields: usize, out: &mut Writer) -> u8 {
+    let mut at = 0;
+    // No entry was ever put in the table, so none can be required, and a
+    // base below none is no base.
+    match integer(block, &mut at, 8) {
+        Some(0) => {}
+        _ => return MALFORMED,
+    }
+    if at >= block.len() || block[at] & 0x80 != 0 || integer(block, &mut at, 7).is_none() {
+        return MALFORMED;
+    }
+    let mut count = 0;
+    while at < block.len() {
+        if count >= fields {
+            return TOO_LARGE;
+        }
+        count += 1;
+        let first = block[at];
+        if first & 0x80 != 0 {
+            // A field of the static table.
+            let index = match integer(block, &mut at, 6) {
+                Some(index) => index,
+                None => return MALFORMED,
+            };
+            if first & 0x40 == 0 || index >= tables::STATIC_COUNT as u64 {
+                return MALFORMED;
+            }
+            out.byte(0x00);
+            plain(out, tables::static_name(index as usize));
+            plain(out, tables::static_value(index as usize));
+        } else if first & 0x40 != 0 {
+            // A name of the static table, and a value.
+            let index = match integer(block, &mut at, 4) {
+                Some(index) => index,
+                None => return MALFORMED,
+            };
+            if first & 0x10 == 0 || index >= tables::STATIC_COUNT as u64 {
+                return MALFORMED;
+            }
+            out.byte(0x00);
+            plain(out, tables::static_name(index as usize));
+            if !string(block, &mut at, 7, out) {
+                return MALFORMED;
+            }
+        } else if first & 0x20 != 0 {
+            // A name and a value.
+            out.byte(0x00);
+            if !string(block, &mut at, 3, out) || !string(block, &mut at, 7, out) {
+                return MALFORMED;
+            }
+        } else {
+            // A field or a name of the dynamic table, counted from the base.
+            return MALFORMED;
+        }
+        if out.full {
+            return TOO_LARGE;
+        }
+    }
+    DECODED
+}
+
+/// The start of a field section that needs nothing of the dynamic table.
+pub fn begin(out: &mut Writer) {
+    out.byte(0x00);
+    out.byte(0x00);
+}
+
+/// A field: the static table's if it has the very field, its name if it
+/// has the name, and otherwise a literal with its name in lowercase.
+/// Nothing is Huffman coded. A cookie is marked as never to be indexed,
+/// for whoever passes it on.
+pub fn put_field(out: &mut Writer, name: &[u8], value: &[u8]) {
+    let named = tables::static_named(name);
+    if named.is_empty() {
+        put_integer(out, 0x20, 3, name.len());
+        let mut i = 0;
+        while i < name.len() {
+            out.byte(chars::lower(name[i]));
+            i += 1;
+        }
+    } else {
+        let mut i = 0;
+        while i < named.len() {
+            let index = named[i] as usize;
+            if tables::static_value(index) == value {
+                put_integer(out, 0xc0, 6, index);
+                return;
+            }
+            i += 1;
+        }
+        let first = if named[0] == SET_COOKIE { 0x70 } else { 0x50 };
+        put_integer(out, first, 4, named[0] as usize);
+    }
+    plain(out, value);
+}
+
+/// The static table's entry for `set-cookie`.
+const SET_COOKIE: u8 = 14;
+/// The static table's first entry for `:status`.
+const STATUS: usize = 24;
+
+/// The `:status` field, for a status of three digits.
+pub fn put_status(out: &mut Writer, status: u16) {
+    if status < 100 || status > 999 {
+        out.full = true;
+        return;
+    }
+    let index = match status {
+        103 => 24,
+        200 => 25,
+        304 => 26,
+        404 => 27,
+        503 => 28,
+        100 => 63,
+        204 => 64,
+        206 => 65,
+        302 => 66,
+        400 => 67,
+        403 => 68,
+        421 => 69,
+        425 => 70,
+        500 => 71,
+        _ => 0,
+    };
+    if index != 0 {
+        put_integer(out, 0xc0, 6, index);
+        return;
+    }
+    put_integer(out, 0x50, 4, STATUS);
+    out.byte(3);
+    out.byte(b'0' + (status / 100) as u8);
+    out.byte(b'0' + (status / 10 % 10) as u8);
+    out.byte(b'0' + (status % 10) as u8);
+}

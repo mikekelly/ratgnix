@@ -40,6 +40,14 @@
 //! mode `h3` there is a control stream, and every request is answered
 //! with a 200 and BYTES bytes of the pattern, which is enough of HTTP/3
 //! for a real client to make a request.
+//!
+//! The mode `http` is HTTP/3 as the `h3` crate reads and writes it. A
+//! request is answered with a 200 whose content is the request as the
+//! proxy would send it to a backend: the HTTP/1.1 head, then the content.
+//! Some paths are answered otherwise: `/bytes/N` with N bytes of the
+//! pattern, `/count` with how many bytes of content came and their sum,
+//! `/proceed` with a 100 before the answer, and `/respond` with the
+//! request's content read as an HTTP/1.1 response from a backend.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
@@ -534,9 +542,35 @@ struct Served {
     reset_error: u64,
     reset_sent: bool,
     reset_acked: bool,
+    stop_owed: bool,
+    stop_error: u64,
     /// The connection has been told that the stream is over.
     over: bool,
+    /// In the mode `http`, for a stream of one way: the kind it says it
+    /// is, once it has said.
+    number: h3::frame::Number,
+    typed: bool,
+    kind: u64,
+    /// And for a request: its frames, the field section that is being
+    /// gathered, the request as a backend would be sent it, and what it
+    /// said of its length.
+    frames: h3::frame::Frames,
+    block: Vec<u8>,
+    request: Vec<u8>,
+    head: usize,
+    has_length: bool,
+    declared: u64,
+    content: u64,
+    counting: bool,
+    /// The request's method is HEAD.
+    bare: bool,
+    /// The request was answered before it ended, and no more of it is
+    /// read.
+    refused: bool,
 }
+
+/// The longest field section the mode `http` reads.
+const SECTION: usize = 16384;
 
 /// How much of a pattern is made ahead of what is acknowledged.
 const AHEAD: usize = 65536;
@@ -549,6 +583,15 @@ struct Server {
     config: Config,
     packets: usize,
     h3: bool,
+    http: bool,
+    hpack: h2::hpack::Table,
+    list: h2::hpack::List,
+    scratch: Vec<u8>,
+    control: h3::control::Control,
+    decoder: h3::control::Decoder,
+    /// Which of the client's streams of one way there has been: control,
+    /// push, encoder, decoder.
+    kinds: [bool; 4],
     /// A client has to bring a token, which is good for `age`
     /// milliseconds and signed with `secret`.
     retry: bool,
@@ -614,13 +657,279 @@ impl Server {
             reset_error: 0,
             reset_sent: false,
             reset_acked: false,
+            stop_owed: false,
+            stop_error: 0,
             over: false,
+            number: h3::frame::Number::new(),
+            typed: false,
+            kind: 0,
+            frames: h3::frame::Frames::new(),
+            block: Vec::new(),
+            request: Vec::new(),
+            head: 0,
+            has_length: false,
+            declared: 0,
+            content: 0,
+            counting: false,
+            bare: false,
+            refused: false,
         });
         self.streams.len() - 1
     }
 
+    /// Bytes of one of the client's streams of one way, in the mode `http`.
+    fn one_way(&mut self, at: usize, data: &[u8], ends: bool) {
+        let mut from = 0;
+        while !self.streams[at].typed && from < data.len() {
+            let found = self.streams[at].number.push(data[from]);
+            from += 1;
+            if let Some(kind) = found {
+                self.streams[at].typed = true;
+                self.streams[at].kind = kind;
+                if kind == h3::frame::PUSH_STREAM || (kind < 4 && self.kinds[kind as usize]) {
+                    // A client pushes nothing, and has one stream of each kind.
+                    self.conn.fail(h3::frame::STREAM_CREATION_ERROR, true);
+                    return;
+                }
+                if kind < 4 {
+                    self.kinds[kind as usize] = true;
+                } else {
+                    // A kind unknown: no more of it is wanted.
+                    self.streams[at].stop_owed = true;
+                    self.streams[at].stop_error = h3::frame::STREAM_CREATION_ERROR;
+                }
+            }
+        }
+        if !self.streams[at].typed {
+            return;
+        }
+        let rest = &data[from..];
+        let error = match self.streams[at].kind {
+            h3::frame::CONTROL_STREAM => self.control.take(rest),
+            h3::frame::ENCODER_STREAM => h3::control::encoder(rest),
+            h3::frame::DECODER_STREAM => self.decoder.take(rest),
+            _ => 0,
+        };
+        if error != 0 {
+            self.conn.fail(error, true);
+        } else if ends && self.streams[at].kind < 4 {
+            self.conn.fail(h3::frame::CLOSED_CRITICAL_STREAM, true);
+        }
+    }
+
+    /// A whole response in the mode `http`: a head this server makes, and
+    /// content.
+    fn respond(&mut self, at: usize, status: u16, content: &[u8]) {
+        let mut buffer = vec![0u8; 1024];
+        let mut writer = http::emit::Writer::new(&mut buffer, 0);
+        h3::respond::local(&mut writer, status, content.len(), b"Sun, 06 Nov 1994 08:49:37 GMT", &[]);
+        // What answers HEAD says how long the content would be, and has none.
+        let bare = self.streams[at].bare;
+        if !bare {
+            h3::frame::put_header(&mut writer, h3::frame::DATA, content.len() as u64);
+        }
+        let length = writer.length;
+        let served = &mut self.streams[at];
+        served.output.extend_from_slice(&buffer[..length]);
+        if !bare {
+            served.output.extend_from_slice(content);
+        }
+        served.mode = 1;
+        served.answered = true;
+    }
+
+    /// The stream is given up both ways, for what the request was.
+    fn reject(&mut self, at: usize, error: u64) {
+        let served = &mut self.streams[at];
+        served.refused = true;
+        served.reset_owed = true;
+        served.reset_error = error;
+        if !served.recv.done() {
+            served.stop_owed = true;
+            served.stop_error = error;
+        }
+    }
+
+    /// A request's field section is all there. `alone` says that the
+    /// stream ended with it.
+    fn request_head(&mut self, at: usize, alone: bool) {
+        let block = std::mem::take(&mut self.streams[at].block);
+        let mut head = vec![0u8; 32768];
+        let (built, length) = {
+            let mut writer = http::emit::Writer::new(&mut head, 0);
+            let built = h3::request::head(&block, alone, &mut self.scratch, &mut self.hpack, &mut self.list, &mut writer);
+            (built, writer.length)
+        };
+        if built.status == h3::request::BROKEN {
+            self.conn.fail(h3::frame::DECOMPRESSION_FAILED, true);
+        } else if built.status == h3::request::MALFORMED {
+            self.reject(at, h3::frame::MESSAGE_ERROR);
+        } else if built.status != h3::request::READY {
+            self.respond(at, built.status, b"refused\n");
+            let served = &mut self.streams[at];
+            served.refused = true;
+            if !served.recv.done() {
+                served.stop_owed = true;
+                served.stop_error = h3::frame::NO_ERROR;
+            }
+        } else {
+            let served = &mut self.streams[at];
+            served.request = head[..length].to_vec();
+            served.head = length;
+            served.has_length = built.has_length;
+            served.declared = built.length;
+            served.counting = served.request.starts_with(b"POST /count ");
+            served.bare = served.request.starts_with(b"HEAD ");
+        }
+    }
+
+    /// A request is all there: its answer.
+    fn request_done(&mut self, at: usize) {
+        let served = &mut self.streams[at];
+        if served.has_length && served.declared != served.content {
+            return self.reject(at, h3::frame::MESSAGE_ERROR);
+        }
+        let request = std::mem::take(&mut served.request);
+        let head = served.head.min(request.len());
+        let line = &request[..head];
+        if served.counting {
+            let text = format!("{} {}\n", served.count, served.sum);
+            return self.respond(at, 200, text.as_bytes());
+        }
+        if line.starts_with(b"GET /bytes/") {
+            let asked = numbers(&line[..line.len().min(40)]).first().copied().unwrap_or(0);
+            let mut buffer = vec![0u8; 1024];
+            let mut writer = http::emit::Writer::new(&mut buffer, 0);
+            h3::respond::local(&mut writer, 200, asked as usize, b"Sun, 06 Nov 1994 08:49:37 GMT", &[]);
+            h3::frame::put_header(&mut writer, h3::frame::DATA, asked);
+            let length = writer.length;
+            served.output.extend_from_slice(&buffer[..length]);
+            served.mode = 2;
+            served.asked = asked;
+            return;
+        }
+        if line.starts_with(b"POST /respond ") {
+            // The content is a backend's response: its head, as this
+            // server passes one on, and whatever follows it.
+            let content = &request[head..];
+            let mut end = 0;
+            let mut i = 0;
+            while i + 4 <= content.len() && end == 0 {
+                if &content[i..i + 4] == b"\r\n\r\n" {
+                    end = i + 4;
+                }
+                i += 1;
+            }
+            let mut parsed = http::response::Response::new();
+            if end == 0 || !http::response::parse(&content[..end], &mut parsed) {
+                return self.respond(at, 502, b"not a response\n");
+            }
+            let mut buffer = vec![0u8; 32768];
+            let mut writer = http::emit::Writer::new(&mut buffer, 0);
+            h3::respond::head(&mut writer, &content[..end], &parsed, &[]);
+            h3::frame::put_header(&mut writer, h3::frame::DATA, (content.len() - end) as u64);
+            let (length, full) = (writer.length, writer.full);
+            if full {
+                return self.respond(at, 502, b"too long a head\n");
+            }
+            served.output.extend_from_slice(&buffer[..length]);
+            served.output.extend_from_slice(&content[end..]);
+            served.mode = 1;
+            served.answered = true;
+            return;
+        }
+        if line.starts_with(b"GET /proceed ") {
+            let mut buffer = [0u8; 16];
+            let mut writer = http::emit::Writer::new(&mut buffer, 0);
+            h3::respond::proceed(&mut writer);
+            let length = writer.length;
+            served.output.extend_from_slice(&buffer[..length]);
+        }
+        self.respond(at, 200, &request);
+    }
+
+    /// Bytes of a request stream that came in order, in the mode `http`.
+    fn request_bytes(&mut self, at: usize, data: &[u8], ends: bool) {
+        let mut from = 0;
+        while from < data.len() && !self.streams[at].refused {
+            let step = self.streams[at].frames.next(&data[from..], SECTION);
+            if step.from > step.used || step.used > data.len() - from {
+                self.conn.fail(frame::INTERNAL_ERROR, false);
+                return;
+            }
+            let part = &data[from + step.from..from + step.used];
+            from += step.used;
+            match step.kind {
+                h3::frame::HEAD => {
+                    self.streams[at].block.extend_from_slice(part);
+                    if step.last {
+                        self.request_head(at, ends && from == data.len());
+                    }
+                }
+                h3::frame::BODY => {
+                    let served = &mut self.streams[at];
+                    served.content += part.len() as u64;
+                    if served.counting {
+                        for &byte in part {
+                            served.count += 1;
+                            served.sum = served.sum.wrapping_add(byte as u32);
+                        }
+                    } else {
+                        served.request.extend_from_slice(part);
+                    }
+                }
+                h3::frame::TRAILERS => {
+                    self.streams[at].block.extend_from_slice(part);
+                    if step.last {
+                        let block = std::mem::take(&mut self.streams[at].block);
+                        let status = h3::request::trailers(&block, &mut self.scratch, &mut self.hpack, &mut self.list);
+                        if status == h3::request::BROKEN {
+                            self.conn.fail(h3::frame::DECOMPRESSION_FAILED, true);
+                            return;
+                        }
+                        if status != h3::request::READY {
+                            self.reject(at, h3::frame::MESSAGE_ERROR);
+                        }
+                    }
+                }
+                h3::frame::LONG => {
+                    self.respond(at, 431, b"refused\n");
+                    let served = &mut self.streams[at];
+                    served.refused = true;
+                    if !served.recv.done() {
+                        served.stop_owed = true;
+                        served.stop_error = h3::frame::EXCESSIVE_LOAD;
+                    }
+                }
+                h3::frame::FAILED => {
+                    self.conn.fail(step.error, true);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if ends && !self.streams[at].refused {
+            let error = self.streams[at].frames.finish();
+            if error == 0 {
+                self.request_done(at);
+            } else if error == h3::frame::FRAME_ERROR {
+                self.conn.fail(error, true);
+            } else {
+                self.reject(at, error);
+            }
+        }
+    }
+
     /// Bytes of a stream that came in order, and whether they end it.
     fn feed(&mut self, at: usize, data: &[u8], ends: bool) {
+        if self.http {
+            if conn::one_way(self.streams[at].id) {
+                self.one_way(at, data, ends);
+            } else {
+                self.request_bytes(at, data, ends);
+            }
+            return;
+        }
         let h3 = self.h3;
         let bytes = self.bytes;
         let served = &mut self.streams[at];
@@ -759,8 +1068,15 @@ impl Server {
                 }
                 self.conn.consumed(0);
                 self.say(&format!("reset stream={} error={} size={}", found.id, found.value, found.offset));
+                if self.http && conn::one_way(found.id) && self.streams[at].typed && self.streams[at].kind < 4 {
+                    self.conn.fail(h3::frame::CLOSED_CRITICAL_STREAM, true);
+                    return;
+                }
                 let served = &mut self.streams[at];
-                if !conn::one_way(found.id) && !served.send.done() && !served.reset_sent {
+                served.stop_owed = false;
+                // A response that is on its way goes on: the client gave
+                // up the rest of its request, and no more than that.
+                if !conn::one_way(found.id) && !served.send.done() && !served.reset_sent && !(self.http && served.mode != 0) {
                     served.reset_owed = true;
                     served.reset_error = found.value;
                 }
@@ -820,6 +1136,11 @@ impl Server {
                     served.window_owed = true;
                 }
             }
+            recovery::STOP => {
+                if !acked && !served.recv.done() {
+                    served.stop_owed = true;
+                }
+            }
             _ => {}
         }
     }
@@ -851,10 +1172,12 @@ impl Server {
                 conn::OPENED => {
                     self.shake.end();
                     self.say("opened");
-                    if self.h3 && self.conn.peer_one_ways > 0 {
-                        // The control stream: its type, and empty SETTINGS.
+                    if (self.h3 || self.http) && self.conn.peer_one_ways > 0 {
+                        // The control stream: its type, and SETTINGS, which
+                        // in the mode `http` say how long a field section
+                        // may be.
                         let at = self.find(3);
-                        self.streams[at].output = vec![0x00, 0x04, 0x00];
+                        self.streams[at].output = if self.http { vec![0x00, 0x04, 0x05, 0x06, 0x80, 0x00, 0x40, 0x00] } else { vec![0x00, 0x04, 0x00] };
                         self.streams[at].mode = 1;
                         self.conn.one_ways = 1;
                     }
@@ -887,7 +1210,7 @@ impl Server {
                 self.top_up(i);
                 let served = &self.streams[i];
                 let end = served.kept + served.output.len() as u64;
-                if served.window_owed || served.reset_owed || (!served.reset_sent && served.send.next(end, served.answered, usize::MAX, self.conn.credit()).is_some()) {
+                if served.window_owed || served.reset_owed || served.stop_owed || (!served.reset_sent && served.send.next(end, served.answered, usize::MAX, self.conn.credit()).is_some()) {
                     wanted = true;
                 }
                 i += 1;
@@ -905,6 +1228,9 @@ impl Server {
                 let id = served.id;
                 if served.window_owed && self.conn.control(&mut made, &mut out, recovery::WINDOW, id, id, served.recv.limit, 0) {
                     served.window_owed = false;
+                }
+                if served.stop_owed && self.conn.control(&mut made, &mut out, recovery::STOP, id, id, served.stop_error, 0) {
+                    served.stop_owed = false;
                 }
                 if served.reset_owed && self.conn.control(&mut made, &mut out, recovery::RESET, id, id, served.reset_error, served.send.sent) {
                     served.reset_owed = false;
@@ -1092,6 +1418,13 @@ fn serve(args: &[String]) -> ExitCode {
         config,
         packets,
         h3: args[4] == "h3",
+        http: args[4] == "http",
+        hpack: h2::hpack::Table::new(),
+        list: h2::hpack::List::new(),
+        scratch: vec![0u8; h3::request::scratch(SECTION)],
+        control: h3::control::Control::new(),
+        decoder: h3::control::Decoder::new(),
+        kinds: [false; 4],
         retry: args[4] == "retry",
         age: 5000,
         secret: [0u8; 32],
