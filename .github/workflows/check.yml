@@ -41,6 +41,13 @@ jobs:
         working-directory: ratgnix
         run: bazel build --jobs=2 --keep_going --disk_cache="$RUNNER_TEMP/rattle-cache" //:ratgnix //tools/h1check //tools/h2check 2>&1 | tee "$RUNNER_TEMP/proof.log"
         shell: bash -o pipefail {0}
+      - name: Match the executable to its Rattle verdict
+        working-directory: ratgnix
+        shell: bash
+        run: |
+          bazel aquery 'mnemonic("Rattle(Theorem|Verdict)", deps(//:ratgnix))' --output=jsonproto > "$RUNNER_TEMP/actions.json"
+          python3 tools/verify_verdict.py < "$RUNNER_TEMP/actions.json" | tee "$RUNNER_TEMP/verdict.json"
+          sha256sum bazel-bin/ratgnix > "$RUNNER_TEMP/tested.sha256"
       - name: Test the checked executables
         working-directory: ratgnix
         timeout-minutes: 15
@@ -51,12 +58,14 @@ jobs:
       - name: Collect the checked executable
         working-directory: ratgnix
         run: |
+          sha256sum -c "$RUNNER_TEMP/tested.sha256"
           mkdir out
           cp bazel-bin/ratgnix out/
+          cp "$RUNNER_TEMP/verdict.json" out/
           cp -r ../rattle/rattle/build/notices out/
           cd out
-          sha256sum ratgnix | tee SHA256SUMS
-          tar czf ../ratgnix-linux-x86_64.tar.gz ratgnix notices SHA256SUMS
+          sha256sum ratgnix verdict.json | tee SHA256SUMS
+          tar czf ../ratgnix-linux-x86_64.tar.gz ratgnix notices SHA256SUMS verdict.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ratgnix-checked
