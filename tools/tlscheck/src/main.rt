@@ -14,6 +14,9 @@
 //!   tlscheck poly1305      key, message
 //!   tlscheck seal          key, nonce, associated data, plaintext
 //!   tlscheck open          key, nonce, associated data, ciphertext, tag
+//!   tlscheck aes           key, blocks: each block encrypted
+//!   tlscheck gcm-seal      key, nonce, associated data, plaintext
+//!   tlscheck gcm-open      key, nonce, associated data, ciphertext, tag
 //!   tlscheck x25519        scalar, point
 //!   tlscheck x25519-loop   scalar and point as one, four bytes of rounds
 //!   tlscheck p256          scalar: the multiple of the base point
@@ -31,7 +34,7 @@
 //! And one is for timing from outside: it runs a primitive COUNT times
 //! over SIZE bytes and prints a byte of the result.
 //!
-//!   tlscheck time chacha20|poly1305|seal|open|sha256 SIZE COUNT
+//!   tlscheck time chacha20|poly1305|seal|open|sha256|gcm-seal SIZE COUNT
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
@@ -41,6 +44,8 @@ use tls::p256::Table;
 use tls::server::{self, Session};
 use tls::hello::{self, Hello};
 use tls::{identity, record};
+use tls::aes::Aes128;
+use tls::gcm::Gcm;
 use tls::{aead, chacha20, ecdsa, hmac, p256, poly1305, sha256, x25519};
 
 fn hex(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -76,6 +81,15 @@ fn key32(bytes: &[u8]) -> Option<[u8; 32]> {
         return None;
     }
     let mut key = [0u8; 32];
+    key.copy_from_slice(bytes);
+    Some(key)
+}
+
+fn key16(bytes: &[u8]) -> Option<[u8; 16]> {
+    if bytes.len() != 16 {
+        return None;
+    }
+    let mut key = [0u8; 16];
     key.copy_from_slice(bytes);
     Some(key)
 }
@@ -164,6 +178,51 @@ fn check(mode: &str, pieces: usize, table: &Option<Table>, group: &[&[u8]], out:
             (Some(key), Some(nonce)) => {
                 let mut data = group[3].to_vec();
                 if aead::open(&key, &nonce, group[2], &mut data, group[4]) {
+                    hex(out, &data);
+                } else if data.as_slice() == group[3] {
+                    refused(out);
+                } else {
+                    out.extend_from_slice(b"refused but changed\n");
+                }
+            }
+            _ => refused(out),
+        },
+        "aes" => match key16(group[0]) {
+            Some(key) if group[1].len() % 16 == 0 => {
+                let cipher = Aes128::new(&key);
+                let mut data = group[1].to_vec();
+                // Whole fours together, and what is left a block at a time.
+                let mut at = 0;
+                while data.len() - at >= 64 {
+                    let mut four = [0u8; 64];
+                    four.copy_from_slice(&data[at..at + 64]);
+                    cipher.encrypt4(&mut four);
+                    data[at..at + 64].copy_from_slice(&four);
+                    at += 64;
+                }
+                while at < data.len() {
+                    let mut block = [0u8; 16];
+                    block.copy_from_slice(&data[at..at + 16]);
+                    data[at..at + 16].copy_from_slice(&cipher.encrypt(&block));
+                    at += 16;
+                }
+                hex(out, &data);
+            }
+            _ => refused(out),
+        },
+        "gcm-seal" => match (key16(group[0]), nonce12(group[1])) {
+            (Some(key), Some(nonce)) => {
+                let mut data = group[3].to_vec();
+                let tag = Gcm::new(&key).seal(&nonce, group[2], &mut data);
+                data.extend_from_slice(&tag);
+                hex(out, &data);
+            }
+            _ => refused(out),
+        },
+        "gcm-open" => match (key16(group[0]), nonce12(group[1])) {
+            (Some(key), Some(nonce)) => {
+                let mut data = group[3].to_vec();
+                if Gcm::new(&key).open(&nonce, group[2], &mut data, group[4]) {
                     hex(out, &data);
                 } else if data.as_slice() == group[3] {
                     refused(out);
@@ -398,6 +457,7 @@ fn time(args: &[String]) -> ExitCode {
     let key = [7u8; 32];
     let nonce = [9u8; 12];
     let header = [23u8, 3, 3, 0, 0];
+    let gcm = Gcm::new(&[7u8; 16]);
     let mut sum = 0u8;
     let mut round = 0;
     while round < count {
@@ -412,6 +472,7 @@ fn time(args: &[String]) -> ExitCode {
                 }
             }
             "sha256" => sum ^= sha256::digest(&data)[0],
+            "gcm-seal" => sum ^= gcm.seal(&nonce, &header, &mut data)[0],
             _ => return ExitCode::from(2),
         }
         round += 1;
@@ -435,10 +496,10 @@ fn main() -> ExitCode {
     let arity = match mode {
         "sha256" => 1,
         "p256" | "hello" => 1,
-        "hmac" | "extract" | "poly1305" | "x25519" | "x25519-loop" | "ecdsa" => 2,
+        "hmac" | "extract" | "poly1305" | "x25519" | "x25519-loop" | "ecdsa" | "aes" => 2,
         "expand" | "ecdsa-loop" => 3,
-        "label" | "chacha20" | "seal" => 4,
-        "open" => 5,
+        "label" | "chacha20" | "seal" | "gcm-seal" => 4,
+        "open" | "gcm-open" => 5,
         _ => {
             let _ = io::stderr().write_all(b"usage: tlscheck MODE < inputs (see tools/tlscheck/src/main.rt)\n");
             return ExitCode::from(2);

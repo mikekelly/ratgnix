@@ -1,0 +1,203 @@
+//! AEAD_AES_128_GCM (NIST SP 800-38D, RFC 5116 section 5.1), with nonces
+//! of 12 bytes and tags of 16.
+//!
+//! Like the cipher under it, this is used only for QUIC's first packets
+//! and is written as if its keys were secret all the same. The
+//! authenticator multiplies in a field of 2^128 elements. Without the
+//! processor's instruction for that, the product is made from ordinary
+//! multiplications of words in which three bits of every four are clear,
+//! so that no carry reaches a bit that is kept: nothing branches or looks
+//! anything up.
+#![dialect(Rust)]
+
+use crate::aes::Aes128;
+
+pub const TAG: usize = 16;
+
+fn reversed(x: u64) -> u64 {
+    let x = (x & 0x5555555555555555) << 1 | (x >> 1 & 0x5555555555555555);
+    let x = (x & 0x3333333333333333) << 2 | (x >> 2 & 0x3333333333333333);
+    let x = (x & 0x0f0f0f0f0f0f0f0f) << 4 | (x >> 4 & 0x0f0f0f0f0f0f0f0f);
+    let x = (x & 0x00ff00ff00ff00ff) << 8 | (x >> 8 & 0x00ff00ff00ff00ff);
+    let x = (x & 0x0000ffff0000ffff) << 16 | (x >> 16 & 0x0000ffff0000ffff);
+    x << 32 | x >> 32
+}
+
+/// Every fourth bit.
+const EVERY: u64 = 0x1111111111111111;
+
+/// The low 64 bits of the product of two polynomials over bits.
+fn product(x: u64, y: u64) -> u64 {
+    let x0 = x & EVERY;
+    let x1 = x & EVERY << 1;
+    let x2 = x & EVERY << 2;
+    let x3 = x & EVERY << 3;
+    let y0 = y & EVERY;
+    let y1 = y & EVERY << 1;
+    let y2 = y & EVERY << 2;
+    let y3 = y & EVERY << 3;
+    let z0 = x0.wrapping_mul(y0) ^ x1.wrapping_mul(y3) ^ x2.wrapping_mul(y2) ^ x3.wrapping_mul(y1);
+    let z1 = x0.wrapping_mul(y1) ^ x1.wrapping_mul(y0) ^ x2.wrapping_mul(y3) ^ x3.wrapping_mul(y2);
+    let z2 = x0.wrapping_mul(y2) ^ x1.wrapping_mul(y1) ^ x2.wrapping_mul(y0) ^ x3.wrapping_mul(y3);
+    let z3 = x0.wrapping_mul(y3) ^ x1.wrapping_mul(y2) ^ x2.wrapping_mul(y1) ^ x3.wrapping_mul(y0);
+    (z0 & EVERY) | (z1 & EVERY << 1) | (z2 & EVERY << 2) | (z3 & EVERY << 3)
+}
+
+/// A block as two words, the first eight bytes in the first, read with
+/// the first byte highest.
+fn words(block: &[u8; 16]) -> (u64, u64) {
+    let both = u128::from_be_bytes(*block);
+    ((both >> 64) as u64, both as u64)
+}
+
+/// A key with what is made from it once.
+pub struct Gcm {
+    cipher: Aes128,
+    /// The authenticator's key, the cipher's image of a block of zeros,
+    /// with each half reversed as well and the sums of the halves.
+    h: (u64, u64),
+    backwards: (u64, u64),
+}
+
+impl Gcm {
+    pub fn new(key: &[u8; 16]) -> Gcm {
+        let cipher = Aes128::new(key);
+        let h = words(&cipher.encrypt(&[0u8; 16]));
+        Gcm { cipher, h, backwards: (reversed(h.0), reversed(h.1)) }
+    }
+
+    /// `y` times the authenticator's key, in GCM's field.
+    fn times(&self, y: (u64, u64)) -> (u64, u64) {
+        let (y1, y0) = y;
+        let (h1, h0) = self.h;
+        let (h1r, h0r) = self.backwards;
+        let y0r = reversed(y0);
+        let y1r = reversed(y1);
+        // Three products for each half of the result (Karatsuba): the
+        // upper half of a product is the lower half of the product of the
+        // factors reversed, reversed.
+        let z0 = product(y0, h0);
+        let z1 = product(y1, h1);
+        let z2 = product(y0 ^ y1, h0 ^ h1) ^ z0 ^ z1;
+        let z0h = product(y0r, h0r);
+        let z1h = product(y1r, h1r);
+        let z2h = product(y0r ^ y1r, h0r ^ h1r) ^ z0h ^ z1h;
+        let z0h = reversed(z0h) >> 1;
+        let z1h = reversed(z1h) >> 1;
+        let z2h = reversed(z2h) >> 1;
+        let v0 = z0;
+        let v1 = z0h ^ z2;
+        let v2 = z1 ^ z2h;
+        let v3 = z1h;
+        // GCM numbers bits from the other end, which is one place off.
+        let v3 = v3 << 1 | v2 >> 63;
+        let v2 = v2 << 1 | v1 >> 63;
+        let v1 = v1 << 1 | v0 >> 63;
+        let v0 = v0 << 1;
+        // Modulo x^128 + x^7 + x^2 + x + 1.
+        let v2 = v2 ^ v0 ^ v0 >> 1 ^ v0 >> 2 ^ v0 >> 7;
+        let v1 = v1 ^ v0 << 63 ^ v0 << 62 ^ v0 << 57;
+        let v3 = v3 ^ v1 ^ v1 >> 1 ^ v1 >> 2 ^ v1 >> 7;
+        let v2 = v2 ^ v1 << 63 ^ v1 << 62 ^ v1 << 57;
+        (v3, v2)
+    }
+
+    /// Takes `data` into the sum in blocks of 16 bytes, the last filled
+    /// out with zeros.
+    fn absorb(&self, sum: (u64, u64), data: &[u8]) -> (u64, u64) {
+        let mut sum = sum;
+        let (whole, rest) = data.as_chunks::<16>();
+        let mut at = 0;
+        while at < whole.len() {
+            let (high, low) = words(&whole[at]);
+            sum = self.times((sum.0 ^ high, sum.1 ^ low));
+            at += 1;
+        }
+        if rest.len() > 0 {
+            let mut last = [0u8; 16];
+            last[..rest.len()].copy_from_slice(rest);
+            let (high, low) = words(&last);
+            sum = self.times((sum.0 ^ high, sum.1 ^ low));
+        }
+        sum
+    }
+
+    /// Four blocks of key stream, from the block numbered `first`.
+    fn stream(&self, nonce: &[u8; 12], first: u32) -> [u8; 64] {
+        let mut blocks = [0u8; 64];
+        let mut number = 0;
+        while number < 4 {
+            let at = 16 * number;
+            blocks[at..at + 12].copy_from_slice(nonce);
+            blocks[at + 12..at + 16].copy_from_slice(&first.wrapping_add(number as u32).to_be_bytes());
+            number += 1;
+        }
+        self.cipher.encrypt4(&mut blocks);
+        blocks
+    }
+
+    /// Encrypts or decrypts `data` where it is. `first` is the key stream
+    /// from block 1: that block hides the tag, and the data starts at
+    /// block 2.
+    fn apply(&self, nonce: &[u8; 12], first: &[u8; 64], data: &mut [u8]) {
+        let mut at = 0;
+        while at < data.len() && at < 48 {
+            data[at] ^= first[16 + at];
+            at += 1;
+        }
+        let mut number = 5u32;
+        while at < data.len() {
+            let blocks = self.stream(nonce, number);
+            let mut i = 0;
+            while i < 64 && at < data.len() {
+                data[at] ^= blocks[i];
+                at += 1;
+                i += 1;
+            }
+            number = number.wrapping_add(4);
+        }
+    }
+
+    fn tag(&self, first: &[u8; 64], aad: &[u8], ciphertext: &[u8]) -> [u8; TAG] {
+        let mut sum = self.absorb((0, 0), aad);
+        sum = self.absorb(sum, ciphertext);
+        sum = self.times((sum.0 ^ (aad.len() as u64).wrapping_mul(8), sum.1 ^ (ciphertext.len() as u64).wrapping_mul(8)));
+        let mut out = [0u8; TAG];
+        out[..8].copy_from_slice(&sum.0.to_be_bytes());
+        out[8..].copy_from_slice(&sum.1.to_be_bytes());
+        let mut i = 0;
+        while i < TAG {
+            out[i] ^= first[i];
+            i += 1;
+        }
+        out
+    }
+
+    /// Encrypts `data` where it is and returns the tag that goes after it.
+    pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; TAG] {
+        let first = self.stream(nonce, 1);
+        self.apply(nonce, &first, data);
+        self.tag(&first, aad, data)
+    }
+
+    /// Checks `given` and, only if it is right, decrypts `data` where it
+    /// is. The comparison looks at every byte whatever it finds.
+    pub fn open(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8], given: &[u8]) -> bool {
+        if given.len() != TAG {
+            return false;
+        }
+        let first = self.stream(nonce, 1);
+        let expected = self.tag(&first, aad, data);
+        let mut difference = 0u8;
+        let mut i = 0;
+        while i < TAG {
+            difference |= expected[i] ^ given[i];
+            i += 1;
+        }
+        if difference != 0 {
+            return false;
+        }
+        self.apply(nonce, &first, data);
+        true
+    }
+}

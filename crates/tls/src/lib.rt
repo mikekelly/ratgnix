@@ -8,8 +8,10 @@
 #![targets("x86_64-linux")]
 
 pub mod aead;
+pub mod aes;
 pub mod chacha20;
 pub mod ecdsa;
+pub mod gcm;
 pub mod hello;
 pub mod hmac;
 pub mod identity;

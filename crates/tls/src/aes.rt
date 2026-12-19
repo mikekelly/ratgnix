@@ -1,0 +1,350 @@
+//! AES-128 encryption (FIPS 197), four blocks at a time and with no table.
+//!
+//! QUIC protects its first packets with AES-128-GCM under keys that anyone
+//! can compute (RFC 9001 section 5.2), and that is all this is used for.
+//! It is written all the same as if its keys were secret: a lookup in a
+//! table of S-box values takes a time that depends on where it looks, so
+//! there is none. The bytes are kept as eight words, one for each bit of
+//! a byte, and the S-box is a fixed run of ANDs and XORs on those words
+//! (Boyar and Peralta's circuit of 113 gates), which every byte of four
+//! blocks goes through at once.
+//!
+//! A word has one bit for each byte of the four blocks: the byte in row r
+//! and column c of block b is at bit 16b + 4c + r. So a column is four
+//! bits side by side, and a row is every fourth bit.
+#![dialect(Rust)]
+
+/// Four blocks, or a round key four times over, a word to each bit of a
+/// byte, lowest first.
+pub type Planes = [u64; 8];
+
+/// The S-box, on every byte at once.
+fn sbox(q: &Planes) -> Planes {
+    let x0 = q[7];
+    let x1 = q[6];
+    let x2 = q[5];
+    let x3 = q[4];
+    let x4 = q[3];
+    let x5 = q[2];
+    let x6 = q[1];
+    let x7 = q[0];
+    // A linear layer, the inversion in the field, and a linear layer.
+    let y14 = x3 ^ x5;
+    let y13 = x0 ^ x6;
+    let y9 = x0 ^ x3;
+    let y8 = x0 ^ x5;
+    let t0 = x1 ^ x2;
+    let y1 = t0 ^ x7;
+    let y4 = y1 ^ x3;
+    let y12 = y13 ^ y14;
+    let y2 = y1 ^ x0;
+    let y5 = y1 ^ x6;
+    let y3 = y5 ^ y8;
+    let t1 = x4 ^ y12;
+    let y15 = t1 ^ x5;
+    let y20 = t1 ^ x1;
+    let y6 = y15 ^ x7;
+    let y10 = y15 ^ t0;
+    let y11 = y20 ^ y9;
+    let y7 = x7 ^ y11;
+    let y17 = y10 ^ y11;
+    let y19 = y10 ^ y8;
+    let y16 = t0 ^ y11;
+    let y21 = y13 ^ y16;
+    let y18 = x0 ^ y16;
+    let t2 = y12 & y15;
+    let t3 = y3 & y6;
+    let t4 = t3 ^ t2;
+    let t5 = y4 & x7;
+    let t6 = t5 ^ t2;
+    let t7 = y13 & y16;
+    let t8 = y5 & y1;
+    let t9 = t8 ^ t7;
+    let t10 = y2 & y7;
+    let t11 = t10 ^ t7;
+    let t12 = y9 & y11;
+    let t13 = y14 & y17;
+    let t14 = t13 ^ t12;
+    let t15 = y8 & y10;
+    let t16 = t15 ^ t12;
+    let t17 = t4 ^ t14;
+    let t18 = t6 ^ t16;
+    let t19 = t9 ^ t14;
+    let t20 = t11 ^ t16;
+    let t21 = t17 ^ y20;
+    let t22 = t18 ^ y19;
+    let t23 = t19 ^ y21;
+    let t24 = t20 ^ y18;
+    let t25 = t21 ^ t22;
+    let t26 = t21 & t23;
+    let t27 = t24 ^ t26;
+    let t28 = t25 & t27;
+    let t29 = t28 ^ t22;
+    let t30 = t23 ^ t24;
+    let t31 = t22 ^ t26;
+    let t32 = t31 & t30;
+    let t33 = t32 ^ t24;
+    let t34 = t23 ^ t33;
+    let t35 = t27 ^ t33;
+    let t36 = t24 & t35;
+    let t37 = t36 ^ t34;
+    let t38 = t27 ^ t36;
+    let t39 = t29 & t38;
+    let t40 = t25 ^ t39;
+    let t41 = t40 ^ t37;
+    let t42 = t29 ^ t33;
+    let t43 = t29 ^ t40;
+    let t44 = t33 ^ t37;
+    let t45 = t42 ^ t41;
+    let z0 = t44 & y15;
+    let z1 = t37 & y6;
+    let z2 = t33 & x7;
+    let z3 = t43 & y16;
+    let z4 = t40 & y1;
+    let z5 = t29 & y7;
+    let z6 = t42 & y11;
+    let z7 = t45 & y17;
+    let z8 = t41 & y10;
+    let z9 = t44 & y12;
+    let z10 = t37 & y3;
+    let z11 = t33 & y4;
+    let z12 = t43 & y13;
+    let z13 = t40 & y5;
+    let z14 = t29 & y2;
+    let z15 = t42 & y9;
+    let z16 = t45 & y14;
+    let z17 = t41 & y8;
+    let t46 = z15 ^ z16;
+    let t47 = z10 ^ z11;
+    let t48 = z5 ^ z13;
+    let t49 = z9 ^ z10;
+    let t50 = z2 ^ z12;
+    let t51 = z2 ^ z5;
+    let t52 = z7 ^ z8;
+    let t53 = z0 ^ z3;
+    let t54 = z6 ^ z7;
+    let t55 = z16 ^ z17;
+    let t56 = z12 ^ t48;
+    let t57 = t50 ^ t53;
+    let t58 = z4 ^ t46;
+    let t59 = z3 ^ t54;
+    let t60 = t46 ^ t57;
+    let t61 = z14 ^ t57;
+    let t62 = t52 ^ t58;
+    let t63 = t49 ^ t58;
+    let t64 = z4 ^ t59;
+    let t65 = t61 ^ t62;
+    let t66 = z1 ^ t63;
+    let s0 = t59 ^ t63;
+    let s6 = t56 ^ !t62;
+    let s7 = t48 ^ !t60;
+    let t67 = t64 ^ t65;
+    let s3 = t53 ^ t66;
+    let s4 = t51 ^ t66;
+    let s5 = t47 ^ t65;
+    let s1 = t64 ^ !s3;
+    let s2 = t55 ^ !t67;
+    [s7, s6, s5, s4, s3, s2, s1, s0]
+}
+
+/// Exchanges the bits of `a` above those of `low` with the bits of `b` in
+/// `low`.
+fn swap(a: u64, b: u64, low: u64, shift: u32) -> (u64, u64) {
+    let high = low << shift;
+    ((a & low) | ((b & low) << shift), ((a & high) >> shift) | (b & high))
+}
+
+/// Eight words of eight bytes turned about, so that word k has bit k of
+/// every byte: the byte that was byte m of word i is at bit 8m + i. Done
+/// twice, it undoes itself.
+fn turn(q: &mut Planes) {
+    let mut i = 0;
+    while i < 8 {
+        let (a, b) = swap(q[i], q[i + 1], 0x5555555555555555, 1);
+        q[i] = a;
+        q[i + 1] = b;
+        i += 2;
+    }
+    i = 0;
+    while i < 8 {
+        let (a, b) = swap(q[i], q[i + 2], 0x3333333333333333, 2);
+        q[i] = a;
+        q[i + 2] = b;
+        // 0, 1, 4, 5.
+        i += if i & 1 == 0 { 1 } else { 3 };
+    }
+    i = 0;
+    while i < 4 {
+        let (a, b) = swap(q[i], q[i + 4], 0x0f0f0f0f0f0f0f0f, 4);
+        q[i] = a;
+        q[i + 4] = b;
+        i += 1;
+    }
+}
+
+/// Where byte m of word i comes from, so that `turn` leaves each byte of
+/// the four blocks at its bit.
+fn place(i: usize, m: usize) -> usize {
+    16 * (m >> 1) + 4 * (2 * (m & 1) + (i >> 2)) + (i & 3)
+}
+
+fn load(blocks: &[u8; 64]) -> Planes {
+    let mut q = [0u64; 8];
+    let mut i = 0;
+    while i < 8 {
+        let mut word = 0u64;
+        let mut m = 0;
+        while m < 8 {
+            word |= (blocks[place(i, m)] as u64) << (8 * m as u32);
+            m += 1;
+        }
+        q[i] = word;
+        i += 1;
+    }
+    turn(&mut q);
+    q
+}
+
+fn store(planes: &Planes, blocks: &mut [u8; 64]) {
+    let mut q = *planes;
+    turn(&mut q);
+    let mut i = 0;
+    while i < 8 {
+        let mut m = 0;
+        while m < 8 {
+            blocks[place(i, m)] = (q[i] >> (8 * m as u32)) as u8;
+            m += 1;
+        }
+        i += 1;
+    }
+}
+
+/// Row r moves r columns down, which is 4r bits, around within its block.
+fn shift_rows(x: u64) -> u64 {
+    (x & 0x1111111111111111)
+        | (x & 0x2220222022202220) >> 4
+        | (x & 0x0002000200020002) << 12
+        | (x & 0x4400440044004400) >> 8
+        | (x & 0x0044004400440044) << 8
+        | (x & 0x8000800080008000) >> 12
+        | (x & 0x0888088808880888) << 4
+}
+
+/// Each column with its rows moved up by one, by two and by three: row r
+/// takes what was in row r + 1, and so on, around within the column.
+fn up1(x: u64) -> u64 {
+    (x >> 1 & 0x7777777777777777) | (x << 3 & 0x8888888888888888)
+}
+
+fn up2(x: u64) -> u64 {
+    (x >> 2 & 0x3333333333333333) | (x << 2 & 0xcccccccccccccccc)
+}
+
+fn up3(x: u64) -> u64 {
+    (x >> 3 & 0x1111111111111111) | (x << 1 & 0xeeeeeeeeeeeeeeee)
+}
+
+/// Each byte becomes twice the sum of itself and the byte below it, plus
+/// the three bytes below it. Doubling moves every bit up one word, and
+/// what leaves the top comes back as x^4 + x^3 + x + 1.
+fn mix_columns(q: &Planes) -> Planes {
+    let mut out = [0u64; 8];
+    let top = q[7] ^ up1(q[7]);
+    let mut p = 0;
+    while p < 8 {
+        let mut doubled = 0u64;
+        if p > 0 {
+            doubled = q[p - 1] ^ up1(q[p - 1]);
+        }
+        if p == 0 || p == 1 || p == 3 || p == 4 {
+            doubled ^= top;
+        }
+        out[p] = doubled ^ up1(q[p]) ^ up2(q[p]) ^ up3(q[p]);
+        p += 1;
+    }
+    out
+}
+
+/// A key, expanded.
+pub struct Aes128 {
+    keys: [Planes; 11],
+}
+
+impl Aes128 {
+    pub fn new(key: &[u8; 16]) -> Aes128 {
+        let mut keys = [[0u64; 8]; 11];
+        let mut round = [0u8; 16];
+        round.copy_from_slice(key);
+        let mut constant = 1u8;
+        let mut number = 0;
+        loop {
+            let mut four = [0u8; 64];
+            let mut at = 0;
+            while at < 64 {
+                four[at] = round[at & 15];
+                at += 1;
+            }
+            keys[number] = load(&four);
+            number += 1;
+            if number == 11 {
+                break;
+            }
+            // The last word, turned by a byte and through the S-box.
+            let mut last = [0u8; 64];
+            last[0] = round[13];
+            last[1] = round[14];
+            last[2] = round[15];
+            last[3] = round[12];
+            let through = sbox(&load(&last));
+            store(&through, &mut last);
+            last[0] ^= constant;
+            constant = (constant << 1) ^ (0x1b & 0u8.wrapping_sub(constant >> 7));
+            let mut i = 0;
+            while i < 16 {
+                let before = if i < 4 { last[i] } else { round[i - 4] };
+                round[i] ^= before;
+                i += 1;
+            }
+        }
+        Aes128 { keys }
+    }
+
+    /// Encrypts four blocks where they are.
+    pub fn encrypt4(&self, blocks: &mut [u8; 64]) {
+        let mut q = load(blocks);
+        let mut p = 0;
+        while p < 8 {
+            q[p] ^= self.keys[0][p];
+            p += 1;
+        }
+        let mut round = 1;
+        while round < 11 {
+            q = sbox(&q);
+            p = 0;
+            while p < 8 {
+                q[p] = shift_rows(q[p]);
+                p += 1;
+            }
+            if round < 10 {
+                q = mix_columns(&q);
+            }
+            p = 0;
+            while p < 8 {
+                q[p] ^= self.keys[round][p];
+                p += 1;
+            }
+            round += 1;
+        }
+        store(&q, blocks);
+    }
+
+    /// Encrypts one block.
+    pub fn encrypt(&self, block: &[u8; 16]) -> [u8; 16] {
+        let mut four = [0u8; 64];
+        four[..16].copy_from_slice(block);
+        self.encrypt4(&mut four);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&four[..16]);
+        out
+    }
+}

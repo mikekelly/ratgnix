@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 
+import rfc9001
 import tlslib
 from harness import TLSCHECK
 
@@ -206,9 +207,11 @@ class ChaCha20Poly1305(unittest.TestCase):
             data = bytes(i * 7 & 255 for i in range(size))
             mixed = tlslib.chacha20(key, 1, nonce, data)
             sealed = tlslib.seal(key, nonce, header, data)
+            closed = tlslib.gcm_seal(key[:16], nonce, header, data)
             for what, expected in (("chacha20", mixed[-1]), ("poly1305", tlslib.poly1305(key, data)[0] ^ data[-1]),
                                    ("seal", sealed[-16] ^ sealed[-17]), ("open", data[-1]),
-                                   ("sha256", hashlib.sha256(data).digest()[0] ^ data[-1])):
+                                   ("sha256", hashlib.sha256(data).digest()[0] ^ data[-1]),
+                                   ("gcm-seal", closed[-16] ^ closed[-17])):
                 with self.subTest(what=what, size=size):
                     done = timed(what, str(size), "1")
                     self.assertEqual((done.returncode, done.stdout), (0, b"%d\n" % expected))
@@ -292,6 +295,120 @@ class ChaCha20Poly1305(unittest.TestCase):
         for tag in (b"", bytes(sealed[-16:-1]), bytes(sealed[-16:]) + b"\x00"):
             attempts.append(pack(key, nonce, aad, bytes(sealed[:-16]), tag))
         self.assertEqual(run("open", b"".join(attempts)), ["refused"] * len(attempts))
+
+
+class Aes128Gcm(unittest.TestCase):
+    def test_the_cipher_of_fips_197(self):
+        # Appendix C.1 and appendix B.
+        self.assertEqual(one("aes", h("000102030405060708090a0b0c0d0e0f"), h("00112233445566778899aabbccddeeff")),
+                         "69c4e0d86a7b0430d8cdb78070b4c55a")
+        self.assertEqual(one("aes", h("2b7e151628aed2a6abf7158809cf4f3c"), h("3243f6a8885a308d313198a2e0370734")),
+                         "3925841d02dc09fbdc118597196a0b32")
+        self.assertEqual(one("aes", bytes(16), bytes(15)), "refused")
+        self.assertEqual(one("aes", bytes(15), bytes(16)), "refused")
+
+    def test_every_byte_in_every_place_of_a_block(self):
+        # The S-box works on all the bytes of four blocks at once, each at
+        # a bit of its own. With a key of zeros, the first round sees the
+        # block as it is given: every value in every one of 64 places.
+        rng = random.Random(30)
+        blocks = b"".join(bytes((value + place) % 256 for place in range(64)) for value in range(256))
+        for key in (bytes(16), b"\xff" * 16, rng.randbytes(16)):
+            expected = b"".join(tlslib.aes128_encrypt(key, blocks[at:at + 16]) for at in range(0, len(blocks), 16))
+            self.assertEqual(one("aes", key, blocks), expected.hex())
+
+    def test_the_cipher_alone_and_in_fours(self):
+        rng = random.Random(31)
+        cases = [(rng.randbytes(16), rng.randbytes(16 * count)) for count in (1, 2, 3, 4, 5, 7, 8, 9, 13) for _ in range(6)]
+        data = b"".join(pack(key, blocks) for key, blocks in cases)
+        expected = [b"".join(tlslib.aes128_encrypt(key, blocks[at:at + 16]) for at in range(0, len(blocks), 16)).hex()
+                    for key, blocks in cases]
+        self.assertEqual(run("aes", data), expected)
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+    def test_the_cipher_as_openssl_has_it(self):
+        rng = random.Random(32)
+        for _ in range(6):
+            key, blocks = rng.randbytes(16), rng.randbytes(16 * 40)
+            theirs = subprocess.run(["openssl", "enc", "-aes-128-ecb", "-nopad", "-K", key.hex()], input=blocks, capture_output=True)
+            self.assertEqual(theirs.returncode, 0, theirs.stderr)
+            self.assertEqual(one("aes", key, blocks), theirs.stdout.hex())
+
+    def test_the_cases_of_the_gcm_specification(self):
+        # McGrew and Viega, appendix B, test cases 1 to 4.
+        key, nonce = h("feffe9928665731c6d6a8f9467308308"), h("cafebabefacedbaddecaf888")
+        text = h("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+                 "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255")
+        sealed = h("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e"
+                   "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985")
+        cases = [
+            (bytes(16), bytes(12), b"", b"", "58e2fccefa7e3061367f1d57a4e7455a"),
+            (bytes(16), bytes(12), b"", bytes(16), "0388dace60b6a392f328c2b971b2fe78" "ab6e47d42cec13bdf53a67b21257bddf"),
+            (key, nonce, b"", text, sealed.hex() + "4d5c2af327cd64a62cf35abd2ba6fab4"),
+            (key, nonce, h("feedfacedeadbeeffeedfacedeadbeefabaddad2"), text[:60], sealed[:60].hex() + "5bc94fbc3221a5db94fae95ae7121a47"),
+        ]
+        self.assertEqual(run("gcm-seal", b"".join(pack(*case[:4]) for case in cases)), [case[4] for case in cases])
+        back = b"".join(pack(key, nonce, aad, bytes.fromhex(out)[:-16], bytes.fromhex(out)[-16:]) for key, nonce, aad, _, out in cases)
+        self.assertEqual(run("gcm-open", back), [case[3].hex() for case in cases])
+
+    def test_the_initial_packets_of_rfc_9001(self):
+        # Appendix A.2 and A.3: the payloads as protected, and the masks
+        # that hide the headers.
+        def nonce(iv, number):
+            return bytes(a ^ b for a, b in zip(iv, number.to_bytes(12, "big")))
+
+        self.assertEqual(one("gcm-seal", rfc9001.CLIENT_KEY, nonce(rfc9001.CLIENT_IV, 2), rfc9001.CLIENT_HEADER, rfc9001.CLIENT_PAYLOAD),
+                         rfc9001.CLIENT_PACKET[len(rfc9001.CLIENT_HEADER):].hex())
+        self.assertEqual(one("gcm-seal", rfc9001.SERVER_KEY, nonce(rfc9001.SERVER_IV, 1), rfc9001.SERVER_HEADER, rfc9001.SERVER_PAYLOAD),
+                         rfc9001.SERVER_PACKET[len(rfc9001.SERVER_HEADER):].hex())
+        self.assertEqual(one("aes", rfc9001.CLIENT_HP, rfc9001.CLIENT_SAMPLE)[:10], rfc9001.CLIENT_MASK.hex())
+        self.assertEqual(one("aes", rfc9001.SERVER_HP, rfc9001.SERVER_SAMPLE)[:10], rfc9001.SERVER_MASK.hex())
+        # A.4: a Retry's tag is that of an empty text under a key and a
+        # nonce that the RFC fixes, over the client's connection ID and
+        # the packet (section 5.8).
+        pseudo = bytes([len(rfc9001.DESTINATION)]) + rfc9001.DESTINATION + rfc9001.RETRY[:-16]
+        self.assertEqual(one("gcm-seal", h("be0c690b9f66575a1d766b54e368c84e"), h("461599d35d632bf2239825bb"), pseudo, b""),
+                         rfc9001.RETRY[-16:].hex())
+
+    def test_sealed_text_of_every_length_opens_elsewhere_and_here(self):
+        rng = random.Random(33)
+        cases = [(rng.randbytes(16), rng.randbytes(12), rng.randbytes(aad), rng.randbytes(length))
+                 for aad in (0, 1, 15, 16, 17, 33)
+                 for length in (0, 1, 15, 16, 17, 47, 48, 49, 63, 64, 65, 111, 112, 113, 127, 128, 1200)]
+        sealed = run("gcm-seal", b"".join(pack(*case) for case in cases))
+        self.assertEqual(sealed, [tlslib.gcm_seal(*case).hex() for case in cases])
+        back = b"".join(pack(key, nonce, aad, bytes.fromhex(text)[:-16], bytes.fromhex(text)[-16:])
+                        for (key, nonce, aad, _), text in zip(cases, sealed))
+        self.assertEqual(run("gcm-open", back), [case[3].hex() for case in cases])
+
+    def test_the_authenticator_at_its_extremes(self):
+        # Keys and nonces chosen blind give ordinary authenticator keys.
+        # These texts are all ones, all zeros and single bits, so that the
+        # sums the products are made of are as full and as empty as they
+        # get, for any key.
+        rng = random.Random(34)
+        texts = [b"\xff" * 64, bytes(64), b"\x80" + bytes(63), bytes(63) + b"\x01", b"\xff" * 16 + bytes(16) + b"\xff" * 17]
+        cases = [(rng.randbytes(16), rng.randbytes(12), aad, text) for text in texts for aad in (b"", b"\xff" * 16, bytes(20))
+                 for _ in range(4)]
+        self.assertEqual(run("gcm-seal", b"".join(pack(*case) for case in cases)), [tlslib.gcm_seal(*case).hex() for case in cases])
+
+    def test_nothing_altered_opens_and_nothing_is_decrypted_on_refusal(self):
+        rng = random.Random(35)
+        key, nonce, aad, text = rng.randbytes(16), rng.randbytes(12), rng.randbytes(13), rng.randbytes(70)
+        sealed = bytearray(tlslib.gcm_seal(key, nonce, aad, text))
+        attempts = []
+        for bit in range(len(sealed) * 8):
+            changed = bytearray(sealed)
+            changed[bit // 8] ^= 1 << (bit % 8)
+            attempts.append(pack(key, nonce, aad, bytes(changed[:-16]), bytes(changed[-16:])))
+        for other in (bytes(13), aad[:-1], aad + b"\x00", b""):
+            attempts.append(pack(key, nonce, other, bytes(sealed[:-16]), bytes(sealed[-16:])))
+        for tag in (b"", bytes(sealed[-16:-1]), bytes(sealed[-16:]) + b"\x00"):
+            attempts.append(pack(key, nonce, aad, bytes(sealed[:-16]), tag))
+        attempts.append(pack(key, bytes(11), aad, bytes(sealed[:-16]), bytes(sealed[-16:])))
+        attempts.append(pack(key + b"\x00", nonce, aad, bytes(sealed[:-16]), bytes(sealed[-16:])))
+        self.assertEqual(set(run("gcm-open", b"".join(attempts))), {"refused"})
+        self.assertEqual(one("gcm-open", key, nonce, aad, bytes(sealed[:-16]), bytes(sealed[-16:])), text.hex())
 
 
 class X25519(unittest.TestCase):

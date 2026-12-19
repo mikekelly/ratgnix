@@ -115,6 +115,108 @@ def open_(key, nonce, aad, sealed):
     return chacha20(key, 1, nonce, ciphertext)
 
 
+def _xtime(a):
+    return (a << 1 ^ 0x1b) & 0xff if a & 0x80 else a << 1
+
+
+def _aes_sbox():
+    """FIPS 197 section 5.1.1: the inverse in the field, from the powers
+    of 3, and then the affine map."""
+    powers, value = [], 1
+    for _ in range(255):
+        powers.append(value)
+        value ^= _xtime(value)
+    box = []
+    for x in range(256):
+        inverse = powers[-powers.index(x) % 255] if x else 0
+        out = 0x63
+        for turn in (0, 4, 5, 6, 7):
+            out ^= (inverse >> turn | inverse << 8 - turn) & 0xff
+        box.append(out)
+    return box
+
+
+AES_SBOX = _aes_sbox()
+
+
+def aes128_keys(key):
+    """FIPS 197 section 5.2: the eleven round keys."""
+    words, constant = [list(key[at:at + 4]) for at in range(0, 16, 4)], 1
+    for number in range(4, 44):
+        word = list(words[-1])
+        if number % 4 == 0:
+            word = [AES_SBOX[byte] for byte in word[1:] + word[:1]]
+            word[0] ^= constant
+            constant = _xtime(constant)
+        words.append([a ^ b for a, b in zip(words[-4], word)])
+    return [sum(words[4 * round:4 * round + 4], []) for round in range(11)]
+
+
+def aes128_encrypt(key, block, keys=None):
+    """FIPS 197 section 5.1, on one block."""
+    keys = keys or aes128_keys(key)
+    state = [a ^ b for a, b in zip(block, keys[0])]
+    for round in range(1, 11):
+        state = [AES_SBOX[byte] for byte in state]
+        state = [state[(at + 4 * (at % 4)) % 16] for at in range(16)]
+        if round < 10:
+            mixed = []
+            for column in range(0, 16, 4):
+                a = state[column:column + 4]
+                for row in range(4):
+                    mixed.append(_xtime(a[row] ^ a[(row + 1) % 4]) ^ a[(row + 1) % 4] ^ a[(row + 2) % 4] ^ a[(row + 3) % 4])
+            state = mixed
+        state = [a ^ b for a, b in zip(state, keys[round])]
+    return bytes(state)
+
+
+def _ghash(h, aad, ciphertext):
+    """NIST SP 800-38D sections 6.3 and 6.4, on blocks as integers whose
+    first bit is the highest."""
+    def times(x, y):
+        z = 0
+        for bit in range(127, -1, -1):
+            if x >> bit & 1:
+                z ^= y
+            y = y >> 1 ^ 0xe1 << 120 if y & 1 else y >> 1
+        return z
+
+    data = aad + bytes(-len(aad) % 16) + ciphertext + bytes(-len(ciphertext) % 16)
+    data += struct.pack(">QQ", 8 * len(aad), 8 * len(ciphertext))
+    total = 0
+    for at in range(0, len(data), 16):
+        total = times(total ^ int.from_bytes(data[at:at + 16], "big"), h)
+    return total
+
+
+def _gcm(key, nonce, aad, data, sealing):
+    assert len(key) == 16 and len(nonce) == 12
+    keys = aes128_keys(key)
+    out = bytearray()
+    for at in range(0, len(data), 16):
+        stream = aes128_encrypt(key, nonce + struct.pack(">I", at // 16 + 2), keys)
+        out += bytes(a ^ b for a, b in zip(data[at:at + 16], stream))
+    h = int.from_bytes(aes128_encrypt(key, bytes(16), keys), "big")
+    mask = int.from_bytes(aes128_encrypt(key, nonce + b"\0\0\0\1", keys), "big")
+    tag = _ghash(h, aad, bytes(out) if sealing else data) ^ mask
+    return bytes(out), tag.to_bytes(16, "big")
+
+
+def gcm_seal(key, nonce, aad, plaintext):
+    """AEAD_AES_128_GCM (RFC 5116 section 5.1): the ciphertext and then
+    its tag."""
+    ciphertext, tag = _gcm(key, nonce, aad, plaintext, True)
+    return ciphertext + tag
+
+
+def gcm_open(key, nonce, aad, sealed):
+    """The plaintext, or None if the tag is wrong."""
+    if len(sealed) < 16:
+        return None
+    plaintext, tag = _gcm(key, nonce, aad, sealed[:-16], False)
+    return plaintext if hmac.compare_digest(tag, sealed[-16:]) else None
+
+
 def hkdf_extract(salt, ikm):
     return hmac.new(salt, ikm, hashlib.sha256).digest()
 
