@@ -58,6 +58,7 @@ struct Deadlines {
 }
 
 impl Deadlines {
+    #[total]
     fn new() -> Deadlines {
         Deadlines { connect: NEVER, client_body: NEVER, client_send: NEVER, backend_read: NEVER, backend_send: NEVER }
     }
@@ -65,7 +66,14 @@ impl Deadlines {
 
 /// Pause while the other socket applies backpressure. A wakeup, parsing,
 /// copying or IO on the opposite direction does not extend an armed timer.
-fn gap(old: u64, now: u64, timeout: u64, wanted: bool, moved: bool) -> u64 {
+#[total]
+fn gap(old: u64, now: u64, timeout: u64, wanted: bool, moved: bool) -> u64
+    ensures {
+        result ≡ cond wanted
+          (cond (moved || eqb old (2 ^ 64 - 1)) (min (now + timeout) (2 ^ 64 - 1)) old)
+          (2 ^ 64 - 1)
+    }
+{
     if !wanted {
         NEVER
     } else if moved || old == NEVER {
@@ -73,6 +81,27 @@ fn gap(old: u64, now: u64, timeout: u64, wanted: bool, moved: bool) -> u64 {
     } else {
         old
     }
+}
+
+/// An initial attempt is always allowed. Every subsequent attempt spends
+/// one place in both the configured budget and the set of untried peers.
+#[total]
+fn can_attempt(enabled: bool, tries: u32, attempts: u32, peers: usize) -> bool
+    ensures {
+        result ≡ (ltb attempts peers &&
+          (eqb attempts 0 || (enabled && (eqb tries 0 || ltb attempts tries))))
+    }
+{
+    (attempts as usize) < peers && (attempts == 0 || (enabled && (tries == 0 || attempts < tries)))
+}
+
+/// A request with a body cannot be replayed after even the first byte of
+/// its head went out. The caller classifies the method and body together.
+#[total]
+fn can_replay(retained: bool, sent: u64, idempotent_empty: bool) -> bool
+    ensures { result ≡ (retained && (eqb sent 0 || idempotent_empty)) }
+{
+    retained && (sent == 0 || idempotent_empty)
 }
 
 const LISTENER_TOKEN: u64 = 1 << 63;
@@ -1157,15 +1186,8 @@ impl Worker {
         let location_index = self.conns[c].location as usize;
         let server_index = self.conns[c].server as usize;
         let location = &shared.config.servers[server_index].locations[location_index];
-        let limit = if !location.next_upstream {
-            1
-        } else if location.tries == 0 {
-            group.backends.len() as u32
-        } else {
-            location.tries
-        };
         loop {
-            if self.conns[c].attempts >= limit {
+            if !can_attempt(location.next_upstream, location.tries, self.conns[c].attempts, group.backends.len()) {
                 let status = if self.conns[c].timed_out { 504 } else { 502 };
                 self.fail_exchange(shared, c, status);
                 return;
@@ -1399,7 +1421,7 @@ impl Worker {
             self.fail_exchange(shared, c, if timed_out { 504 } else { 502 });
             return;
         }
-        if conn.retained && (sent == 0 || conn.idempotent) {
+        if can_replay(conn.retained, sent, conn.idempotent) {
             self.connect(shared, c);
             if self.conns[c].kind == CLIENT && self.conns[c].state == EXCHANGE {
                 self.enqueue(c);

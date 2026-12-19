@@ -12,18 +12,21 @@ pub const MAX_BACKENDS: usize = 64;
 /// to its running total, take the largest, and charge it the sum. With every
 /// backend eligible, each is chosen exactly `weight` times in any window of
 /// sum-of-weights choices.
-pub fn round_robin(weights: &[u32], eligible: u64, current: &mut [i64]) -> Option<usize> {
+#[total]
+pub fn round_robin(weights: &[u32], eligible: u64, current: &mut [i64]) -> Option<usize>
+    ensures { (k : ℕ) → result ≡ Some k → k < length weights.now × k < 64 }
+{
     if weights.len() > MAX_BACKENDS || current.len() < weights.len() {
         return None;
     }
     let mut best: Option<usize> = None;
-    let mut total = 0i64;
+    let mut total = 0u64;
     let mut i = 0;
     while i < weights.len() && i < MAX_BACKENDS {
         if eligible & (1u64 << i) != 0 {
             let weight = weights[i] as i64;
             current[i] = current[i].saturating_add(weight);
-            total += weight;
+            total += weights[i] as u64;
             best = match best {
                 Some(b) if current[b] >= current[i] => Some(b),
                 _ => Some(i),
@@ -32,13 +35,15 @@ pub fn round_robin(weights: &[u32], eligible: u64, current: &mut [i64]) -> Optio
         i += 1;
     }
     if let Some(b) = best {
-        current[b] = current[b].saturating_sub(total);
+        // At most 64 u32 weights fit in a signed 64-bit accumulator.
+        current[b] = current[b].saturating_sub(total as i64);
     }
     best
 }
 
 /// The eligible backends with the fewest exchanges in flight per unit of
 /// weight, as a mask. Counts are compared by cross-multiplying.
+#[total]
 pub fn least_loaded(weights: &[u32], eligible: u64, active: &[u32]) -> u64 {
     if weights.len() > MAX_BACKENDS || active.len() < weights.len() {
         return 0;

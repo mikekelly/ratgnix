@@ -11,6 +11,7 @@ pub const ECONNABORTED: isize = -103;
 
 /// Whether an errno from making or connecting a socket means this process
 /// or host is short of descriptors, memory or ports.
+#[total]
 pub fn is_local_shortage(errno: isize) -> bool {
     // ENOMEM, ENFILE, EMFILE, EADDRNOTAVAIL, ENOBUFS
     errno == -12 || errno == -23 || errno == -24 || errno == -99 || errno == -105
