@@ -1,0 +1,114 @@
+//! ECDSA signatures over P-256 with SHA-256 (FIPS 186-4 section 6), with
+//! the nonce derived from the key and the message as RFC 6979 section 3.2
+//! describes, so that signing needs no random numbers and a signature can
+//! be checked against a published one.
+#![dialect(Rust)]
+
+use crate::hmac::Hmac;
+use crate::p256::{self, Limbs, Table, ORDER};
+
+/// The longest signature: a sequence of two integers of 33 bytes.
+pub const LONGEST: usize = 72;
+
+pub struct Key {
+    private: Limbs,
+    /// The public point as certificates hold it: 4, then x, then y.
+    pub public: [u8; 65],
+}
+
+impl Key {
+    /// None unless the number is one a key can be: from 1 to the order
+    /// less 1.
+    pub fn new(table: &Table, private: &[u8; 32]) -> Option<Key> {
+        let number = p256::from_bytes(private);
+        if p256::is_zero(&number) == 1 || ORDER.holds(&number) == 0 {
+            return None;
+        }
+        let (x, y) = table.multiply(&number)?;
+        let mut public = [0u8; 65];
+        public[0] = 4;
+        public[1..33].copy_from_slice(&p256::to_bytes(&x));
+        public[33..65].copy_from_slice(&p256::to_bytes(&y));
+        Some(Key { private: number, public })
+    }
+}
+
+fn keyed(key: &[u8; 32], v: &[u8; 32], more: Option<(u8, &[u8; 32], &[u8; 32])>) -> [u8; 32] {
+    let mut state = Hmac::new(key);
+    state.update(v);
+    if let Some((tag, private, digest)) = more {
+        state.update(&[tag]);
+        state.update(private);
+        state.update(digest);
+    }
+    state.finish()
+}
+
+/// Appends a DER INTEGER and returns where it ends.
+fn integer(out: &mut [u8; LONGEST], at: usize, value: &[u8; 32]) -> usize {
+    let mut skip = 0;
+    while skip < 31 && value[skip] == 0 {
+        skip += 1;
+    }
+    let pad = if value[skip] & 0x80 != 0 { 1 } else { 0 };
+    let length = 32 - skip + pad;
+    out[at] = 2;
+    out[at + 1] = length as u8;
+    out[at + 2] = 0;
+    out[at + 2 + pad..at + 2 + length].copy_from_slice(&value[skip..]);
+    at + 2 + length
+}
+
+/// Signs a SHA-256 digest. Writes the signature as certificates and TLS
+/// carry it, a DER sequence of r and s, and returns its length. Zero if
+/// no nonce could be found, which no input is known to cause.
+pub fn sign(table: &Table, key: &Key, digest: &[u8; 32], out: &mut [u8; LONGEST]) -> usize {
+    let z = ORDER.reduce(&p256::from_bytes(digest));
+    let private = p256::to_bytes(&key.private);
+    let reduced = p256::to_bytes(&z);
+    let mut v = [1u8; 32];
+    let mut k = [0u8; 32];
+    k = keyed(&k, &v, Some((0, &private, &reduced)));
+    v = keyed(&k, &v, None);
+    k = keyed(&k, &v, Some((1, &private, &reduced)));
+    v = keyed(&k, &v, None);
+    let mut tries = 0;
+    while tries < 64 {
+        tries += 1;
+        v = keyed(&k, &v, None);
+        let nonce = p256::from_bytes(&v);
+        // For the next candidate, should this one not do.
+        let mut state = Hmac::new(&k);
+        state.update(&v);
+        state.update(&[0]);
+        k = state.finish();
+        v = keyed(&k, &v, None);
+        if p256::is_zero(&nonce) == 1 || ORDER.holds(&nonce) == 0 {
+            continue;
+        }
+        let x = match table.multiply(&nonce) {
+            Some((x, _)) => x,
+            None => continue,
+        };
+        let r = ORDER.reduce(&x);
+        if p256::is_zero(&r) == 1 {
+            continue;
+        }
+        // s = (z + r * private) / nonce, worked in Montgomery form.
+        let product = ORDER.mul(&ORDER.enter(&r), &ORDER.enter(&key.private));
+        let total = ORDER.add(&ORDER.enter(&z), &product);
+        let inverse = ORDER.invert(&ORDER.enter(&nonce));
+        let s = ORDER.leave(&ORDER.mul(&inverse, &total));
+        if p256::is_zero(&s) == 1 {
+            continue;
+        }
+        let mut body = [0u8; LONGEST];
+        let middle = integer(&mut body, 2, &p256::to_bytes(&r));
+        let end = integer(&mut body, middle, &p256::to_bytes(&s));
+        body[0] = 0x30;
+        body[1] = (end - 2) as u8;
+        *out = body;
+        return end;
+    }
+    0
+}

@@ -134,3 +134,96 @@ def expand_label(secret, label, context, length):
     full = b"tls13 " + label
     info = struct.pack(">H", length) + bytes([len(full)]) + full + bytes([len(context)]) + context
     return hkdf_expand(secret, info, length)
+
+
+# P-256 (FIPS 186-4 D.1.2.3), the textbook way.
+P256 = 2 ** 256 - 2 ** 224 + 2 ** 192 + 2 ** 96 - 1
+N256 = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+B256 = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
+G256 = (0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
+        0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5)
+
+
+def p256_add(p, q):
+    """The sum of two points, each a pair of coordinates or None for the
+    point at infinity."""
+    if p is None:
+        return q
+    if q is None:
+        return p
+    (x1, y1), (x2, y2) = p, q
+    if x1 == x2 and (y1 + y2) % P256 == 0:
+        return None
+    if p == q:
+        slope = (3 * x1 * x1 - 3) * pow(2 * y1, -1, P256) % P256
+    else:
+        slope = (y2 - y1) * pow(x2 - x1, -1, P256) % P256
+    x3 = (slope * slope - x1 - x2) % P256
+    return x3, (slope * (x1 - x3) - y1) % P256
+
+
+def p256_multiply(k, point=G256):
+    result = None
+    while k:
+        if k & 1:
+            result = p256_add(result, point)
+        point = p256_add(point, point)
+        k >>= 1
+    return result
+
+
+def ecdsa_verify(public, digest, r, s):
+    """FIPS 186-4 section 6.4.2, for a SHA-256 digest."""
+    if not (0 < r < N256 and 0 < s < N256):
+        return False
+    z = int.from_bytes(digest, "big")
+    w = pow(s, -1, N256)
+    point = p256_add(p256_multiply(z * w % N256), p256_multiply(r * w % N256, public))
+    return point is not None and point[0] % N256 == r
+
+
+def rfc6979(private, digest):
+    """The nonce of RFC 6979 section 3.2 for P-256 and SHA-256."""
+    x = private.to_bytes(32, "big")
+    h1 = (int.from_bytes(digest, "big") % N256).to_bytes(32, "big")
+    v, k = b"\x01" * 32, b"\x00" * 32
+    k = hmac.new(k, v + b"\x00" + x + h1, hashlib.sha256).digest()
+    v = hmac.new(k, v, hashlib.sha256).digest()
+    k = hmac.new(k, v + b"\x01" + x + h1, hashlib.sha256).digest()
+    v = hmac.new(k, v, hashlib.sha256).digest()
+    while True:
+        v = hmac.new(k, v, hashlib.sha256).digest()
+        nonce = int.from_bytes(v, "big")
+        if 0 < nonce < N256:
+            return nonce
+        k = hmac.new(k, v + b"\x00", hashlib.sha256).digest()
+        v = hmac.new(k, v, hashlib.sha256).digest()
+
+
+def ecdsa_sign(private, digest):
+    nonce = rfc6979(private, digest)
+    r = p256_multiply(nonce)[0] % N256
+    s = pow(nonce, -1, N256) * (int.from_bytes(digest, "big") + r * private) % N256
+    return r, s
+
+
+def der_signature(data):
+    """The two integers of an ECDSA-Sig-Value, or None unless the encoding
+    is the one and only DER encoding."""
+    def integer(at):
+        if at + 2 > len(data) or data[at] != 2 or not 0 < data[at + 1] < 0x80:
+            return None, at
+        end = at + 2 + data[at + 1]
+        body = data[at + 2:end]
+        if end > len(data) or body[0] & 0x80 or (len(body) > 1 and body[0] == 0 and not body[1] & 0x80):
+            return None, at
+        return int.from_bytes(body, "big"), end
+    if len(data) < 2 or data[0] != 0x30 or data[1] >= 0x80 or data[1] != len(data) - 2:
+        return None
+    r, at = integer(2)
+    if r is None:
+        return None
+    s, at = integer(at)
+    if s is None or at != len(data):
+        return None
+    return r, s

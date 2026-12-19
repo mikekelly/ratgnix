@@ -9,7 +9,9 @@
 
 pub mod aead;
 pub mod chacha20;
+pub mod ecdsa;
 pub mod hmac;
+pub mod p256;
 pub mod poly1305;
 pub mod sha256;
 pub mod x25519;

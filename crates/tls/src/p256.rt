@@ -1,0 +1,321 @@
+//! The curve P-256 (FIPS 186-4 D.1.2.3): arithmetic modulo its prime and
+//! modulo its order, and multiples of its base point.
+//!
+//! Numbers are four limbs of 64 bits, lowest first, kept in Montgomery
+//! form where the comments say so. Every operation runs the same steps
+//! whatever the values, and limb arithmetic wraps: see `x25519.rt`.
+#![dialect(Rust)]
+
+pub type Limbs = [u64; 4];
+
+/// `a + b * c + carry` as its low and high halves. It always fits.
+fn mac(a: u64, b: u64, c: u64, carry: u64) -> (u64, u64) {
+    let t = (b as u128 * c as u128).wrapping_add(a as u128).wrapping_add(carry as u128);
+    (t as u64, (t >> 64) as u64)
+}
+
+fn adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let t = (a as u128).wrapping_add(b as u128).wrapping_add(carry as u128);
+    (t as u64, (t >> 64) as u64)
+}
+
+/// `a - b - borrow` and the borrow out of it, 0 or 1.
+fn sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    let t = (a as u128).wrapping_sub(b as u128).wrapping_sub(borrow as u128);
+    (t as u64, ((t >> 64) as u64) & 1)
+}
+
+/// `a - b` and whether it went below zero.
+fn sub4(a: &Limbs, b: &Limbs) -> (Limbs, u64) {
+    let (d0, c) = sbb(a[0], b[0], 0);
+    let (d1, c) = sbb(a[1], b[1], c);
+    let (d2, c) = sbb(a[2], b[2], c);
+    let (d3, c) = sbb(a[3], b[3], c);
+    ([d0, d1, d2, d3], c)
+}
+
+/// `b` if `flag` is 1 and `a` if it is 0.
+fn choose(a: &Limbs, b: &Limbs, flag: u64) -> Limbs {
+    let mask = 0u64.wrapping_sub(flag);
+    [
+        (a[0] & !mask) | (b[0] & mask),
+        (a[1] & !mask) | (b[1] & mask),
+        (a[2] & !mask) | (b[2] & mask),
+        (a[3] & !mask) | (b[3] & mask),
+    ]
+}
+
+/// 1 if `a` is zero and 0 if it is not.
+pub fn is_zero(a: &Limbs) -> u64 {
+    let any = a[0] | a[1] | a[2] | a[3];
+    // A nonzero value or its negation has the top bit set.
+    ((any | 0u64.wrapping_sub(any)) >> 63) ^ 1
+}
+
+pub fn from_bytes(bytes: &[u8; 32]) -> Limbs {
+    let mut out = [0u64; 4];
+    let mut i = 0;
+    while i < 32 {
+        out[3 - i / 8] |= (bytes[i] as u64) << (8 * (7 - i % 8) as u32);
+        i += 1;
+    }
+    out
+}
+
+pub fn to_bytes(value: &Limbs) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        out[i] = (value[3 - i / 8] >> (8 * (7 - i % 8) as u32)) as u8;
+        i += 1;
+    }
+    out
+}
+
+/// An odd modulus above 2^255 with what Montgomery arithmetic needs: the
+/// negated inverse of its lowest limb, and 2^256 and 2^512 reduced.
+pub struct Modulus {
+    m: Limbs,
+    inverse: u64,
+    one: Limbs,
+    squared: Limbs,
+}
+
+pub const FIELD: Modulus = Modulus {
+    m: [0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001],
+    inverse: 0x0000000000000001,
+    one: [0x0000000000000001, 0xffffffff00000000, 0xffffffffffffffff, 0x00000000fffffffe],
+    squared: [0x0000000000000003, 0xfffffffbffffffff, 0xfffffffffffffffe, 0x00000004fffffffd],
+};
+
+pub const ORDER: Modulus = Modulus {
+    m: [0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000],
+    inverse: 0xccd1c8aaee00bc4f,
+    one: [0x0c46353d039cdaaf, 0x4319055258e8617b, 0x0000000000000000, 0x00000000ffffffff],
+    squared: [0x83244c95be79eea2, 0x4699799c49bd6fa6, 0x2845b2392b6bec59, 0x66e12d94f3d95620],
+};
+
+impl Modulus {
+    /// `t` less the modulus if `t`, with `high` as its bit 256, is at
+    /// least the modulus. For `t` under twice the modulus this reduces it.
+    fn once(&self, t: &Limbs, high: u64) -> Limbs {
+        let (less, borrow) = sub4(t, &self.m);
+        choose(t, &less, high | (borrow ^ 1))
+    }
+
+    /// Any 256-bit number reduced, which one subtraction does because the
+    /// modulus is above 2^255.
+    pub fn reduce(&self, t: &Limbs) -> Limbs {
+        self.once(t, 0)
+    }
+
+    /// 1 if `t` is under the modulus.
+    pub fn holds(&self, t: &Limbs) -> u64 {
+        let (_, borrow) = sub4(t, &self.m);
+        borrow
+    }
+
+    pub fn add(&self, a: &Limbs, b: &Limbs) -> Limbs {
+        let (s0, c) = adc(a[0], b[0], 0);
+        let (s1, c) = adc(a[1], b[1], c);
+        let (s2, c) = adc(a[2], b[2], c);
+        let (s3, c) = adc(a[3], b[3], c);
+        self.once(&[s0, s1, s2, s3], c)
+    }
+
+    pub fn sub(&self, a: &Limbs, b: &Limbs) -> Limbs {
+        let (d, borrow) = sub4(a, b);
+        let mask = 0u64.wrapping_sub(borrow);
+        let (s0, c) = adc(d[0], self.m[0] & mask, 0);
+        let (s1, c) = adc(d[1], self.m[1] & mask, c);
+        let (s2, c) = adc(d[2], self.m[2] & mask, c);
+        let (s3, _) = adc(d[3], self.m[3] & mask, c);
+        [s0, s1, s2, s3]
+    }
+
+    /// The Montgomery product: `a * b / 2^256`. With both under the
+    /// modulus, so is the result.
+    pub fn mul(&self, a: &Limbs, b: &Limbs) -> Limbs {
+        let m = &self.m;
+        let mut t0 = 0u64;
+        let mut t1 = 0u64;
+        let mut t2 = 0u64;
+        let mut t3 = 0u64;
+        let mut t4 = 0u64;
+        let mut i = 0;
+        while i < 4 {
+            let bi = b[i];
+            let (r0, c) = mac(t0, a[0], bi, 0);
+            let (r1, c) = mac(t1, a[1], bi, c);
+            let (r2, c) = mac(t2, a[2], bi, c);
+            let (r3, c) = mac(t3, a[3], bi, c);
+            let (r4, r5) = adc(t4, c, 0);
+            let q = r0.wrapping_mul(self.inverse);
+            let (_, c) = mac(r0, q, m[0], 0);
+            let (s0, c) = mac(r1, q, m[1], c);
+            let (s1, c) = mac(r2, q, m[2], c);
+            let (s2, c) = mac(r3, q, m[3], c);
+            let (s3, c) = adc(r4, c, 0);
+            t0 = s0;
+            t1 = s1;
+            t2 = s2;
+            t3 = s3;
+            t4 = r5.wrapping_add(c);
+            i += 1;
+        }
+        self.once(&[t0, t1, t2, t3], t4)
+    }
+
+    /// Into Montgomery form.
+    pub fn enter(&self, a: &Limbs) -> Limbs {
+        self.mul(a, &self.squared)
+    }
+
+    /// Out of Montgomery form.
+    pub fn leave(&self, a: &Limbs) -> Limbs {
+        self.mul(a, &[1, 0, 0, 0])
+    }
+
+    /// The inverse of a number in Montgomery form, in that form: the power
+    /// modulus - 2. Zero gives zero. The exponent is public, so the steps
+    /// depend on nothing secret.
+    pub fn invert(&self, a: &Limbs) -> Limbs {
+        let exponent = [self.m[0].wrapping_sub(2), self.m[1], self.m[2], self.m[3]];
+        let mut out = self.one;
+        let mut bit = 256usize;
+        while bit > 0 {
+            bit -= 1;
+            out = self.mul(&out, &out);
+            if (exponent[bit / 64] >> ((bit % 64) as u32)) & 1 == 1 {
+                out = self.mul(&out, a);
+            }
+        }
+        out
+    }
+}
+
+/// The curve's b in Montgomery form, and its base point.
+const B: Limbs = [0xd89cdf6229c4bddf, 0xacf005cd78843090, 0xe5a220abf7212ed6, 0xdc30061d04874834];
+const BASE_X: Limbs = [0x79e730d418a9143c, 0x75ba95fc5fedb601, 0x79fb732b77622510, 0x18905f76a53755c6];
+const BASE_Y: Limbs = [0xddf25357ce95560a, 0x8b4ab8e4ba19e45c, 0xd2e88688dd21f325, 0x8571ff1825885d85];
+
+/// A point in projective coordinates, each in Montgomery form. The point
+/// at infinity is (0 : 1 : 0).
+struct Point {
+    x: Limbs,
+    y: Limbs,
+    z: Limbs,
+}
+
+fn triple(a: &Limbs) -> Limbs {
+    FIELD.add(&FIELD.add(a, a), a)
+}
+
+/// The sum of any two points, by the complete formulas of Renes, Costello
+/// and Batina (2016) for a = -3. There is no case to tell apart: equal
+/// points, opposite points and the point at infinity take the same steps.
+fn add(p: &Point, q: &Point) -> Point {
+    let f = &FIELD;
+    let xx = f.mul(&p.x, &q.x);
+    let yy = f.mul(&p.y, &q.y);
+    let zz = f.mul(&p.z, &q.z);
+    let xy = f.sub(&f.sub(&f.mul(&f.add(&p.x, &p.y), &f.add(&q.x, &q.y)), &xx), &yy);
+    let xz = f.sub(&f.sub(&f.mul(&f.add(&p.x, &p.z), &f.add(&q.x, &q.z)), &xx), &zz);
+    let yz = f.sub(&f.sub(&f.mul(&f.add(&p.y, &p.z), &f.add(&q.y, &q.z)), &yy), &zz);
+    let xz3 = triple(&xz);
+    let xx3 = triple(&xx);
+    let zz3 = triple(&zz);
+    let bzz3 = triple(&f.mul(&B, &zz));
+    let bxz3 = triple(&f.mul(&B, &xz));
+    // yy + 3xz - 3b zz, -3xx + 3b xz - 9zz, 3xx - 3zz, yy - 3xz + 3b zz.
+    let a = f.sub(&f.add(&yy, &xz3), &bzz3);
+    let b = f.sub(&f.sub(&bxz3, &xx3), &triple(&zz3));
+    let c = f.sub(&xx3, &zz3);
+    let d = f.add(&f.sub(&yy, &xz3), &bzz3);
+    Point {
+        x: f.sub(&f.mul(&xy, &a), &f.mul(&yz, &b)),
+        y: f.add(&f.mul(&c, &b), &f.mul(&d, &a)),
+        z: f.add(&f.mul(&yz, &d), &f.mul(&xy, &c)),
+    }
+}
+
+/// The coordinates of a point that is not at infinity, in Montgomery form.
+fn affine(p: &Point) -> (Limbs, Limbs) {
+    let inverse = FIELD.invert(&p.z);
+    (FIELD.mul(&p.x, &inverse), FIELD.mul(&p.y, &inverse))
+}
+
+const WINDOWS: usize = 64;
+const EACH: usize = 15;
+
+/// The multiples 1 to 15 of the base point times 16^i, for each i under
+/// 64, so that a multiple of the base point is a sum of at most 64 of
+/// them. Eight words each: about 60 KiB, made once when the process starts.
+pub struct Table {
+    words: Vec<u64>,
+}
+
+impl Table {
+    pub fn new() -> Option<Table> {
+        let mut words: Vec<u64> = Vec::new();
+        words.try_reserve_exact(WINDOWS * EACH * 8).ok()?;
+        let mut start = Point { x: BASE_X, y: BASE_Y, z: FIELD.one };
+        let mut window = 0;
+        while window < WINDOWS {
+            let mut multiple = Point { x: start.x, y: start.y, z: start.z };
+            let mut entry = 0;
+            while entry < EACH {
+                let (x, y) = affine(&multiple);
+                words.extend_from_slice(&x);
+                words.extend_from_slice(&y);
+                multiple = add(&multiple, &start);
+                entry += 1;
+            }
+            // Sixteen times the start of this window.
+            let (x, y) = affine(&multiple);
+            start = Point { x, y, z: FIELD.one };
+            window += 1;
+        }
+        Some(Table { words })
+    }
+
+    /// The coordinates of `k` times the base point, as plain numbers.
+    /// None if that is the point at infinity: `k` a multiple of the order.
+    /// Every table entry of a window is read whichever one is wanted.
+    pub fn multiply(&self, k: &Limbs) -> Option<(Limbs, Limbs)> {
+        if self.words.len() != WINDOWS * EACH * 8 {
+            return None;
+        }
+        let mut sum = Point { x: [0u64; 4], y: FIELD.one, z: [0u64; 4] };
+        let mut window = 0;
+        while window < WINDOWS {
+            let digit = (k[window / 16] >> ((window % 16) as u32 * 4)) & 15;
+            let mut x = [0u64; 4];
+            let mut y = [0u64; 4];
+            let mut entry = 0;
+            while entry < EACH {
+                let at = (window * EACH + entry) * 8;
+                let other = (entry as u64 + 1) ^ digit;
+                // All ones if this is the entry wanted.
+                let mask = ((other | 0u64.wrapping_sub(other)) >> 63).wrapping_sub(1);
+                let mut i = 0;
+                while i < 4 {
+                    x[i] |= self.words[at + i] & mask;
+                    y[i] |= self.words[at + 4 + i] & mask;
+                    i += 1;
+                }
+                entry += 1;
+            }
+            let next = add(&sum, &Point { x, y, z: FIELD.one });
+            // A digit of zero adds nothing: keep the sum as it was.
+            let keep = is_zero(&[digit, 0, 0, 0]) ^ 1;
+            sum = Point { x: choose(&sum.x, &next.x, keep), y: choose(&sum.y, &next.y, keep), z: choose(&sum.z, &next.z, keep) };
+            window += 1;
+        }
+        if is_zero(&sum.z) == 1 {
+            return None;
+        }
+        let (x, y) = affine(&sum);
+        Some((FIELD.leave(&x), FIELD.leave(&y)))
+    }
+}

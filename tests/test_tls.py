@@ -325,5 +325,121 @@ class X25519(unittest.TestCase):
                 self.assertEqual(run("x25519", pack(ours, public))[0], done.stdout.hex())
 
 
+class P256(unittest.TestCase):
+    def points(self, scalars):
+        return run("p256", b"".join(pack(scalar.to_bytes(32, "big")) for scalar in scalars))
+
+    def expected(self, scalar):
+        point = tlslib.p256_multiply(scalar % tlslib.N256)
+        return "refused" if point is None else "%064x%064x" % point
+
+    def test_multiples_of_the_base_point(self):
+        n = tlslib.N256
+        rng = random.Random(24)
+        scalars = [1, 2, 3, 15, 16, 17, 255, 256, 2 ** 64 - 1, 2 ** 64, 2 ** 128, 2 ** 192, 2 ** 255, n - 2, n - 1,
+                   n + 1, n + 2, 2 ** 256 - 1, int("f" * 63 + "0", 16), int("0f" * 32, 16), int("f0" * 32, 16)]
+        scalars += [1 << bit for bit in range(0, 256, 4)] + [15 << bit for bit in range(0, 252, 4)]
+        scalars += [rng.randrange(2 ** 256) for _ in range(200)]
+        self.assertEqual(self.points(scalars), [self.expected(scalar) for scalar in scalars])
+
+    def test_multiples_of_the_order_are_the_point_at_infinity(self):
+        self.assertEqual(self.points([0, tlslib.N256]), ["refused", "refused"])
+
+    def test_scalars_that_pass_through_infinity_or_meet_their_own_table_entry(self):
+        # Sums that reach a point already in the table, its negation, or
+        # the point at infinity part of the way: the cases that incomplete
+        # addition formulas get wrong.
+        n = tlslib.N256
+        scalars = []
+        for window in range(1, 64):
+            base = 16 ** window
+            for digit in (1, 2, 15):
+                scalars.append((n - digit * base) % 2 ** 256)        # the low windows sum to minus this entry
+                scalars.append((n + digit * base) % 2 ** 256)
+                scalars.append((digit * base + digit * base // 16 * 16) % 2 ** 256)  # an entry, then one beside it
+        scalars = [scalar for scalar in scalars if scalar]
+        self.assertEqual(self.points(scalars), [self.expected(scalar) for scalar in scalars])
+
+
+class Ecdsa(unittest.TestCase):
+    KEY = h("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721")
+
+    def sign(self, cases):
+        answers = run("ecdsa", b"".join(pack(key, digest) for key, digest in cases))
+        return [(answers[i], answers[i + 1]) for i in range(0, len(answers), 2)]
+
+    def test_rfc_6979(self):
+        cases = [(self.KEY, hashlib.sha256(message).digest()) for message in (b"sample", b"test")]
+        (public, first), (_, second) = self.sign(cases)
+        self.assertEqual(public, "04" + "60FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB6".lower()
+                         + "7903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299".lower())
+        self.assertEqual(tlslib.der_signature(bytes.fromhex(first)), (
+            0xEFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716,
+            0xF7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8))
+        self.assertEqual(tlslib.der_signature(bytes.fromhex(second)), (
+            0xF1ABB023518351CD71D881567B1EA663ED3EFCF6C5132B354F28D3B0B7D38367,
+            0x019F4113742A2B14BD25926B49C649155F267E60D3814B4C0CC84250E46F0083))
+
+    def test_signatures_match_a_second_implementation_and_verify(self):
+        rng = random.Random(25)
+        n = tlslib.N256
+        keys = [1, 2, n - 1, n - 2, 2 ** 255, 2 ** 128] + [rng.randrange(1, n) for _ in range(20)]
+        digests = [bytes(32), b"\xff" * 32, n.to_bytes(32, "big"), (n - 1).to_bytes(32, "big"), (n + 1).to_bytes(32, "big")]
+        cases = [(key.to_bytes(32, "big"), digest) for key in keys for digest in digests + [rng.randbytes(32)]]
+        for (key, digest), (public, signature) in zip(cases, self.sign(cases)):
+            private = int.from_bytes(key, "big")
+            point = tlslib.p256_multiply(private)
+            self.assertEqual(public, "04%064x%064x" % point)
+            pair = tlslib.der_signature(bytes.fromhex(signature))
+            self.assertIsNotNone(pair, signature)
+            self.assertEqual(pair, tlslib.ecdsa_sign(private, digest))
+            self.assertTrue(tlslib.ecdsa_verify(point, digest, *pair))
+
+    def test_integers_take_their_shortest_form(self):
+        # Among many signatures some have an r or s with leading zero bytes
+        # and some with the top bit set. Each must be the one DER encoding.
+        rng = random.Random(26)
+        cases = [(self.KEY, rng.randbytes(32)) for _ in range(600)]
+        lengths = set()
+        for (key, digest), (_, signature) in zip(cases, self.sign(cases)):
+            raw = bytes.fromhex(signature)
+            pair = tlslib.der_signature(raw)
+            self.assertIsNotNone(pair, signature)
+            self.assertEqual(pair, tlslib.ecdsa_sign(int.from_bytes(key, "big"), digest))
+            lengths.add(len(raw))
+        self.assertLessEqual(max(lengths), 72)
+        self.assertGreaterEqual(len(lengths), 3, lengths)
+
+    def test_numbers_that_cannot_be_keys(self):
+        n = tlslib.N256
+        cases = [(key.to_bytes(32, "big"), bytes(32)) for key in (0, n, n + 1, 2 ** 256 - 1)]
+        self.assertEqual(run("ecdsa", b"".join(pack(*case) for case in cases)), ["refused"] * 4)
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl is not installed")
+    def test_openssl_accepts_the_signatures_and_agrees_on_the_public_key(self):
+        rng = random.Random(27)
+        with tempfile.TemporaryDirectory() as directory:
+            for _ in range(4):
+                key = rng.randrange(1, tlslib.N256).to_bytes(32, "big")
+                message = rng.randbytes(rng.randrange(0, 200))
+                # RFC 5915: version 1, the key, and the curve's name.
+                der = h("30310201010420") + key + h("a00a06082a8648ce3d030107")
+                for name, data in (("key.der", der), ("message", message)):
+                    with open(directory + "/" + name, "wb") as out:
+                        out.write(data)
+                public = subprocess.run(["openssl", "ec", "-inform", "DER", "-in", directory + "/key.der", "-pubout",
+                                         "-outform", "DER", "-out", directory + "/public.der"], capture_output=True)
+                self.assertEqual(public.returncode, 0, public.stderr)
+                ((ours, signature),) = self.sign([(key, hashlib.sha256(message).digest())])
+                with open(directory + "/public.der", "rb") as source:
+                    self.assertEqual(source.read()[-65:].hex(), ours)
+                with open(directory + "/signature", "wb") as out:
+                    out.write(bytes.fromhex(signature))
+                for name, expected in (("message", 0), ("key.der", 1)):
+                    done = subprocess.run(["openssl", "dgst", "-sha256", "-keyform", "DER", "-verify", directory + "/public.der",
+                                           "-signature", directory + "/signature", directory + "/" + name], capture_output=True)
+                    self.assertEqual(done.returncode, expected, done.stdout + done.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

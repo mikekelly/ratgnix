@@ -16,12 +16,16 @@
 //!   tlscheck open          key, nonce, associated data, ciphertext, tag
 //!   tlscheck x25519        scalar, point
 //!   tlscheck x25519-loop   scalar and point as one, four bytes of rounds
+//!   tlscheck p256          scalar: the multiple of the base point
+//!   tlscheck ecdsa         private key, digest: public point, signature
+//!   tlscheck ecdsa-loop    private key, digest, four bytes of rounds
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
-use tls::{aead, chacha20, hmac, poly1305, sha256, x25519};
+use tls::p256::Table;
+use tls::{aead, chacha20, ecdsa, hmac, p256, poly1305, sha256, x25519};
 
 fn hex(out: &mut Vec<u8>, bytes: &[u8]) {
     const HEX: &[u8] = b"0123456789abcdef";
@@ -79,7 +83,7 @@ fn number(bytes: &[u8]) -> usize {
     value
 }
 
-fn check(mode: &str, pieces: usize, group: &[&[u8]], out: &mut Vec<u8>) {
+fn check(mode: &str, pieces: usize, table: &Option<Table>, group: &[&[u8]], out: &mut Vec<u8>) {
     match mode {
         "sha256" => {
             let message = group[0];
@@ -179,6 +183,39 @@ fn check(mode: &str, pieces: usize, group: &[&[u8]], out: &mut Vec<u8>) {
             }
             None => refused(out),
         },
+        "p256" => match (table, key32(group[0])) {
+            (Some(table), Some(scalar)) => match table.multiply(&p256::from_bytes(&scalar)) {
+                Some((x, y)) => {
+                    let mut point = p256::to_bytes(&x).to_vec();
+                    point.extend_from_slice(&p256::to_bytes(&y));
+                    hex(out, &point);
+                }
+                None => refused(out),
+            },
+            _ => refused(out),
+        },
+        "ecdsa" | "ecdsa-loop" => match (table, key32(group[0]), key32(group[1])) {
+            (Some(table), Some(private), Some(start)) => match ecdsa::Key::new(table, &private) {
+                Some(key) => {
+                    let rounds = if mode == "ecdsa" { 1 } else { number(group[2]) };
+                    let mut digest = start;
+                    let mut signature = [0u8; ecdsa::LONGEST];
+                    let mut length = 0;
+                    let mut round = 0;
+                    while round < rounds {
+                        length = ecdsa::sign(table, &key, &digest, &mut signature);
+                        digest = sha256::digest(&signature[..length]);
+                        round += 1;
+                    }
+                    if mode == "ecdsa" {
+                        hex(out, &key.public);
+                    }
+                    hex(out, &signature[..length]);
+                }
+                None => refused(out),
+            },
+            _ => refused(out),
+        },
         _ => {}
     }
 }
@@ -188,8 +225,9 @@ fn main() -> ExitCode {
     let mode = if args.len() >= 2 { args[1].as_str() } else { "" };
     let arity = match mode {
         "sha256" => 1,
-        "hmac" | "extract" | "poly1305" | "x25519" | "x25519-loop" => 2,
-        "expand" => 3,
+        "p256" => 1,
+        "hmac" | "extract" | "poly1305" | "x25519" | "x25519-loop" | "ecdsa" => 2,
+        "expand" | "ecdsa-loop" => 3,
         "label" | "chacha20" | "seal" => 4,
         "open" => 5,
         _ => {
@@ -210,9 +248,13 @@ fn main() -> ExitCode {
     }
     let found = inputs(&input);
     let mut out = Vec::new();
+    let table = match mode {
+        "p256" | "ecdsa" | "ecdsa-loop" => Table::new(),
+        _ => None,
+    };
     let mut at = 0;
     while at + arity <= found.len() {
-        check(mode, pieces, &found[at..at + arity], &mut out);
+        check(mode, pieces, &table, &found[at..at + arity], &mut out);
         at += arity;
     }
     if io::stdout().write_all(&out).is_err() {
