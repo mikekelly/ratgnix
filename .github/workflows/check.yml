@@ -55,6 +55,9 @@ jobs:
           RATGNIX="$PWD/bazel-bin/ratgnix" H1CHECK="$PWD/bazel-bin/tools/h1check/h1check" \
             H2CHECK="$PWD/bazel-bin/tools/h2check/h2check" \
             python3 -m unittest discover -s tests -v
+      - name: Require rejection of deliberate proof faults
+        working-directory: ratgnix
+        run: python3 tools/check_proof_faults.py "$RUNNER_TEMP/rattle-cache"
       - name: Collect the checked executable
         working-directory: ratgnix
         run: |
