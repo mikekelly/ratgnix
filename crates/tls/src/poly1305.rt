@@ -89,9 +89,9 @@ fn sum(a: [u128; 3], b: [u128; 3]) -> [u128; 3] {
 
 pub struct Poly1305 {
     r: [u64; 3],
-    /// The key's second, third and fourth powers, once `blocks` has made
+    /// The key's second through eighth powers, once `blocks` has made
     /// them for a long message.
-    powers: [[u64; 3]; 3],
+    powers: [[u64; 3]; 7],
     ready: bool,
     h: [u64; 3],
     pad: [u64; 2],
@@ -108,7 +108,7 @@ impl Poly1305 {
         let t1 = word(key, 8);
         Poly1305 {
             r: [t0 & 0xffc0fffffff, ((t0 >> 44) | (t1 << 20)) & 0xfffffc0ffff, (t1 >> 24) & 0x00ffffffc0f],
-            powers: [[0u64; 3]; 3],
+            powers: [[0u64; 3]; 7],
             ready: false,
             h: [0u64; 3],
             pad: [word(key, 16), word(key, 24)],
@@ -132,15 +132,38 @@ impl Poly1305 {
         let mut at = 0;
         if whole.len() >= LONG {
             if !self.ready {
-                let second = carried(r.times(self.r));
-                let third = carried(r.times(second));
-                let fourth = carried(r.times(third));
-                self.powers = [second, third, fourth];
+                let r2 = carried(r.times(self.r));
+                let r3 = carried(r.times(r2));
+                let r4 = carried(r.times(r3));
+                let r5 = carried(r.times(r4));
+                let r6 = carried(r.times(r5));
+                let r7 = carried(r.times(r6));
+                let r8 = carried(r.times(r7));
+                self.powers = [r2, r3, r4, r5, r6, r7, r8];
                 self.ready = true;
             }
             let r2 = Factor::new(self.powers[0]);
             let r3 = Factor::new(self.powers[1]);
             let r4 = Factor::new(self.powers[2]);
+            let r5 = Factor::new(self.powers[3]);
+            let r6 = Factor::new(self.powers[4]);
+            let r7 = Factor::new(self.powers[5]);
+            let r8 = Factor::new(self.powers[6]);
+            while at < whole.len() && whole.len() - at >= 8 {
+                let a = limbs(&whole[at], high);
+                let first = [h[0].wrapping_add(a[0]), h[1].wrapping_add(a[1]), h[2].wrapping_add(a[2])];
+                let b = limbs(&whole[at + 1], high);
+                let c = limbs(&whole[at + 2], high);
+                let d = limbs(&whole[at + 3], high);
+                let e = limbs(&whole[at + 4], high);
+                let f = limbs(&whole[at + 5], high);
+                let g = limbs(&whole[at + 6], high);
+                let k = limbs(&whole[at + 7], high);
+                let lo = sum(sum(r8.times(first), r7.times(b)), sum(r6.times(c), r5.times(d)));
+                let hi = sum(sum(r4.times(e), r3.times(f)), sum(r2.times(g), r.times(k)));
+                h = carried(sum(lo, hi));
+                at += 8;
+            }
             while at < whole.len() && whole.len() - at >= 4 {
                 let a = limbs(&whole[at], high);
                 let first = [h[0].wrapping_add(a[0]), h[1].wrapping_add(a[1]), h[2].wrapping_add(a[2])];

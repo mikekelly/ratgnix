@@ -592,6 +592,7 @@ impl Worker {
         let conn = &self.conns[s];
         let stream = conn.stream;
         let complete = conn.end_queued && conn.output.len() == 0;
+        let refused = conn.refused;
         let owed = if conn.reset {
             None
         } else if !complete {
@@ -619,7 +620,7 @@ impl Worker {
         }
         let state = &mut self.sessions[session];
         state.streams = state.streams.saturating_sub(1);
-        if complete && !conn.refused {
+        if complete && !refused {
             state.completed = state.completed.saturating_add(1);
         }
         if state.blocked == s as u32 {

@@ -152,6 +152,8 @@ pub struct Link {
     told: Send,
     /// One of the open request streams, which form a ring, or `NONE`.
     first_stream: u32,
+    /// Most recently matched stream slot, avoiding ring walks on bursts.
+    last_stream: u32,
     streams: u32,
     /// Requests there have been, and the first stream that is not taken
     /// once `closing` says that no new one is.
@@ -195,6 +197,7 @@ impl Link {
             words_open: false,
             told: Send::new(0),
             first_stream: NONE,
+            last_stream: NONE,
             streams: 0,
             opened: 0,
             beyond: 0,
@@ -230,6 +233,7 @@ impl Link {
         self.words_open = false;
         self.told = Send::new(0);
         self.first_stream = NONE;
+        self.last_stream = NONE;
         self.streams = 0;
         self.opened = 0;
         self.beyond = 0;
@@ -610,7 +614,7 @@ impl Worker {
     /// How long the worker may sleep before a connection may want the
     /// time, in milliseconds, and at most 100.
     pub fn quic_wait(&self) -> u64 {
-        if self.quic.wheel.len() != WHEEL + 1 {
+        if self.quic.wheel.len() != WHEEL + 1 || self.quic.link_free.len() == self.quic.links.len() {
             return u64::MAX;
         }
         let mut ahead = 1u64;
@@ -1114,12 +1118,24 @@ impl Worker {
     // What a connection's packets say about its streams.
 
     /// The slot of a request stream, if it has one.
-    fn h3_find(&self, l: usize, id: u64) -> Option<usize> {
+    fn h3_find(&mut self, p: usize, l: usize, id: u64) -> Option<usize> {
+        let cached = self.quic.links[l].last_stream;
+        if cached != NONE
+            && (cached as usize) < self.conns.len()
+            && (cached as usize) < self.quic.flows.len()
+            && self.conns[cached as usize].kind == STREAM
+            && self.conns[cached as usize].parent == p as u32
+            && self.conns[cached as usize].parent_generation == self.conns[p].generation
+            && self.quic.flows[cached as usize].id == id
+        {
+            return Some(cached as usize);
+        }
         let first = self.quic.links[l].first_stream;
         let mut at = first;
         let mut count = 0u64;
         while at != NONE && (at as usize) < self.conns.len() && (at as usize) < self.quic.flows.len() && count <= STREAMS {
             if self.quic.flows[at as usize].id == id {
+                self.quic.links[l].last_stream = at;
                 return Some(at as usize);
             }
             at = self.conns[at as usize].next;
@@ -1154,7 +1170,7 @@ impl Worker {
             self.h3_way(p, event, datagram);
             return;
         }
-        let s = match self.h3_find(l, id) {
+        let s = match self.h3_find(p, l, id) {
             Some(s) => s,
             None => {
                 if !event.fresh {
@@ -2178,8 +2194,8 @@ impl Worker {
             // The control stream, which is a few bytes once.
             while link.words_open {
                 let total = link.words_len as u64;
-                let offset = match link.told.next(total, false, usize::MAX, link.conn.credit()) {
-                    Some((offset, _, _)) => offset,
+                let offset = match link.told.peek(total, false, link.conn.credit()) {
+                    Some(offset) => offset,
                     None => break,
                 };
                 let room = link.conn.fits(&made, 3, offset);
@@ -2257,8 +2273,8 @@ impl Worker {
                     loop {
                         let end = flow.kept + conn.output.len() as u64;
                         let ends = conn.response_done;
-                        let offset = match flow.send.next(end, ends, usize::MAX, link.conn.credit()) {
-                            Some((offset, _, _)) => offset,
+                        let offset = match flow.send.peek(end, ends, link.conn.credit()) {
+                            Some(offset) => offset,
                             None => break,
                         };
                         let room = link.conn.fits(&made, id, offset);

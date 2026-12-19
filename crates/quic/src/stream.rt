@@ -302,6 +302,25 @@ impl Send {
         self.end == ACKED && self.base == self.size
     }
 
+    /// The offset `next` would choose, without checking frame room.
+    pub fn peek(&self, end: u64, ends: bool, credit: u64) -> Option<u64> {
+        if self.losts > 0 {
+            let (low, high) = self.lost[0];
+            if high > low {
+                return Some(low);
+            }
+            return None;
+        }
+        let most = end.min(self.limit).min(self.sent.saturating_add(credit));
+        if most > self.sent {
+            return Some(self.sent);
+        }
+        if ends && self.end == OPEN && self.sent == end {
+            return Some(end);
+        }
+        None
+    }
+
     /// What to write next: an offset, a length and whether the stream
     /// ends with it. `end` is how many bytes the stream has so far and
     /// `ends` whether that is all of them. `room` is the most bytes a

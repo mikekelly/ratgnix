@@ -2422,6 +2422,9 @@ impl Worker {
                 self.accept_more(true);
             }
         }
+        if self.free.len() == self.conns.len() {
+            return;
+        }
         let mut i = 0;
         while i < self.conns.len() {
             if self.conns[i].kind != FREE && self.conns[i].deadline <= self.now {

@@ -6,19 +6,11 @@ use crate::poly1305::Poly1305;
 
 pub const TAG: usize = 16;
 
-fn tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; TAG] {
-    let mut first = [0u8; 64];
-    chacha20::block(key, 0, nonce, &mut first);
-    let mut one_time = [0u8; 32];
-    one_time.copy_from_slice(&first[..32]);
-    let mut mac = Poly1305::new(&one_time);
-    mac.update(aad);
-    mac.pad16();
-    mac.update(ciphertext);
+fn finish_mac(mac: &mut Poly1305, aad_len: usize, data_len: usize) -> [u8; TAG] {
     mac.pad16();
     let mut lengths = [0u8; 16];
-    let a = aad.len() as u64;
-    let c = ciphertext.len() as u64;
+    let a = aad_len as u64;
+    let c = data_len as u64;
     let mut i = 0;
     while i < 8 {
         lengths[i] = (a >> (8 * i as u32)) as u8;
@@ -29,10 +21,41 @@ fn tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 
     mac.finish()
 }
 
+fn begin_mac(start: &[u32; 16], aad: &[u8]) -> Poly1305 {
+    let mut first = [0u8; 64];
+    chacha20::block_from(start, &mut first);
+    let mut one_time = [0u8; 32];
+    one_time.copy_from_slice(&first[..32]);
+    let mut mac = Poly1305::new(&one_time);
+    mac.update(aad);
+    mac.pad16();
+    mac
+}
+
+fn tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; TAG] {
+    let start = chacha20::prepare(key, 0, nonce);
+    let mut mac = begin_mac(&start, aad);
+    mac.update(ciphertext);
+    finish_mac(&mut mac, aad.len(), ciphertext.len())
+}
+
 /// Encrypts `data` where it is and returns the tag that goes after it.
+/// Each 512-byte ChaCha20 batch is authenticated immediately while hot in cache.
 pub fn seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; TAG] {
-    chacha20::apply(key, 1, nonce, data);
-    tag(key, nonce, aad, data)
+    let mut start = chacha20::prepare(key, 0, nonce);
+    let mut mac = begin_mac(&start, aad);
+    start[12] = 1;
+    let total = data.len();
+    let (wides, rest) = data.as_chunks_mut::<512>();
+    let mut i = 0;
+    while i < wides.len() {
+        chacha20::step_wide(&mut start, &mut wides[i]);
+        mac.update(&wides[i]);
+        i += 1;
+    }
+    chacha20::apply_from(&mut start, rest);
+    mac.update(rest);
+    finish_mac(&mut mac, aad.len(), total)
 }
 
 /// Checks `tag` and, only if it is right, decrypts `data` where it is.
