@@ -377,6 +377,37 @@ class Windows(Live):
         connection.send(h2lib.settings([(4, 0x80000000)]))
         self.assertEqual(connection.wait_goaway(), FLOW_CONTROL_ERROR)
 
+    def test_repeated_window_settings_respect_intermediate_limits_and_error_order(self):
+        self.start()
+        for settings, code in (
+                ([(4, 0), (4, 65536), (4, 0)], FLOW_CONTROL_ERROR),
+                ([(4, 65536), (2, 2)], FLOW_CONTROL_ERROR),
+                ([(2, 2), (4, 65536)], PROTOCOL_ERROR)):
+            connection = self.connect(credit=False)
+            stream = connection.get(b"/echo", end_stream=False)
+            # A different, smaller window is also live. Only the maximum
+            # determines whether all the intermediate changes are legal.
+            connection.get(b"/echo", end_stream=False)
+            connection.send(h2lib.window_update(stream, 0x7FFFFFFF - 65535) + h2lib.settings(settings))
+            self.assertEqual(connection.wait_goaway(), code)
+
+    def test_maximum_number_of_window_settings_moves_each_stream_by_the_net_change(self):
+        self.start()
+        connection = self.connect(own_settings=[(4, 0)], credit=False)
+        streams = [connection.get(b"/bytes/1000") for _ in range(8)]
+        connection.ping()
+        # 2,730 entries fit in a single frame. No intermediate credit can
+        # be spent before the last setting has been applied.
+        connection.send(h2lib.settings([(4, 50000), (4, 0)] * 1364 + [(4, 123), (4, 100)]))
+        for stream in streams:
+            response = connection.response(stream)
+            while len(response.body) < 100:
+                self.assertTrue(connection.read_some(5))
+            self.assertEqual(response.body, pattern(100))
+        connection.send(h2lib.settings([(4, 2000)]))
+        for stream in streams:
+            self.assertEqual(connection.wait(stream).body, pattern(1000))
+
     def test_a_stalled_stream_times_out_alone(self):
         self.start(server="send_timeout 300ms;")
         connection = self.connect(own_settings=[(4, 0)], credit=False)

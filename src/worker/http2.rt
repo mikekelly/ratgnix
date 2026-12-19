@@ -1456,6 +1456,26 @@ impl Worker {
         }
     }
 
+    /// No other frame is processed between settings in the same frame.
+    /// The window after each setting is the starting window plus (value
+    /// - base), even if many settings changed it in between. One scan of
+    /// the ring gives the largest safe value throughout this frame.
+    fn h2_window_limit(&self, first: u32, base: i64) -> i64 {
+        let mut largest = base;
+        let mut next = first;
+        let mut seen = 0;
+        while next != NONE && (next as usize) < self.conns.len() && seen < MAX_STREAMS {
+            let conn = &self.conns[next as usize];
+            largest = largest.max(conn.send_window);
+            next = conn.next;
+            seen += 1;
+            if next == first {
+                break;
+            }
+        }
+        frame::MAX_WINDOW - (largest - base)
+    }
+
     fn h2_settings(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
         let session = self.conns[p].session as usize;
         if header.flags & frame::ACK != 0 {
@@ -1463,6 +1483,10 @@ impl Worker {
             return NEXT;
         }
         self.sessions[session].prefaced = true;
+        let base = self.sessions[session].peer_window;
+        let first = self.sessions[session].first;
+        let mut window = base;
+        let mut limit = None;
         let count = header.length / 6;
         let mut i = 0;
         while i < count {
@@ -1477,37 +1501,34 @@ impl Worker {
                 return STOP;
             }
             if key == frame::SETTINGS_INITIAL_WINDOW_SIZE {
-                if value as i64 > frame::MAX_WINDOW {
+                window = value as i64;
+                if window > base && limit.is_none() {
+                    limit = Some(self.h2_window_limit(first, base));
+                }
+                // Check every intermediate value, in order, even if a
+                // later value would undo an overflow (RFC 9113 6.9.2).
+                if window > limit.unwrap_or(frame::MAX_WINDOW) {
                     self.h2_fail(shared, p, frame::FLOW_CONTROL_ERROR);
                     return STOP;
                 }
-                // Every open stream's window moves by the difference.
-                let change = value as i64 - self.sessions[session].peer_window;
-                self.sessions[session].peer_window = value as i64;
-                let first = self.sessions[session].first;
-                let mut next = first;
-                let mut seen = 0;
-                let mut over = false;
-                while next != NONE && (next as usize) < self.conns.len() && seen <= MAX_STREAMS {
-                    let s = next as usize;
-                    let conn = &mut self.conns[s];
-                    conn.send_window += change;
-                    if conn.send_window > frame::MAX_WINDOW {
-                        over = true;
-                    }
-                    next = conn.next;
-                    if conn.stalled == FOR_STREAM && conn.send_window > 0 {
-                        conn.stalled = RUNNING;
-                        self.enqueue(s);
-                    }
-                    seen += 1;
-                    if next == first {
-                        break;
-                    }
+            }
+        }
+        if window != base {
+            self.sessions[session].peer_window = window;
+            let mut next = first;
+            let mut seen = 0;
+            while next != NONE && (next as usize) < self.conns.len() && seen < MAX_STREAMS {
+                let s = next as usize;
+                let conn = &mut self.conns[s];
+                conn.send_window += window - base;
+                next = conn.next;
+                if conn.stalled == FOR_STREAM && conn.send_window > 0 {
+                    conn.stalled = RUNNING;
+                    self.enqueue(s);
                 }
-                if over {
-                    self.h2_fail(shared, p, frame::FLOW_CONTROL_ERROR);
-                    return STOP;
+                seen += 1;
+                if next == first {
+                    break;
                 }
             }
         }
