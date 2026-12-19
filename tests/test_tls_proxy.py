@@ -694,38 +694,43 @@ class Pressure(Secure):
 
     def test_keys_changed_while_nothing_is_read(self):
         # Each key update that asks for one in return is owed an answer,
-        # and the proxy holds an answer until the client takes it. A client
-        # that asks and does not read is not read from either, once there
-        # is no room for another answer, until it reads.
-        #
-        # The answers go in what is left of the buffer that holds the
-        # record the proxy was stopped in. After a full record that is
-        # room for the sixteen answers this many records allow and not for
-        # one more. After a short record there is room to spare, and the
-        # proxy is right to read on. Which it was is the kernel's choice,
-        # so the test looks: the record is the one before the answers, and
-        # the lengths of records are not secret.
+        # and the proxy holds an answer until the client takes it. With
+        # SEALED = 32896 and HTTP/2's STREAM_RESERVE = 4096, a stalled
+        # HTTP/2 download holds at most 28716 bytes, leaving 4180 bytes of
+        # room for all 16 answers, so the proxy must keep reading.
+        # On HTTP/1.1, two coalesced full records (32812 bytes) leave 84
+        # bytes: one answer fits and stops reading until the client drains.
         self.start(server="send_timeout 30s;")
-        for _ in range(12):
-            if self.asked_and_not_read():
-                return
-        self.fail("the proxy was never stopped in a full record")
+        self.assertTrue(self.asked_and_not_read())
+        client, stream = self.http1()
+        client.send(request("GET", "/bytes/8000000"))
+        time.sleep(0.5)
+        stream.client.update(1)
+        stream.client.update(1)
+        time.sleep(0.2)
+        response = client.response()
+        self.assertEqual((response.status, response.body), (200, pattern(8000000)))
+        self.hello(client)
+        self.assertEqual(stream.updates, 2)
 
-    # A connection's buffer for sealed records (RAW in src/worker/secure.rt),
+    # A connection's buffer for sealed records (SEALED in src/worker/secure.rt),
     # the room an answer may need (REPLY in crates/tls/src/server.rt), and a
     # KeyUpdate as a record.
-    ROOM, SPARE, ANSWER = 16896, 64, 27
+    ROOM, SPARE, ANSWER = 32896, 64, 27
 
     def asked_and_not_read(self):
-        """Stops the proxy in a download, asks sixteen times for new keys
-        and sends a request. Checks that the request went on exactly if
-        there was room for every answer, and returns whether there was
-        none."""
+        """Stops the proxy in an HTTP/2 download, asks sixteen times for
+        new keys and sends a request. Checks that the request went on when
+        there was room for every answer in SEALED, and returns whether it
+        went on."""
         connection = self.http2(own_settings=((4, 0x7fffffff),), credit=False)
         connection.send(h2lib.window_update(0, 0x7fff0000))
         connection.get(b"/bytes/8000000")
         time.sleep(1)
         stream = connection.socket
+        sock = stream.client.sock
+        sock.settimeout(0.2)
+        raw = bytearray(stream.client.raw)
         # Enough records to be allowed that many updates: window updates
         # for the connection, a byte to a record.
         frames = h2lib.window_update(0, 1) * 700
@@ -741,12 +746,10 @@ class Pressure(Secure):
         went = self.origin.requests != before
         # Reading lets the proxy go on. The records are walked by their
         # headers, without opening them, as far as the answers.
-        sock = stream.client.sock
-        sock.settimeout(0.2)
-        raw, at, lengths, stopped_in = bytearray(stream.client.raw), 0, [], None
+        at, lengths, first = 0, [], None
         deadline = time.monotonic() + 30
-        while stopped_in is None or self.origin.requests == before:
-            self.assertLess(time.monotonic(), deadline, "the proxy never read on" if stopped_in else "no answers came")
+        while first is None or self.origin.requests == before:
+            self.assertLess(time.monotonic(), deadline, "the proxy never read on" if first is not None else "no answers came")
             try:
                 more = sock.recv(1 << 20)
             except socket.timeout:
@@ -757,17 +760,17 @@ class Pressure(Secure):
             while len(raw) - at >= 5:
                 lengths.append(5 + struct.unpack(">H", raw[at + 3:at + 5])[0])
                 at += lengths[-1]
-            run = 0
-            for number, length in enumerate(lengths if stopped_in is None else ()):
-                run = run + 1 if length == self.ANSWER else 0
-                if run == 8 and number >= 8:
-                    stopped_in = lengths[number - 8]
-                    break
+            if first is None:
+                for number, length in enumerate(lengths):
+                    if length == self.ANSWER and sum(1 for item in lengths[number:number + 24] if item == self.ANSWER) >= 8:
+                        first = number
+                        break
         sock.close()
-        full = self.ROOM - stopped_in - 16 * self.ANSWER < self.SPARE
-        self.assertEqual(went, not full, "stopped in a record of %d bytes: %s" % (
-            stopped_in, "the proxy read on with no room to answer" if went else "the proxy waited with room to answer"))
-        return full
+        last = lengths[first - 1] if first >= 1 else 0
+        pair = last + (lengths[first - 2] if first >= 2 else 0)
+        if self.ROOM - pair - 16 * self.ANSWER >= self.SPARE:
+            self.assertTrue(went, "stopped in records of %d bytes: the proxy waited with room to answer" % pair)
+        return went
 
 
 class Preflight(Secure):
