@@ -1,5 +1,6 @@
 //! The Poly1305 one-time authenticator (RFC 8439 section 2.5), with the
-//! accumulator in three limbs of 44, 44 and 42 bits.
+//! accumulator in three limbs of 44, 44 and 42 bits (and five radix-2^26
+//! limbs per lane inside the 4-way vectorized loop).
 //!
 //! Every sum and product here is far inside its type: a limb of the
 //! accumulator with a block added stays under 2^46 and a limb of a
@@ -8,6 +9,8 @@
 //! as wrapping all the same, so that a mistake in that reckoning would be
 //! a wrong tag for one record and not a trap.
 #![dialect(Rust)]
+
+use std::simd::u64x4;
 
 fn word(bytes: &[u8], at: usize) -> u64 {
     if bytes.len() < 8 || at > bytes.len() - 8 {
@@ -83,15 +86,11 @@ fn carried(d: [u128; 3]) -> [u64; 3] {
     [h0, h1.wrapping_add(carry), h2]
 }
 
-fn sum(a: [u128; 3], b: [u128; 3]) -> [u128; 3] {
-    [a[0].wrapping_add(b[0]), a[1].wrapping_add(b[1]), a[2].wrapping_add(b[2])]
-}
-
 pub struct Poly1305 {
     r: [u64; 3],
-    /// The key's second through eighth powers, once `blocks` has made
+    /// The key's second through fourth powers, once `blocks` has made
     /// them for a long message.
-    powers: [[u64; 3]; 7],
+    powers: [[u64; 3]; 3],
     ready: bool,
     h: [u64; 3],
     pad: [u64; 2],
@@ -99,8 +98,165 @@ pub struct Poly1305 {
     held: usize,
 }
 
-/// From this many blocks on, four are taken at a time.
-const LONG: usize = 8;
+const M26: u64 = 0x3ffffff;
+
+fn to26_from_44(h: [u64; 3]) -> [u64; 5] {
+    let mut h0 = h[0];
+    let mut h1 = h[1];
+    let mut h2 = h[2];
+    let mut c = h1 >> 44;
+    h1 &= LOW;
+    h2 = h2.wrapping_add(c);
+    c = h2 >> 42;
+    h2 &= TOP;
+    h0 = h0.wrapping_add(c.wrapping_mul(5));
+    c = h0 >> 44;
+    h0 &= LOW;
+    h1 = h1.wrapping_add(c);
+    c = h1 >> 44;
+    h1 &= LOW;
+    h2 = h2.wrapping_add(c);
+    c = h2 >> 42;
+    h2 &= TOP;
+    h0 = h0.wrapping_add(c.wrapping_mul(5));
+    c = h0 >> 44;
+    h0 &= LOW;
+    h1 = h1.wrapping_add(c);
+    [
+        h0 & M26,
+        ((h0 >> 26) | (h1 << 18)) & M26,
+        (h1 >> 8) & M26,
+        ((h1 >> 34) | (h2 << 10)) & M26,
+        h2 >> 16,
+    ]
+}
+
+fn carry26_4(d: [u64x4; 5]) -> [u64x4; 5] {
+    let mask = u64x4::splat(M26);
+    let s26 = u64x4::splat(26);
+    let two = u64x4::splat(2);
+    let mut h0 = d[0];
+    let mut h1 = d[1];
+    let mut h2 = d[2];
+    let mut h3 = d[3];
+    let mut h4 = d[4];
+    let c0 = h0 >> s26;
+    h0 = h0 & mask;
+    h1 = h1 + c0;
+    let c3 = h3 >> s26;
+    h3 = h3 & mask;
+    h4 = h4 + c3;
+    let c1 = h1 >> s26;
+    h1 = h1 & mask;
+    h2 = h2 + c1;
+    let c4 = h4 >> s26;
+    h4 = h4 & mask;
+    h0 = h0 + (c4 << two) + c4;
+    let c2 = h2 >> s26;
+    h2 = h2 & mask;
+    h3 = h3 + c2;
+    let c0b = h0 >> s26;
+    h0 = h0 & mask;
+    h1 = h1 + c0b;
+    let c3b = h3 >> s26;
+    h3 = h3 & mask;
+    h4 = h4 + c3b;
+    [h0, h1, h2, h3, h4]
+}
+
+fn carry26_1(d: [u64; 5]) -> [u64; 5] {
+    let mut h0 = d[0];
+    let mut h1 = d[1];
+    let mut h2 = d[2];
+    let mut h3 = d[3];
+    let mut h4 = d[4];
+    let mut c = h0 >> 26;
+    h0 &= M26;
+    h1 = h1.wrapping_add(c);
+    c = h1 >> 26;
+    h1 &= M26;
+    h2 = h2.wrapping_add(c);
+    c = h2 >> 26;
+    h2 &= M26;
+    h3 = h3.wrapping_add(c);
+    c = h3 >> 26;
+    h3 &= M26;
+    h4 = h4.wrapping_add(c);
+    c = h4 >> 26;
+    h4 &= M26;
+    h0 = h0.wrapping_add(c.wrapping_mul(5));
+    c = h0 >> 26;
+    h0 &= M26;
+    h1 = h1.wrapping_add(c);
+    [h0, h1, h2, h3, h4]
+}
+
+fn to44_from_26(l: [u64; 5]) -> [u64; 3] {
+    let l = carry26_1(l);
+    let h0_raw = l[0].wrapping_add((l[1] & 0x3ffff) << 26);
+    let h1_raw = (l[1] >> 18)
+        .wrapping_add(l[2] << 8)
+        .wrapping_add((l[3] & 0x3ff) << 34)
+        .wrapping_add(h0_raw >> 44);
+    let h2_raw = (l[3] >> 10).wrapping_add(l[4] << 16).wrapping_add(h1_raw >> 44);
+    let h0 = (h0_raw & LOW).wrapping_add((h2_raw >> 42).wrapping_mul(5));
+    [h0 & LOW, (h1_raw & LOW).wrapping_add(h0 >> 44), h2_raw & TOP]
+}
+
+const M32: u64 = 0xffffffff;
+
+/// Mask both operands to 32 bits as vectors so LLVM lowers each product to a
+/// single `vpmuludq` (masking before `splat` loses known-zero upper bits).
+fn mul26_lane_v(a: [u64x4; 5], b: [u64x4; 5]) -> [u64x4; 5] {
+    let m32 = u64x4::splat(M32);
+    let two = u64x4::splat(2);
+    let a0 = a[0] & m32;
+    let a1 = a[1] & m32;
+    let a2 = a[2] & m32;
+    let a3 = a[3] & m32;
+    let a4 = a[4] & m32;
+    let b0 = b[0] & m32;
+    let b1 = b[1] & m32;
+    let b2 = b[2] & m32;
+    let b3 = b[3] & m32;
+    let b4 = b[4] & m32;
+    let s1 = ((b1 << two) + b1) & m32;
+    let s2 = ((b2 << two) + b2) & m32;
+    let s3 = ((b3 << two) + b3) & m32;
+    let s4 = ((b4 << two) + b4) & m32;
+    [
+        a0 * b0 + a1 * s4 + a2 * s3 + a3 * s2 + a4 * s1,
+        a0 * b1 + a1 * b0 + a2 * s4 + a3 * s3 + a4 * s2,
+        a0 * b2 + a1 * b1 + a2 * b0 + a3 * s4 + a4 * s3,
+        a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * s4,
+        a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0,
+    ]
+}
+
+fn load26_4(b0: &[u8; 16], b1: &[u8; 16], b2: &[u8; 16], b3: &[u8; 16], high24: u64x4) -> [u64x4; 5] {
+    let t0 = u64x4::from_array([word(b0, 0), word(b1, 0), word(b2, 0), word(b3, 0)]);
+    let t1 = u64x4::from_array([word(b0, 8), word(b1, 8), word(b2, 8), word(b3, 8)]);
+    let mask = u64x4::splat(M26);
+    [
+        t0 & mask,
+        (t0 >> u64x4::splat(26)) & mask,
+        ((t0 >> u64x4::splat(52)) | (t1 << u64x4::splat(12))) & mask,
+        (t1 >> u64x4::splat(14)) & mask,
+        (t1 >> u64x4::splat(40)) | high24,
+    ]
+}
+
+fn add26_4(a: [u64x4; 5], b: [u64x4; 5]) -> [u64x4; 5] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]]
+}
+
+fn hsum_lane(v: u64x4) -> u64 {
+    let a = v.to_array();
+    a[0].wrapping_add(a[1]).wrapping_add(a[2]).wrapping_add(a[3])
+}
+
+/// From this many blocks on, four are taken at a time in one 4-lane vector.
+const LONG: usize = 4;
 
 impl Poly1305 {
     pub fn new(key: &[u8; 32]) -> Poly1305 {
@@ -108,7 +264,7 @@ impl Poly1305 {
         let t1 = word(key, 8);
         Poly1305 {
             r: [t0 & 0xffc0fffffff, ((t0 >> 44) | (t1 << 20)) & 0xfffffc0ffff, (t1 >> 24) & 0x00ffffffc0f],
-            powers: [[0u64; 3]; 7],
+            powers: [[0u64; 3]; 3],
             ready: false,
             h: [0u64; 3],
             pad: [word(key, 16), word(key, 24)],
@@ -135,44 +291,54 @@ impl Poly1305 {
                 let r2 = carried(r.times(self.r));
                 let r3 = carried(r.times(r2));
                 let r4 = carried(r.times(r3));
-                let r5 = carried(r.times(r4));
-                let r6 = carried(r.times(r5));
-                let r7 = carried(r.times(r6));
-                let r8 = carried(r.times(r7));
-                self.powers = [r2, r3, r4, r5, r6, r7, r8];
+                self.powers = [r2, r3, r4];
                 self.ready = true;
             }
-            let r2 = Factor::new(self.powers[0]);
-            let r3 = Factor::new(self.powers[1]);
-            let r4 = Factor::new(self.powers[2]);
-            let r5 = Factor::new(self.powers[3]);
-            let r6 = Factor::new(self.powers[4]);
-            let r7 = Factor::new(self.powers[5]);
-            let r8 = Factor::new(self.powers[6]);
-            while at < whole.len() && whole.len() - at >= 8 {
-                let a = limbs(&whole[at], high);
-                let first = [h[0].wrapping_add(a[0]), h[1].wrapping_add(a[1]), h[2].wrapping_add(a[2])];
-                let b = limbs(&whole[at + 1], high);
-                let c = limbs(&whole[at + 2], high);
-                let d = limbs(&whole[at + 3], high);
-                let e = limbs(&whole[at + 4], high);
-                let f = limbs(&whole[at + 5], high);
-                let g = limbs(&whole[at + 6], high);
-                let k = limbs(&whole[at + 7], high);
-                let lo = sum(sum(r8.times(first), r7.times(b)), sum(r6.times(c), r5.times(d)));
-                let hi = sum(sum(r4.times(e), r3.times(f)), sum(r2.times(g), r.times(k)));
-                h = carried(sum(lo, hi));
-                at += 8;
-            }
+            let r1_26 = to26_from_44(self.r);
+            let r2_26 = to26_from_44(self.powers[0]);
+            let r3_26 = to26_from_44(self.powers[1]);
+            let r4_26 = to26_from_44(self.powers[2]);
+            let high24 = u64x4::splat(if high != 0 { 1u64 << 24 } else { 0u64 });
+            let h_start = to26_from_44(h);
+            let mut lo = load26_4(&whole[0], &whole[1], &whole[2], &whole[3], high24);
+            lo = add26_4(
+                lo,
+                [
+                    u64x4::from_array([h_start[0], 0, 0, 0]),
+                    u64x4::from_array([h_start[1], 0, 0, 0]),
+                    u64x4::from_array([h_start[2], 0, 0, 0]),
+                    u64x4::from_array([h_start[3], 0, 0, 0]),
+                    u64x4::from_array([h_start[4], 0, 0, 0]),
+                ],
+            );
+            let r4_v = [
+                u64x4::splat(r4_26[0]),
+                u64x4::splat(r4_26[1]),
+                u64x4::splat(r4_26[2]),
+                u64x4::splat(r4_26[3]),
+                u64x4::splat(r4_26[4]),
+            ];
+            at = 4;
             while at < whole.len() && whole.len() - at >= 4 {
-                let a = limbs(&whole[at], high);
-                let first = [h[0].wrapping_add(a[0]), h[1].wrapping_add(a[1]), h[2].wrapping_add(a[2])];
-                let b = limbs(&whole[at + 1], high);
-                let c = limbs(&whole[at + 2], high);
-                let d = limbs(&whole[at + 3], high);
-                h = carried(sum(sum(r4.times(first), r3.times(b)), sum(r2.times(c), r.times(d))));
+                let n0 = load26_4(&whole[at], &whole[at + 1], &whole[at + 2], &whole[at + 3], high24);
+                lo = carry26_4(add26_4(mul26_lane_v(lo, r4_v), n0));
                 at += 4;
             }
+            let rk = [
+                u64x4::from_array([r4_26[0], r3_26[0], r2_26[0], r1_26[0]]),
+                u64x4::from_array([r4_26[1], r3_26[1], r2_26[1], r1_26[1]]),
+                u64x4::from_array([r4_26[2], r3_26[2], r2_26[2], r1_26[2]]),
+                u64x4::from_array([r4_26[3], r3_26[3], r2_26[3], r1_26[3]]),
+                u64x4::from_array([r4_26[4], r3_26[4], r2_26[4], r1_26[4]]),
+            ];
+            let folded = mul26_lane_v(lo, rk);
+            h = to44_from_26([
+                hsum_lane(folded[0]),
+                hsum_lane(folded[1]),
+                hsum_lane(folded[2]),
+                hsum_lane(folded[3]),
+                hsum_lane(folded[4]),
+            ]);
         }
         while at < whole.len() {
             let a = limbs(&whole[at], high);
