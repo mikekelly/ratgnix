@@ -10,6 +10,7 @@ use crate::hpack::List;
 use http::chars::{self, TARGET, TOKEN, VALUE};
 use http::emit::Writer;
 use http::head;
+use http::request::{MAX_METHOD, MAX_TARGET};
 
 /// The head is written.
 pub const READY: u16 = 0;
@@ -143,6 +144,8 @@ pub fn build(list: &List, end_stream: bool, out: &mut Writer) -> Built {
     let mut has_length = false;
     let mut length = 0u64;
     let mut differs = false;
+    let mut host_seen = false;
+    let mut unsupported_expect = false;
     while i < list.count {
         let name = list.name(i);
         let value = list.value(i);
@@ -152,7 +155,9 @@ pub fn build(list: &List, end_stream: bool, out: &mut Writer) -> Built {
         if exact(name, b"content-length") {
             match head::length_value(value) {
                 Some(given) => {
-                    if has_length && given != length {
+                    if has_length {
+                        // The HTTP/1 ingress policy rejects repeated
+                        // lengths, including repetitions of the same value.
                         differs = true;
                     }
                     has_length = true;
@@ -161,8 +166,15 @@ pub fn build(list: &List, end_stream: bool, out: &mut Writer) -> Built {
                 None => differs = true,
             }
         }
-        if authority != NONE && exact(name, b"host") && !chars::same(value, list.value(authority)) {
-            differs = true;
+        if exact(name, b"host") {
+            if host_seen || !head::valid_host(value)
+                || (authority != NONE && !head::same_name(value, list.value(authority))) {
+                differs = true;
+            }
+            host_seen = true;
+        }
+        if exact(name, b"expect") && !chars::same(value, b"100-continue") {
+            unsupported_expect = true;
         }
         i += 1;
     }
@@ -192,19 +204,33 @@ pub fn build(list: &List, end_stream: bool, out: &mut Writer) -> Built {
     if !chars::same(scheme, b"http") && !chars::same(scheme, b"https") {
         return refused(400);
     }
-    if differs || !all(path, TARGET) {
+    // Never let the subsequent HTTP/1 parser derive a new authority from
+    // an absolute-form target supplied as :path (RFC 9113 section 8.3.1).
+    // This server supports origin-form paths. OPTIONS * remains unsupported.
+    if differs || method.len() > MAX_METHOD || path[0] != b'/' || !all(path, TARGET) || path.contains(&b'#') {
+        return refused(400);
+    }
+    if path.len() > MAX_TARGET {
+        return refused(414);
+    }
+    if authority == NONE && !host_seen {
         return refused(400);
     }
     if authority != NONE && !head::valid_host(list.value(authority)) {
         return refused(400);
     }
+    if unsupported_expect {
+        return refused(417);
+    }
 
+    let mut fields = 0usize;
     out.put(method);
     out.byte(b' ');
     out.put(path);
     out.put(b" HTTP/1.1\r\n");
     if authority != NONE {
         out.field(b"host", list.value(authority));
+        fields += 1;
     }
     let mut cookies = false;
     i = regular;
@@ -214,6 +240,7 @@ pub fn build(list: &List, end_stream: bool, out: &mut Writer) -> Built {
             // One field holds every cookie, as HTTP/1 servers expect.
             if !cookies {
                 cookies = true;
+                fields += 1;
                 out.put(b"cookie: ");
                 out.put(list.value(i));
                 let mut j = i + 1;
@@ -228,14 +255,16 @@ pub fn build(list: &List, end_stream: bool, out: &mut Writer) -> Built {
             }
         } else if authority == NONE || !exact(name, b"host") {
             out.field(name, list.value(i));
+            fields += 1;
         }
         i += 1;
     }
     if !end_stream && !has_length {
         out.put(b"transfer-encoding: chunked\r\n");
+        fields += 1;
     }
     out.put(b"\r\n");
-    if out.full || out.length > head::MAX_HEAD {
+    if out.full || out.length > head::MAX_HEAD || fields > head::MAX_FIELDS {
         return refused(431);
     }
     Built { status: READY, has_length, length }
@@ -246,7 +275,10 @@ pub fn build(list: &List, end_stream: bool, out: &mut Writer) -> Built {
 pub fn valid_trailers(list: &List) -> bool {
     let mut i = 0;
     while i < list.count {
-        if !valid_name(list.name(i)) || !valid_value(list.value(i)) {
+        let name = list.name(i);
+        let value = list.value(i);
+        if !valid_name(name) || !valid_value(value) || connection_specific(name, value)
+            || exact(name, b"content-length") || exact(name, b"host") || exact(name, b"te") {
             return false;
         }
         i += 1;

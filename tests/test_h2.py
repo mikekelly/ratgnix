@@ -532,7 +532,7 @@ HOST = re.compile(rb"^(\[[0-9a-fA-F:.]+\]|(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9a-f
 
 def valid_host(host):
     """A name or a bracketed IPv6 address, then perhaps a port."""
-    found = HOST.match(host)
+    found = HOST.fullmatch(host)
     if not found or len(host) > 255:
         return False
     if host.startswith(b"["):
@@ -561,7 +561,7 @@ def build(fields, end_stream):
     lengths = []
     differs = False
     for name, value in regular:
-        if not TOKEN.match(name) or not VALUE.match(value) or value[:1] in (b" ", b"\t") or value[-1:] in (b" ", b"\t"):
+        if not TOKEN.fullmatch(name) or not VALUE.fullmatch(value) or value[:1] in (b" ", b"\t") or value[-1:] in (b" ", b"\t"):
             return 1
         if name in (b"connection", b"keep-alive", b"proxy-connection", b"transfer-encoding", b"upgrade"):
             return 1
@@ -574,10 +574,11 @@ def build(fields, end_stream):
                 lengths.append(int(value))
         if name == b"host" and authority is not None and value.lower() != authority.lower():
             differs = True
-    if len(set(lengths)) > 1:
+    hosts = [value for name, value in regular if name == b"host"]
+    if len(lengths) > 1 or len(hosts) > 1 or any(not valid_host(host) for host in hosts):
         differs = True
     method = pseudo.get(b":method")
-    if not method or not re.match(rb"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$", method):
+    if not method or not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+", method):
         return 1
     if method == b"CONNECT":
         return 405
@@ -587,10 +588,17 @@ def build(fields, end_stream):
         return 1
     if pseudo[b":scheme"].lower() not in (b"http", b"https"):
         return 400
-    if differs or not re.match(rb"^[\x21-\x7e]+$", pseudo[b":path"]):
+    path = pseudo[b":path"]
+    if differs or len(method) > 32 or not re.fullmatch(rb"/[\x21-\x7e]*", path) or b"#" in path:
+        return 400
+    if len(path) > 8192:
+        return 414
+    if authority is None and not hosts:
         return 400
     if authority is not None and not valid_host(authority):
         return 400
+    if any(name == b"expect" and value.lower() != b"100-continue" for name, value in regular):
+        return 417
     lines = [method + b" " + pseudo[b":path"] + b" HTTP/1.1"]
     if authority is not None:
         lines.append(b"host: " + authority)
@@ -605,7 +613,7 @@ def build(fields, end_stream):
     if not end_stream and not lengths:
         lines.append(b"transfer-encoding: chunked")
     head = b"\r\n".join(lines) + b"\r\n\r\n"
-    if len(head) > 16384:
+    if len(head) > 16384 or len(lines) - 1 > 100:
         return 431
     return (0, bool(lengths), lengths[-1] if lengths else 0, head)
 
@@ -663,7 +671,7 @@ class Requests(unittest.TestCase):
         self.assertEqual(got[1], (0, True, 12, b"POST /in HTTP/1.1\r\nhost: a.test:8443\r\ncontent-length: 12\r\n\r\n"))
         self.assertEqual(got[2][:3], (0, True, 0))
         self.assertEqual(got[3], 1)
-        self.assertEqual(got[4][:3], (0, True, 12))
+        self.assertEqual(got[4], 400)
         self.assertEqual(got[5:], [400, 400, 400, 400])
 
     def test_cookies_become_one_field(self):
@@ -684,10 +692,25 @@ class Requests(unittest.TestCase):
         self.assertEqual(got[0][3], b"GET / HTTP/1.1\r\nhost: example.test\r\n\r\n")
         self.assertEqual(got[1], 400)
         self.assertEqual(got[2][3], b"GET / HTTP/1.1\r\nhost: only.test\r\n\r\n")
-        # With no authority at all the HTTP/1 parser refuses it, as it does
-        # an HTTP/1.1 request without Host.
-        self.assertEqual(got[3][3], b"GET / HTTP/1.1\r\n\r\n")
+        self.assertEqual(got[3], 400)
         self.assertEqual(got[4:], [400, 400, 400])
+
+    def test_target_cannot_replace_authority(self):
+        cases = [GET[:2] + [(b":path", path)] + GET[3:] for path in
+                 (b"http://other.test/", b"https://other.test/path", b"relative", b"/a#fragment")]
+        cases += [GET + [(b"host", b"example.test")] * 2,
+                  GET[:3] + [(b"host", b"[:::]")]]
+        self.assertEqual(self.check([(case, True) for case in cases]), [400] * len(cases))
+        fields = GET[:3] + [(b":authority", b"Example.TEST"), (b"host", b"example.test")]
+        self.assertEqual(self.check([(fields, True)])[0][3], b"GET / HTTP/1.1\r\nhost: Example.TEST\r\n\r\n")
+
+    def test_translation_limits_match_ingress(self):
+        self.assertEqual(self.check([
+            ([(b":method", b"x" * 33)] + GET[1:], True),
+            (GET[:2] + [(b":path", b"/" + b"a" * 8192)] + GET[3:], True),
+            (GET + [(b"expect", b"unsupported")], True),
+            (GET + [(b"x", b"")] * 99, False),
+        ]), [400, 414, 417, 431])
 
     def test_malformed(self):
         cases = [
@@ -780,17 +803,19 @@ class Requests(unittest.TestCase):
             kept = [name for name, _ in fields if not name.startswith(b":") and name != b"cookie" and (name != b"host" or b":authority" not in given)]
             extra = (b":authority" in given) + any(name == b"cookie" for name, _ in fields) + (not end_stream and not result[1])
             self.assertEqual(len(lines), len(kept) + extra, result[3])
-            self.assertIn(facts["status"], (b"0", b"400", b"501"), result[3])
-            if facts["status"] == b"0":
-                self.assertEqual(facts["method"], method)
-                self.assertEqual(facts["target"], target)
+            self.assertEqual(facts["status"], b"0", result[3])
+            self.assertEqual(facts["method"], method)
+            self.assertEqual(facts["target"], target)
+            self.assertEqual(facts["authority"], given.get(b":authority", given.get(b"host")))
 
     def test_largest_list_fits_a_head(self):
         # The longest head a list of the allowed size can make: many short
         # fields, each four bytes longer as a line than as a pair.
         fields = GET + [(b"a", b"")] * 123
-        got = self.check([(fields, False), (GET + [(b"a", b"v" * 16000)], False)])
-        self.assertEqual(got[0][0], 0)
+        got = self.check([(fields, False), (GET + [(b"a", b"v" * 16000)], False),
+                          (GET + [(b"a", b"")] * 99, True)])
+        self.assertEqual(got[0], 431)
+        self.assertEqual(got[2][0], 0)
         self.assertEqual(got[1][0], 0)
         self.assertLess(len(got[1][3]), 16384)
 
@@ -803,6 +828,10 @@ class Requests(unittest.TestCase):
             ([(b"x", b"a\nb")], True),
         ], "trailers")
         self.assertEqual(got, [True, True, False, False, False])
+        forbidden = [b"connection", b"keep-alive", b"proxy-connection", b"transfer-encoding",
+                     b"upgrade", b"content-length", b"host", b"te"]
+        self.assertEqual(built([([(name, b"1")], True) for name in forbidden], "trailers"),
+                         [False] * len(forbidden))
 
 
 class Responses(unittest.TestCase):
