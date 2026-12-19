@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# A harness that tests drive. See src/main.rt.
+rattle_binary(
+    name = "h2check",
+    deps = [
+        "//crates/h2",
+        "//crates/http",
+        "@rattle//library/std",
+    ],
+)

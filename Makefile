@@ -4,7 +4,7 @@ RATTLE ?= ../rattle/rattle
 OUT ?= build
 BAZEL ?= bazel
 
-.PHONY: all check dev fast h1check test loadgen
+.PHONY: all check dev fast h1check h2check test loadgen
 all: check
 
 check:
@@ -19,26 +19,33 @@ inputs := core=$(libs)/core/src/lib.rt \
           alloc=$(libs)/alloc/src/lib.rt,core,global \
           std=$(libs)/std/src/lib.rt,core,access,alloc,global,heap,os
 
-crates := http=crates/http/src/lib.rt,core,std
+crates := http=crates/http/src/lib.rt,core,std \
+          h2=crates/h2/src/lib.rt,core,std,http
 
 fast: flags = -O3 --whole-program
 dev fast:
 	mkdir -p $(OUT)
 	$(RATTLE)/build/rattle build --unproved $(flags) --crate-name ratgnix \
 		--library-crates core,os,access,heap,global,alloc,std \
-		--output $(OUT)/ratgnix-$@ $(inputs) $(crates) ratgnix=src/main.rt,core,std,http
+		--output $(OUT)/ratgnix-$@ $(inputs) $(crates) ratgnix=src/main.rt,core,std,http,h2
 
-# The harness that tests drive: see tools/h1check/src/main.rt.
+# The harnesses that tests drive: see tools/h1check and tools/h2check.
 h1check:
 	mkdir -p $(OUT)
 	$(RATTLE)/build/rattle build --unproved --crate-name h1check \
 		--library-crates core,os,access,heap,global,alloc,std \
 		--output $(OUT)/h1check $(inputs) $(crates) h1check=tools/h1check/src/main.rt,core,std,http
 
-# Runs the suite against the unproved build. Set RATGNIX and H1CHECK to test
-# other executables, such as the ones `make check` leaves in bazel-bin.
-test: dev h1check
-	RATGNIX=$(abspath $(OUT))/ratgnix-dev H1CHECK=$(abspath $(OUT))/h1check \
+h2check:
+	mkdir -p $(OUT)
+	$(RATTLE)/build/rattle build --unproved --crate-name h2check \
+		--library-crates core,os,access,heap,global,alloc,std \
+		--output $(OUT)/h2check $(inputs) $(crates) h2check=tools/h2check/src/main.rt,core,std,http,h2
+
+# Runs the suite against the unproved build. Set RATGNIX, H1CHECK and H2CHECK
+# to test other executables, such as the ones `make check` leaves in bazel-bin.
+test: dev h1check h2check
+	RATGNIX=$(abspath $(OUT))/ratgnix-dev H1CHECK=$(abspath $(OUT))/h1check H2CHECK=$(abspath $(OUT))/h2check \
 		python3 -m unittest discover -s tests $(TESTFLAGS)
 
 # A small load generator for tools/bench.py. See its first lines.

@@ -1,0 +1,146 @@
+//! A test harness for the `h2` crate. It reads bytes on standard input and
+//! prints what the crate decides, one fact per line, for tests to compare.
+//!
+//!   h2check hpack      decode length-prefixed header blocks with one table
+//!   h2check frames     read the frame headers in a run of frames
+//!   h2check written    print the frames this server writes, as bytes
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use h2::frame;
+use h2::hpack::{self, List, Table};
+use http::emit::Writer;
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+
+fn escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8] = b"0123456789abcdef";
+    for &byte in bytes {
+        if byte >= 0x20 && byte < 0x7f && byte != b'\\' {
+            out.push(byte);
+        } else {
+            out.push(b'\\');
+            out.push(b'x');
+            out.push(HEX[(byte >> 4) as usize]);
+            out.push(HEX[(byte & 15) as usize]);
+        }
+    }
+}
+
+fn line(out: &mut Vec<u8>, key: &str, value: &[u8]) {
+    out.extend_from_slice(key.as_bytes());
+    out.push(b'=');
+    escaped(out, value);
+    out.push(b'\n');
+}
+
+fn number(out: &mut Vec<u8>, key: &str, value: u64) {
+    line(out, key, value.to_string().as_bytes());
+}
+
+/// Each input is four bytes of length, low byte first, and then its bytes.
+fn inputs(input: &[u8]) -> Vec<&[u8]> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at + 4 <= input.len() {
+        let length = input[at] as usize | (input[at + 1] as usize) << 8 | (input[at + 2] as usize) << 16 | (input[at + 3] as usize) << 24;
+        at += 4;
+        if length > input.len() - at {
+            break;
+        }
+        found.push(&input[at..at + length]);
+        at += length;
+    }
+    found
+}
+
+fn check_hpack(input: &[u8], out: &mut Vec<u8>) {
+    let mut table = Table::new();
+    let mut list = List::new();
+    for block in inputs(input) {
+        let status = hpack::decode(block, &mut table, &mut list);
+        number(out, "status", status as u64);
+        if status == hpack::DECODED {
+            let mut i = 0;
+            while i < list.count {
+                line(out, "name", list.name(i));
+                line(out, "value", list.value(i));
+                i += 1;
+            }
+        }
+        number(out, "size", table.size() as u64);
+        let mut i = 0;
+        while i < table.count() {
+            if let Some((name, value)) = table.entry(i) {
+                line(out, "entry", name);
+                line(out, "holds", value);
+            }
+            i += 1;
+        }
+        out.extend_from_slice(b"--\n");
+    }
+}
+
+fn check_frames(input: &[u8], out: &mut Vec<u8>) {
+    let mut at = 0;
+    while let Some(header) = frame::header(&input[at..]) {
+        number(out, "length", header.length as u64);
+        number(out, "kind", header.kind as u64);
+        number(out, "flags", header.flags as u64);
+        number(out, "stream", header.stream as u64);
+        at += frame::HEADER;
+        if header.length > input.len() - at {
+            line(out, "payload", b"short");
+            break;
+        }
+        let payload = &input[at..at + header.length];
+        match frame::content(payload, header.flags, header.kind == frame::HEADERS) {
+            Some((start, end)) => {
+                number(out, "start", start as u64);
+                number(out, "end", end as u64);
+            }
+            None => line(out, "content", b"bad"),
+        }
+        number(out, "word", frame::word(payload, 0) as u64);
+        at += header.length;
+    }
+    number(out, "left", (input.len() - at) as u64);
+}
+
+fn written(input: &[u8], out: &mut Vec<u8>) {
+    let mut buffer = vec![0u8; 65536];
+    let mut writer = Writer::new(&mut buffer, 0);
+    frame::greeting(&mut writer, 128, 16384, 16384);
+    frame::settings_ack(&mut writer);
+    frame::ping_ack(&mut writer, b"12345678");
+    frame::window_update(&mut writer, 7, 0x1234_5678);
+    frame::rst_stream(&mut writer, 0x7fff_ffff, frame::REFUSED_STREAM);
+    frame::goaway(&mut writer, 0x0102_0304, frame::ENHANCE_YOUR_CALM);
+    frame::headers(&mut writer, 5, input, true);
+    frame::headers(&mut writer, 9, b"", false);
+    let length = writer.length;
+    let full = writer.full;
+    number(out, "full", full as u64);
+    number(out, "size", frame::headers_size(input.len()) as u64);
+    line(out, "bytes", &buffer[..length]);
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let mut input = Vec::new();
+    if io::stdin().read_to_end(&mut input).is_err() || args.len() < 2 {
+        return ExitCode::FAILURE;
+    }
+    let mut out = Vec::new();
+    if args[1] == "hpack" {
+        check_hpack(&input, &mut out);
+    } else if args[1] == "frames" {
+        check_frames(&input, &mut out);
+    } else if args[1] == "written" {
+        written(&input, &mut out);
+    } else {
+        return ExitCode::FAILURE;
+    }
+    let _ = io::stdout().write_all(&out);
+    ExitCode::SUCCESS
+}

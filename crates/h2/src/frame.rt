@@ -1,0 +1,189 @@
+//! Frames of RFC 9113: the nine-byte header, the types and flags, and the
+//! frames this server writes.
+#![dialect(Rust)]
+
+use http::emit::Writer;
+
+pub const DATA: u8 = 0;
+pub const HEADERS: u8 = 1;
+pub const PRIORITY: u8 = 2;
+pub const RST_STREAM: u8 = 3;
+pub const SETTINGS: u8 = 4;
+pub const PUSH_PROMISE: u8 = 5;
+pub const PING: u8 = 6;
+pub const GOAWAY: u8 = 7;
+pub const WINDOW_UPDATE: u8 = 8;
+pub const CONTINUATION: u8 = 9;
+
+pub const END_STREAM: u8 = 0x1;
+pub const ACK: u8 = 0x1;
+pub const END_HEADERS: u8 = 0x4;
+pub const PADDED: u8 = 0x8;
+pub const HAS_PRIORITY: u8 = 0x20;
+
+pub const NO_ERROR: u32 = 0;
+pub const PROTOCOL_ERROR: u32 = 1;
+pub const INTERNAL_ERROR: u32 = 2;
+pub const FLOW_CONTROL_ERROR: u32 = 3;
+pub const STREAM_CLOSED: u32 = 5;
+pub const FRAME_SIZE_ERROR: u32 = 6;
+pub const REFUSED_STREAM: u32 = 7;
+pub const CANCEL: u32 = 8;
+pub const COMPRESSION_ERROR: u32 = 9;
+pub const ENHANCE_YOUR_CALM: u32 = 11;
+
+pub const SETTINGS_ENABLE_PUSH: u16 = 2;
+pub const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 3;
+pub const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 4;
+pub const SETTINGS_MAX_FRAME_SIZE: u16 = 5;
+pub const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 6;
+
+/// The length of a frame header.
+pub const HEADER: usize = 9;
+/// The largest payload this server accepts and sends: the protocol's default.
+pub const MAX_PAYLOAD: usize = 16384;
+/// The largest flow-control window.
+pub const MAX_WINDOW: i64 = 0x7fff_ffff;
+/// What a client sends first.
+pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+pub struct Header {
+    pub length: usize,
+    pub kind: u8,
+    pub flags: u8,
+    pub stream: u32,
+}
+
+/// The frame header at the start of `bytes`, if nine bytes are there.
+pub fn header(bytes: &[u8]) -> Option<Header> {
+    if bytes.len() < HEADER {
+        return None;
+    }
+    Some(Header {
+        length: (bytes[0] as usize) << 16 | (bytes[1] as usize) << 8 | bytes[2] as usize,
+        kind: bytes[3],
+        flags: bytes[4],
+        stream: word(bytes, 5) & 0x7fff_ffff,
+    })
+}
+
+/// The big-endian word at `at`, or zero if it isn't all there.
+pub fn word(bytes: &[u8], at: usize) -> u32 {
+    if bytes.len() < 4 || at > bytes.len() - 4 {
+        return 0;
+    }
+    (bytes[at] as u32) << 24 | (bytes[at + 1] as u32) << 16 | (bytes[at + 2] as u32) << 8 | bytes[at + 3] as u32
+}
+
+fn put_word(out: &mut Writer, value: u32) {
+    out.byte((value >> 24) as u8);
+    out.byte((value >> 16) as u8);
+    out.byte((value >> 8) as u8);
+    out.byte(value as u8);
+}
+
+pub fn put_header(out: &mut Writer, length: usize, kind: u8, flags: u8, stream: u32) {
+    out.byte((length >> 16) as u8);
+    out.byte((length >> 8) as u8);
+    out.byte(length as u8);
+    out.byte(kind);
+    out.byte(flags);
+    put_word(out, stream & 0x7fff_ffff);
+}
+
+/// This server's settings, and room on the connection for every stream's
+/// window at once: each stream's own window is what bounds memory.
+pub fn greeting(out: &mut Writer, streams: u32, window: u32, header_list: u32) {
+    put_header(out, 18, SETTINGS, 0, 0);
+    out.byte(0);
+    out.byte(SETTINGS_MAX_CONCURRENT_STREAMS as u8);
+    put_word(out, streams);
+    out.byte(0);
+    out.byte(SETTINGS_INITIAL_WINDOW_SIZE as u8);
+    put_word(out, window);
+    out.byte(0);
+    out.byte(SETTINGS_MAX_HEADER_LIST_SIZE as u8);
+    put_word(out, header_list);
+    window_update(out, 0, 0x7fff_ffff - 65535);
+}
+
+pub fn settings_ack(out: &mut Writer) {
+    put_header(out, 0, SETTINGS, ACK, 0);
+}
+
+pub fn ping_ack(out: &mut Writer, payload: &[u8]) {
+    put_header(out, 8, PING, ACK, 0);
+    out.put(payload);
+}
+
+pub fn window_update(out: &mut Writer, stream: u32, increment: u32) {
+    put_header(out, 4, WINDOW_UPDATE, 0, stream);
+    put_word(out, increment & 0x7fff_ffff);
+}
+
+pub fn rst_stream(out: &mut Writer, stream: u32, code: u32) {
+    put_header(out, 4, RST_STREAM, 0, stream);
+    put_word(out, code);
+}
+
+pub fn goaway(out: &mut Writer, last: u32, code: u32) {
+    put_header(out, 8, GOAWAY, 0, 0);
+    put_word(out, last & 0x7fff_ffff);
+    put_word(out, code);
+}
+
+/// A header block as one HEADERS frame and as many CONTINUATION frames as
+/// its length needs.
+pub fn headers(out: &mut Writer, stream: u32, block: &[u8], end_stream: bool) {
+    let mut at = 0;
+    let mut kind = HEADERS;
+    loop {
+        let left = block.len() - at;
+        let size = if left > MAX_PAYLOAD { MAX_PAYLOAD } else { left };
+        let mut flags = 0;
+        if kind == HEADERS && end_stream {
+            flags |= END_STREAM;
+        }
+        if size == left {
+            flags |= END_HEADERS;
+        }
+        put_header(out, size, kind, flags, stream);
+        out.put(&block[at..at + size]);
+        at += size;
+        kind = CONTINUATION;
+        if at >= block.len() {
+            return;
+        }
+    }
+}
+
+/// The bytes that `headers` writes for a block of this length.
+pub fn headers_size(block: usize) -> usize {
+    let frames = if block == 0 { 1 } else { (block + MAX_PAYLOAD - 1) / MAX_PAYLOAD };
+    block + frames * HEADER
+}
+
+/// Where the content of a DATA or HEADERS payload lies, between its padding
+/// length, its priority fields and its padding. None if they don't fit.
+pub fn content(payload: &[u8], flags: u8, priority: bool) -> Option<(usize, usize)> {
+    let mut start = 0;
+    let mut end = payload.len();
+    if flags & PADDED != 0 {
+        if end == 0 {
+            return None;
+        }
+        let padding = payload[0] as usize;
+        start = 1;
+        if padding > end - start {
+            return None;
+        }
+        end -= padding;
+    }
+    if priority && flags & HAS_PRIORITY != 0 {
+        if end - start < 5 {
+            return None;
+        }
+        start += 5;
+    }
+    Some((start, end))
+}

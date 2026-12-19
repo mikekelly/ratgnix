@@ -1,0 +1,486 @@
+//! HPACK, RFC 7541: decoding a client's header blocks, with its dynamic
+//! table, and encoding this server's, which use no table of their own.
+#![dialect(Rust)]
+
+use crate::tables::{self, ACCEPTS, EMITS, FAILS, STATIC_COUNT};
+use http::emit::Writer;
+
+/// The dynamic table size this server allows a client: the protocol's default.
+pub const MAX_TABLE: usize = 4096;
+/// What an entry costs beyond its name and value.
+const OVERHEAD: usize = 32;
+const MAX_ENTRIES: usize = MAX_TABLE / OVERHEAD;
+/// Entries are stored end to end. When the end of the space is reached the
+/// live ones are moved back to its start.
+const SPACE: usize = 2 * MAX_TABLE;
+
+/// The largest header list a block may decode to, counted as the RFC does:
+/// each field's name and value and 32 more. This is what the server's
+/// settings announce.
+pub const MAX_LIST: usize = 16384;
+/// The most fields in a header list.
+pub const MAX_LIST_FIELDS: usize = 128;
+
+/// The largest integer a block may hold. Nothing valid comes near it.
+const MAX_INTEGER: usize = 1 << 24;
+
+pub const DECODED: u8 = 0;
+/// The block breaks HPACK's rules. The connection has to end, because the
+/// table can no longer be trusted to match the client's.
+pub const MALFORMED: u8 = 1;
+/// The block holds more than a list may. The connection has to end here
+/// too: decoding stopped, so the table is behind the client's.
+pub const TOO_LARGE: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct Entry {
+    start: u16,
+    name: u16,
+    value: u16,
+}
+
+pub struct Table {
+    space: Vec<u8>,
+    entries: [Entry; MAX_ENTRIES],
+    /// The oldest entry's place in `entries`, which is used as a ring.
+    oldest: usize,
+    count: usize,
+    /// Where the next entry's bytes go.
+    used: usize,
+    /// The sum of each entry's name, value and overhead.
+    size: usize,
+    /// The size the client last chose, at most `MAX_TABLE`.
+    limit: usize,
+}
+
+impl Table {
+    pub fn new() -> Table {
+        Table {
+            space: vec![0u8; SPACE],
+            entries: [Entry { start: 0, name: 0, value: 0 }; MAX_ENTRIES],
+            oldest: 0,
+            count: 0,
+            used: 0,
+            size: 0,
+            limit: MAX_TABLE,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.oldest = 0;
+        self.count = 0;
+        self.used = 0;
+        self.size = 0;
+        self.limit = MAX_TABLE;
+    }
+
+    fn evict(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        let entry = self.entries[self.oldest % MAX_ENTRIES];
+        let cost = entry.name as usize + entry.value as usize + OVERHEAD;
+        self.size = if self.size > cost { self.size - cost } else { 0 };
+        self.oldest = (self.oldest + 1) % MAX_ENTRIES;
+        self.count -= 1;
+        if self.count == 0 {
+            self.used = 0;
+            self.size = 0;
+        }
+    }
+
+    fn resize(&mut self, limit: usize) {
+        self.limit = limit;
+        while self.size > self.limit {
+            self.evict();
+        }
+    }
+
+    /// Adds an entry as the newest, evicting the oldest until it fits. An
+    /// entry larger than the whole table empties it, as the RFC says.
+    fn insert(&mut self, name: &[u8], value: &[u8]) {
+        let bytes = name.len() + value.len();
+        let cost = bytes + OVERHEAD;
+        if cost > self.limit {
+            while self.count > 0 {
+                self.evict();
+            }
+            return;
+        }
+        while self.size + cost > self.limit || self.count == MAX_ENTRIES {
+            self.evict();
+        }
+        if self.used + bytes > SPACE {
+            // Move the live entries to the start. They take at most `limit`
+            // bytes, so the new one fits after them.
+            let first = if self.count == 0 { self.used } else { self.entries[self.oldest % MAX_ENTRIES].start as usize };
+            if first <= self.used {
+                self.space.copy_within(first..self.used, 0);
+                self.used -= first;
+                let mut i = 0;
+                while i < self.count {
+                    let at = (self.oldest + i) % MAX_ENTRIES;
+                    let start = self.entries[at].start as usize;
+                    self.entries[at].start = if start >= first { (start - first) as u16 } else { 0 };
+                    i += 1;
+                }
+            }
+        }
+        if self.used + bytes > SPACE {
+            return;
+        }
+        let start = self.used;
+        self.space[start..start + name.len()].copy_from_slice(name);
+        self.space[start + name.len()..start + bytes].copy_from_slice(value);
+        self.used += bytes;
+        let at = (self.oldest + self.count) % MAX_ENTRIES;
+        self.entries[at] = Entry { start: start as u16, name: name.len() as u16, value: value.len() as u16 };
+        self.count += 1;
+        self.size += cost;
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The entry at a dynamic index, where 0 is the newest.
+    pub fn entry(&self, index: usize) -> Option<(&[u8], &[u8])> {
+        if index >= self.count {
+            return None;
+        }
+        let entry = self.entries[(self.oldest + self.count - 1 - index) % MAX_ENTRIES];
+        let start = entry.start as usize;
+        let middle = start + entry.name as usize;
+        let end = middle + entry.value as usize;
+        if end > self.space.len() {
+            return None;
+        }
+        Some((&self.space[start..middle], &self.space[middle..end]))
+    }
+}
+
+/// A decoded field: where its name and value lie in a list's bytes.
+#[derive(Clone, Copy)]
+pub struct Field {
+    pub name: (u16, u16),
+    pub value: (u16, u16),
+}
+
+/// A decoded header list.
+pub struct List {
+    bytes: Vec<u8>,
+    length: usize,
+    fields: [Field; MAX_LIST_FIELDS],
+    pub count: usize,
+    /// The list's size as the RFC counts it.
+    pub size: usize,
+}
+
+impl List {
+    pub fn new() -> List {
+        List {
+            bytes: vec![0u8; MAX_LIST],
+            length: 0,
+            fields: [Field { name: (0, 0), value: (0, 0) }; MAX_LIST_FIELDS],
+            count: 0,
+            size: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.length = 0;
+        self.count = 0;
+        self.size = 0;
+    }
+
+    pub fn name(&self, index: usize) -> &[u8] {
+        if index >= self.count || index >= MAX_LIST_FIELDS {
+            return b"";
+        }
+        let (start, end) = self.fields[index].name;
+        self.slice(start as usize, end as usize)
+    }
+
+    pub fn value(&self, index: usize) -> &[u8] {
+        if index >= self.count || index >= MAX_LIST_FIELDS {
+            return b"";
+        }
+        let (start, end) = self.fields[index].value;
+        self.slice(start as usize, end as usize)
+    }
+
+    fn slice(&self, start: usize, end: usize) -> &[u8] {
+        if start > end || end > self.bytes.len() {
+            return b"";
+        }
+        &self.bytes[start..end]
+    }
+}
+
+/// An integer with a prefix of `bits` bits, starting at `*at`.
+fn integer(block: &[u8], at: &mut usize, bits: u32) -> Option<usize> {
+    if *at >= block.len() {
+        return None;
+    }
+    let mask = (1usize << bits) - 1;
+    let mut value = block[*at] as usize & mask;
+    *at += 1;
+    if value < mask {
+        return Some(value);
+    }
+    let mut shift = 0u32;
+    loop {
+        if *at >= block.len() || shift > 21 {
+            return None;
+        }
+        let byte = block[*at] as usize;
+        *at += 1;
+        value += (byte & 0x7f) << shift;
+        shift += 7;
+        if value > MAX_INTEGER {
+            return None;
+        }
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+}
+
+/// A string literal starting at `*at`, decoded to `out[to..]`. Returns its
+/// decoded length, or why it has none.
+fn string(block: &[u8], at: &mut usize, out: &mut [u8], to: usize) -> Result<usize, u8> {
+    if *at >= block.len() {
+        return Err(MALFORMED);
+    }
+    let huffman = block[*at] & 0x80 != 0;
+    let length = match integer(block, at, 7) {
+        Some(length) => length,
+        None => return Err(MALFORMED),
+    };
+    if *at > block.len() || length > block.len() - *at {
+        return Err(MALFORMED);
+    }
+    let source = &block[*at..*at + length];
+    *at += length;
+    let room = if to <= out.len() { out.len() - to } else { 0 };
+    if !huffman {
+        if length > room {
+            return Err(TOO_LARGE);
+        }
+        out[to..to + length].copy_from_slice(source);
+        return Ok(length);
+    }
+    let mut state = 0usize;
+    let mut accepts = true;
+    let mut written = 0usize;
+    let mut i = 0;
+    while i < source.len() {
+        let byte = source[i] as usize;
+        i += 1;
+        let mut half = 0;
+        while half < 2 {
+            let nibble = if half == 0 { byte >> 4 } else { byte & 15 };
+            half += 1;
+            let step = tables::DECODE[(state & 255) * 16 + nibble];
+            if step & FAILS != 0 {
+                return Err(MALFORMED);
+            }
+            if step & EMITS != 0 {
+                if written >= room {
+                    return Err(TOO_LARGE);
+                }
+                out[to + written] = (step >> 8) as u8;
+                written += 1;
+            }
+            state = (step & 255) as usize;
+            accepts = step & ACCEPTS != 0;
+        }
+    }
+    if !accepts {
+        return Err(MALFORMED);
+    }
+    Ok(written)
+}
+
+/// Decodes one header block into `list`, updating the client's table.
+/// Stops at the first field that the list has no room for, so the work is
+/// bounded by the block's length and the list's.
+pub fn decode(block: &[u8], table: &mut Table, list: &mut List) -> u8 {
+    list.clear();
+    let mut at = 0;
+    let mut fields_seen = false;
+    while at < block.len() {
+        let first = block[at];
+        if first & 0xe0 == 0x20 {
+            // A table size update, allowed only before the first field.
+            let limit = match integer(block, &mut at, 5) {
+                Some(limit) => limit,
+                None => return MALFORMED,
+            };
+            if fields_seen || limit > MAX_TABLE {
+                return MALFORMED;
+            }
+            table.resize(limit);
+            continue;
+        }
+        fields_seen = true;
+        if list.count >= MAX_LIST_FIELDS {
+            return TOO_LARGE;
+        }
+        let base = list.length;
+        if base > list.bytes.len() {
+            return TOO_LARGE;
+        }
+        let room = list.bytes.len() - base;
+        let name_length;
+        let value_length;
+        let adds = first & 0xc0 == 0x40;
+        if first & 0x80 != 0 {
+            let index = match integer(block, &mut at, 7) {
+                Some(index) => index,
+                None => return MALFORMED,
+            };
+            let found = if index == 0 {
+                None
+            } else if index <= STATIC_COUNT {
+                Some((tables::static_name(index), tables::static_value(index)))
+            } else {
+                table.entry(index - STATIC_COUNT - 1)
+            };
+            let (name, value) = match found {
+                Some(found) => found,
+                None => return MALFORMED,
+            };
+            name_length = name.len();
+            value_length = value.len();
+            if name_length + value_length > room {
+                return TOO_LARGE;
+            }
+            list.bytes[base..base + name_length].copy_from_slice(name);
+            list.bytes[base + name_length..base + name_length + value_length].copy_from_slice(value);
+        } else {
+            let bits = if adds { 6 } else { 4 };
+            let index = match integer(block, &mut at, bits) {
+                Some(index) => index,
+                None => return MALFORMED,
+            };
+            if index == 0 {
+                name_length = match string(block, &mut at, &mut list.bytes, base) {
+                    Ok(length) => length,
+                    Err(why) => return why,
+                };
+            } else {
+                let found = if index <= STATIC_COUNT {
+                    Some(tables::static_name(index))
+                } else {
+                    match table.entry(index - STATIC_COUNT - 1) {
+                        Some((name, _)) => Some(name),
+                        None => None,
+                    }
+                };
+                let name = match found {
+                    Some(name) => name,
+                    None => return MALFORMED,
+                };
+                name_length = name.len();
+                if name_length > room {
+                    return TOO_LARGE;
+                }
+                list.bytes[base..base + name_length].copy_from_slice(name);
+            }
+            value_length = match string(block, &mut at, &mut list.bytes, base + name_length) {
+                Ok(length) => length,
+                Err(why) => return why,
+            };
+        }
+        let end = base + name_length + value_length;
+        list.size += name_length + value_length + OVERHEAD;
+        if list.size > MAX_LIST || end > list.bytes.len() {
+            return TOO_LARGE;
+        }
+        if adds {
+            table.insert(&list.bytes[base..base + name_length], &list.bytes[base + name_length..end]);
+        }
+        list.fields[list.count] = Field { name: (base as u16, (base + name_length) as u16), value: ((base + name_length) as u16, end as u16) };
+        list.count += 1;
+        list.length = end;
+    }
+    DECODED
+}
+
+/// An integer with a prefix of `bits` bits, under the pattern `first`.
+pub fn put_integer(out: &mut Writer, first: u8, bits: u32, value: usize) {
+    let mask = (1usize << bits) - 1;
+    if value < mask {
+        out.byte(first | value as u8);
+        return;
+    }
+    out.byte(first | mask as u8);
+    let mut rest = value - mask;
+    while rest >= 128 {
+        out.byte((rest & 0x7f) as u8 | 0x80);
+        rest >>= 7;
+    }
+    out.byte(rest as u8);
+}
+
+/// The static table index of a response field's name, for the names that
+/// responses carry most. Zero for any other.
+fn common_name(name: &[u8]) -> usize {
+    let candidates: [usize; 16] = [28, 31, 33, 54, 24, 34, 44, 46, 55, 59, 26, 18, 36, 21, 22, 60];
+    let mut i = 0;
+    while i < candidates.len() {
+        if http::chars::same(name, tables::static_name(candidates[i])) {
+            return candidates[i];
+        }
+        i += 1;
+    }
+    0
+}
+
+/// A field as a literal that the client's table need not remember, with its
+/// name in lowercase and nothing Huffman coded.
+pub fn put_field(out: &mut Writer, name: &[u8], value: &[u8]) {
+    let index = common_name(name);
+    if index != 0 {
+        put_integer(out, 0x00, 4, index);
+    } else {
+        out.byte(0x00);
+        put_integer(out, 0x00, 7, name.len());
+        let mut i = 0;
+        while i < name.len() {
+            out.byte(http::chars::lower(name[i]));
+            i += 1;
+        }
+    }
+    put_integer(out, 0x00, 7, value.len());
+    out.put(value);
+}
+
+/// The `:status` field.
+pub fn put_status(out: &mut Writer, status: u16) {
+    let index = match status {
+        200 => 8,
+        204 => 9,
+        206 => 10,
+        304 => 11,
+        400 => 12,
+        404 => 13,
+        500 => 14,
+        _ => 0,
+    };
+    if index != 0 {
+        out.byte(0x80 | index);
+        return;
+    }
+    // A literal with the name of entry 8, `:status`.
+    out.byte(0x08);
+    out.byte(3);
+    out.byte(b'0' + (status / 100 % 10) as u8);
+    out.byte(b'0' + (status / 10 % 10) as u8);
+    out.byte(b'0' + (status % 10) as u8);
+}

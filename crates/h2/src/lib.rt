@@ -1,0 +1,9 @@
+//! HTTP/2 syntax with no IO: frames, HPACK, and the mapping between a
+//! header list and the HTTP/1 heads that the rest of the proxy works with.
+//! Everything here takes bytes and returns a decision.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod frame;
+pub mod hpack;
+pub mod tables;

@@ -12,6 +12,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BINARY = os.environ.get("RATGNIX", str(ROOT / "build" / "ratgnix-dev"))
 H1CHECK = os.environ.get("H1CHECK", str(ROOT / "build" / "h1check"))
+H2CHECK = os.environ.get("H2CHECK", str(ROOT / "build" / "h2check"))
 
 
 def free_port():
