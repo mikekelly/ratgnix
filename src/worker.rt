@@ -688,7 +688,7 @@ impl Worker {
             session_free.push((session_count - 1 - i) as u32);
             i += 1;
         }
-        let now = sys::now_ms();
+        let now = sys::now_ms()?;
         let mut worker = Worker {
             poller: poller as u32,
             listeners,
@@ -781,12 +781,17 @@ impl Worker {
             if count < 0 && count != sys::EINTR {
                 return false;
             }
-            self.now = sys::now_ms();
+            self.now = match sys::now_ms() {
+                Some(now) if now >= self.now => now,
+                _ => return false,
+            };
             let mut listeners = 0u32;
             let mut i = 0;
             while (i as isize) < count {
-                let token = sys::event_token(&events, i);
-                let mask = sys::event_mask(&events, i);
+                let (mask, token) = match sys::event_at(&events, i) {
+                    Some(event) => event,
+                    None => return false,
+                };
                 i += 1;
                 if token == STOP_TOKEN {
                     shared.stopping.store(true, Ordering::Relaxed);

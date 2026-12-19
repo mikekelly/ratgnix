@@ -37,6 +37,7 @@ pub struct Address {
 }
 
 impl Address {
+    #[never_panics]
     pub fn v4(ip: [u8; 4], port: u16) -> Address {
         let mut bytes = [0u8; 16];
         bytes[0] = AF_INET as u8;
@@ -49,6 +50,7 @@ impl Address {
         Address { v4: bytes, v6: [0u8; 28], is_v6: false }
     }
 
+    #[never_panics]
     pub fn v6(ip: [u8; 16], port: u16) -> Address {
         let mut bytes = [0u8; 28];
         bytes[0] = 10;
@@ -62,10 +64,12 @@ impl Address {
         Address { v4: [0u8; 16], v6: bytes, is_v6: true }
     }
 
+    #[never_panics]
     pub fn same(&self, other: &Address) -> bool {
         self.is_v6 == other.is_v6 && self.v4 == other.v4 && self.v6 == other.v6
     }
 
+    #[never_panics]
     pub fn port(&self) -> u16 {
         if self.is_v6 {
             ((self.v6[2] as u16) << 8) | self.v6[3] as u16
@@ -77,11 +81,13 @@ impl Address {
 
 const ONE: [u8; 4] = [1, 0, 0, 0];
 
+#[never_panics]
 pub fn close(fd: u32) {
     // The caller owns the descriptor and forgets it here.
     let _ = unsafe { linux::close(fd) };
 }
 
+#[never_panics]
 fn stream_socket(is_v6: bool) -> isize {
     if is_v6 {
         linux::socket(10, 0x8_0801, 0)
@@ -91,6 +97,7 @@ fn stream_socket(is_v6: bool) -> isize {
 }
 
 /// A nonblocking listener that shares its port with other workers' listeners.
+#[never_panics]
 pub fn listen(address: &Address, backlog: u32) -> isize {
     let made = stream_socket(address.is_v6);
     if made < 0 {
@@ -123,6 +130,7 @@ pub fn listen(address: &Address, backlog: u32) -> isize {
 
 /// Accepts one connection, nonblocking, with Nagle's algorithm off.
 /// The peer's address is written to `peer`.
+#[never_panics]
 pub fn accept(listener: u32, peer: &mut Address) -> isize {
     let mut raw = [0u8; 128];
     let mut size = [128u8, 0, 0, 0];
@@ -146,6 +154,7 @@ pub fn accept(listener: u32, peer: &mut Address) -> isize {
 
 /// Starts a nonblocking connect. The descriptor is returned even while the
 /// connect is in progress, and `pending` says whether it is.
+#[never_panics]
 pub fn connect(address: &Address, pending: &mut bool) -> isize {
     let made = stream_socket(address.is_v6);
     if made < 0 {
@@ -171,6 +180,7 @@ pub fn connect(address: &Address, pending: &mut bool) -> isize {
 }
 
 /// The pending error of a socket, as a negated error number, or 0.
+#[never_panics]
 pub fn socket_error(fd: u32) -> isize {
     let mut value = [0u8; 128];
     let mut size = [128u8, 0, 0, 0];
@@ -178,26 +188,31 @@ pub fn socket_error(fd: u32) -> isize {
     if answer < 0 {
         return answer;
     }
-    let code = (value[0] as u32) | ((value[1] as u32) << 8) | ((value[2] as u32) << 16);
+    let code = u32::from_le_bytes([value[0], value[1], value[2], value[3]]);
     0 - (code as isize)
 }
 
+#[never_panics]
 pub fn read(fd: u32, buffer: &mut [u8]) -> isize {
     linux::recvfrom_no_address(fd, buffer, 0, 0)
 }
 
+#[never_panics]
 pub fn write(fd: u32, bytes: &[u8]) -> isize {
     linux::sendto(fd, bytes, MSG_NOSIGNAL, None, 0)
 }
 
+#[never_panics]
 pub fn shutdown_write(fd: u32) {
     let _ = linux::shutdown(fd, 1);
 }
 
+#[never_panics]
 pub fn poller() -> isize {
     linux::epoll_create1(0x8_0000)
 }
 
+#[never_panics]
 fn event(mask: u32, token: u64) -> [u8; 12] {
     let mut bytes = [0u8; 12];
     let mut i = 0;
@@ -205,8 +220,9 @@ fn event(mask: u32, token: u64) -> [u8; 12] {
         bytes[i] = (mask >> (8 * i)) as u8;
         i += 1;
     }
-    while i < 12 {
-        bytes[i] = (token >> (8 * (i - 4))) as u8;
+    i = 0;
+    while i < 8 {
+        bytes[4 + i] = (token >> (8 * i)) as u8;
         i += 1;
     }
     bytes
@@ -214,6 +230,7 @@ fn event(mask: u32, token: u64) -> [u8; 12] {
 
 /// Watches a descriptor for reads and writes, edge triggered, for as long as
 /// it is open. The shell tracks readiness itself and never changes the mask.
+#[never_panics]
 pub fn watch(poller: u32, fd: u32, token: u64) -> isize {
     let bytes = event(READABLE | WRITABLE | PEER_CLOSED | EDGE, token);
     linux::epoll_ctl_add(poller, 1, fd, Some(&bytes))
@@ -221,17 +238,20 @@ pub fn watch(poller: u32, fd: u32, token: u64) -> isize {
 
 /// Watches a listener, level triggered, so that a full worker can stop
 /// accepting without losing the wake-up.
+#[never_panics]
 pub fn watch_level(poller: u32, fd: u32, token: u64) -> isize {
     let bytes = event(READABLE, token);
     linux::epoll_ctl_add(poller, 1, fd, Some(&bytes))
 }
 
 /// A shared signalfd becomes readable once shutdown has been requested.
+#[never_panics]
 pub fn watch_stop(poller: u32, fd: u32, token: u64) -> isize {
     let bytes = event(READABLE | EDGE, token);
     linux::epoll_ctl_add(poller, 1, fd, Some(&bytes))
 }
 
+#[never_panics]
 pub fn unwatch(poller: u32, fd: u32) -> isize {
     linux::epoll_ctl_del(poller, 2, fd)
 }
@@ -241,34 +261,49 @@ pub const EVENT_BYTES: usize = 12;
 pub const EVENTS: usize = 256;
 
 /// Waits for up to `EVENTS` events and returns how many came.
+#[never_panics]
 pub fn wait(poller: u32, events: &mut [u8; 3072], timeout_ms: u32) -> isize {
     linux::epoll_wait(poller, events, 256, timeout_ms)
 }
 
-pub fn event_mask(events: &[u8], index: usize) -> u32 {
-    let at = index * EVENT_BYTES;
-    (events[at] as u32)
-        | ((events[at + 1] as u32) << 8)
-        | ((events[at + 2] as u32) << 16)
-        | ((events[at + 3] as u32) << 24)
-}
-
-pub fn event_token(events: &[u8], index: usize) -> u64 {
-    let at = index * EVENT_BYTES + 4;
-    let mut token = 0u64;
-    let mut i = 0;
-    while i < 8 {
-        token |= (events[at + i] as u64) << (8 * i);
-        i += 1;
+/// Decode an event only inside the fixed-size epoll buffer. A bogus count
+/// is a worker error, never a reason to dispatch a fabricated token.
+#[never_panics]
+pub fn event_at(events: &[u8; 3072], index: usize) -> Option<(u32, u64)> {
+    if index >= EVENTS {
+        return None;
     }
-    token
+    let at = index * EVENT_BYTES;
+    let mask = u32::from_le_bytes([events[at], events[at + 1], events[at + 2], events[at + 3]]);
+    let token = u64::from_le_bytes([
+        events[at + 4], events[at + 5], events[at + 6], events[at + 7],
+        events[at + 8], events[at + 9], events[at + 10], events[at + 11],
+    ]);
+    Some((mask, token))
 }
 
-/// Milliseconds on the monotonic clock, or 0 if Linux refuses the call.
-pub fn now_ms() -> u64 {
+/// Keep room for the maximum configured timeout, one day, and for the
+/// sentinel above every armed deadline. The kernel returns a timespec.
+#[total]
+fn milliseconds(seconds: u64, nanos: u64) -> Option<u64>
+    ensures {
+        elim result [
+            Some ms ↦ ms ≡ seconds * 1000 + nanos / 1000000 × ms + 86400000 < 2 ^ 64 - 1
+          | None ↦ ⊤ ]
+    }
+{
+    if nanos >= 1_000_000_000 || seconds > (u64::MAX - 86_401_000) / 1000 {
+        return None;
+    }
+    Some(seconds * 1000 + nanos / 1_000_000)
+}
+
+/// Failure to read a monotonic deadline is fatal to the worker.
+#[never_panics]
+pub fn now_ms() -> Option<u64> {
     let mut raw = [0u8; 16];
     if linux::clock_gettime(1, &mut raw) < 0 {
-        return 0;
+        return None;
     }
     let mut seconds = 0u64;
     let mut nanos = 0u64;
@@ -278,10 +313,11 @@ pub fn now_ms() -> u64 {
         nanos |= (raw[8 + i] as u64) << (8 * i);
         i += 1;
     }
-    seconds.wrapping_mul(1000).wrapping_add(nanos / 1_000_000)
+    milliseconds(seconds, nanos)
 }
 
 /// Seconds since 1970 on the wall clock, or 0 if Linux refuses the call.
+#[never_panics]
 pub fn unix_seconds() -> u64 {
     let mut raw = [0u8; 16];
     if linux::clock_gettime(0, &mut raw) < 0 {

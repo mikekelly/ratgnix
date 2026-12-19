@@ -175,7 +175,7 @@ fn serve(parsed: config::Config, workers: usize) -> ExitCode {
         match worker::Worker::new(&shared, mine, signals.as_raw_fd() as u32) {
             Some(worker) => prepared.push(worker),
             None => {
-                say("ratgnix: cannot reserve worker memory, initialize epoll or register listeners\n");
+                say("ratgnix: cannot reserve worker memory, read the monotonic clock, initialize epoll or register listeners\n");
                 return ExitCode::FAILURE;
             }
         }
