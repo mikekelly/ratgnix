@@ -129,8 +129,11 @@ def chunked(body, size=1000):
 
 
 class Client:
-    def __init__(self, port, timeout=10):
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    def __init__(self, port, timeout=10, sock=None):
+        """`sock` is a connection that is already made, in place of a new
+        one to `port`."""
+        self.sock = sock or socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        self.sock.settimeout(timeout)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.buffer = b""
         self.interim = []

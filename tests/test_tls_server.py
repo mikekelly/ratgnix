@@ -32,6 +32,13 @@ basicConstraints = CA:TRUE
 """
 
 
+def signed_as_expected(out):
+    """Whether `openssl s_client` reports ECDSA over P-256 with SHA-256,
+    in the words of OpenSSL 3.5 or in those of 3.0."""
+    return ("Peer signature type: ecdsa_secp256r1_sha256" in out
+            or ("Peer signature type: ECDSA" in out and "Peer signing digest: SHA256" in out))
+
+
 def pem(label, der):
     import base64
     text = base64.encodebytes(der).decode()
@@ -147,8 +154,9 @@ class OpenSSL(Served):
                                       "-alpn", "h2,http/1.1", "-verify_return_error")
         self.assertEqual(code, 0, err)
         for expected in ("Verification: OK", "TLSv1.3, Cipher is TLS_CHACHA20_POLY1305_SHA256", "ALPN protocol: h2",
-                         "Peer signature type: ecdsa_secp256r1_sha256", "hello over tls"):
+                         "hello over tls"):
             self.assertIn(expected, out)
+        self.assertTrue(signed_as_expected(out), out)
         self.assertEqual(self.result(), (0, "hello name=example.test early=0\nopen protocol=2\nclosing\n"))
 
     def test_protocols_are_agreed_only_from_what_both_have(self):
@@ -740,49 +748,56 @@ class Generated(unittest.TestCase):
         self.assertGreater(sum(1 for answer in found if not isinstance(answer, int)), 100)
 
 
+def disturb(rng, client, public):
+    """One connection's worth of trouble: a damaged hello or a handshake
+    carried some way, then records at random. What the server does in
+    answer is the caller's to judge."""
+    stage = rng.randrange(3)
+    try:
+        if stage == 0:
+            message = bytearray(random_hello(rng)[0])
+            for _ in range(rng.randrange(0, 3)):
+                message[rng.randrange(len(message))] ^= 1 << rng.randrange(8)
+            client.send_message(bytes(message), rng.choice([None, 1, 7, 300]))
+        else:
+            client.send_hello()
+            client.read_server_hello()
+            client.read_flight(public)
+            if stage == 2:
+                client.send_finished(change=rng.random() < 0.5)
+        for _ in range(rng.randrange(0, 12)):
+            choice = rng.randrange(8)
+            if choice == 0:
+                client.send(rng.randbytes(rng.randrange(1, 60)))
+            elif choice == 1:
+                client.send(tlslib.record(rng.randrange(18, 26), rng.randbytes(rng.randrange(0, 80))))
+            elif choice == 2 and client.write is not None:
+                client.send_sealed(rng.randrange(19, 26), rng.randbytes(rng.randrange(0, 300)), pad=rng.randrange(0, 20))
+            elif choice == 3 and client.write is not None:
+                sealed = bytearray(client.write.seal(tlslib.DATA, rng.randbytes(rng.randrange(0, 200))))
+                sealed[rng.randrange(len(sealed))] ^= 1 << rng.randrange(8)
+                client.send(bytes(sealed))
+            elif choice == 4 and client.write is not None:
+                client.update(rng.randrange(0, 3))
+            elif choice == 5 and client.write is not None:
+                client.write_data(rng.randbytes(rng.randrange(0, 2000)))
+            elif choice == 6:
+                client.send(tlslib.record(tlslib.CHANGE, bytes([rng.randrange(0, 3)])))
+            else:
+                client.send(struct.pack(">BHH", rng.randrange(20, 24), 0x0303, rng.choice([0, 1, 16384, 16385, 16640, 16641, 65535])))
+        if rng.random() < 0.5:
+            client.sock.shutdown(socket.SHUT_WR)
+    except (OSError, AssertionError, Ended, Alerted):
+        pass
+
+
 class Noise(Served):
     def test_records_at_random_never_take_the_server_down(self):
         rng = random.Random(int(os.environ.get("TLSFUZZ_SEED", "43")))
         rounds = int(os.environ.get("TLSFUZZ_ROUNDS", "120"))
         for index in range(rounds):
             client = self.client(timeout=5)
-            stage = rng.randrange(3)
-            try:
-                if stage == 0:
-                    message = bytearray(random_hello(rng)[0])
-                    for _ in range(rng.randrange(0, 3)):
-                        message[rng.randrange(len(message))] ^= 1 << rng.randrange(8)
-                    client.send_message(bytes(message), rng.choice([None, 1, 7, 300]))
-                else:
-                    client.send_hello()
-                    client.read_server_hello()
-                    client.read_flight(self.public)
-                    if stage == 2:
-                        client.send_finished(change=rng.random() < 0.5)
-                for _ in range(rng.randrange(0, 12)):
-                    choice = rng.randrange(8)
-                    if choice == 0:
-                        client.send(rng.randbytes(rng.randrange(1, 60)))
-                    elif choice == 1:
-                        client.send(tlslib.record(rng.randrange(18, 26), rng.randbytes(rng.randrange(0, 80))))
-                    elif choice == 2 and client.write is not None:
-                        client.send_sealed(rng.randrange(19, 26), rng.randbytes(rng.randrange(0, 300)), pad=rng.randrange(0, 20))
-                    elif choice == 3 and client.write is not None:
-                        sealed = bytearray(client.write.seal(tlslib.DATA, rng.randbytes(rng.randrange(0, 200))))
-                        sealed[rng.randrange(len(sealed))] ^= 1 << rng.randrange(8)
-                        client.send(bytes(sealed))
-                    elif choice == 4 and client.write is not None:
-                        client.update(rng.randrange(0, 3))
-                    elif choice == 5 and client.write is not None:
-                        client.write_data(rng.randbytes(rng.randrange(0, 2000)))
-                    elif choice == 6:
-                        client.send(tlslib.record(tlslib.CHANGE, bytes([rng.randrange(0, 3)])))
-                    else:
-                        client.send(struct.pack(">BHH", rng.randrange(20, 24), 0x0303, rng.choice([0, 1, 16384, 16385, 16640, 16641, 65535])))
-                if rng.random() < 0.5:
-                    client.sock.shutdown(socket.SHUT_WR)
-            except (OSError, AssertionError, Ended, Alerted):
-                pass
+            disturb(rng, client, self.public)
             client.sock.close()
             code, said = self.result(index)
             self.assertIn(code, (0, 1, 4), "round %d: %s" % (index, said))

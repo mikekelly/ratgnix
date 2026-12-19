@@ -1,0 +1,448 @@
+//! TLS between a client's socket and its buffers. The handshake and the
+//! records are `tls::server`'s. This module does the reading and writing
+//! around it, so that the rest of the worker sees plaintext in a slot's
+//! `input` and puts plaintext in its `output` whether or not the client
+//! speaks TLS.
+//!
+//! A connection's TLS state is two buffers of one record each: what came
+//! from the socket and is not yet read as records, and what is sealed and
+//! not yet written. Plaintext leaves `output` when it is sealed, and
+//! `Conn::sealed` says the socket has not taken all of it yet.
+#![dialect(Rust)]
+
+use super::{select_server, Shared, Worker, NONE};
+use crate::sys;
+use tls::record;
+use tls::server::{self, Session};
+
+/// Room for the longest record a client may send, and for the longest
+/// this server makes with room to answer a key update besides.
+pub const RAW: usize = 16896;
+
+pub struct Secure {
+    session: Session,
+    /// `raw[start..end]` came from the socket and is not yet read.
+    raw: Vec<u8>,
+    start: usize,
+    end: usize,
+    /// `raw[plain..plain_end]` is the plaintext of a record that the input
+    /// had no room for, and `next` is where the record after it starts.
+    plain: usize,
+    plain_end: usize,
+    next: usize,
+    /// `sealed[sent..]` is still to be written to the socket.
+    sealed: Vec<u8>,
+    sent: usize,
+    /// A ClientHello is read and waits for `tls_answer`.
+    chosen: bool,
+    /// Reading stopped because there was no room to answer the client,
+    /// and goes on when what is sealed has been written.
+    blocked: bool,
+    /// The closing alert has been written.
+    said: bool,
+}
+
+impl Secure {
+    /// The state with its buffers reserved and not yet touched.
+    pub fn reserved() -> Option<Secure> {
+        let mut raw: Vec<u8> = Vec::new();
+        raw.try_reserve_exact(RAW).ok()?;
+        let mut sealed: Vec<u8> = Vec::new();
+        sealed.try_reserve_exact(RAW).ok()?;
+        Some(Secure {
+            session: Session::new(),
+            raw,
+            start: 0,
+            end: 0,
+            plain: 0,
+            plain_end: 0,
+            next: 0,
+            sealed,
+            sent: 0,
+            chosen: false,
+            blocked: false,
+            said: false,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.session.reset();
+        if self.raw.is_empty() {
+            self.raw.resize(RAW, 0u8);
+        }
+        self.start = 0;
+        self.end = 0;
+        self.plain = 0;
+        self.plain_end = 0;
+        self.next = 0;
+        self.sealed.clear();
+        self.sent = 0;
+        self.chosen = false;
+        self.blocked = false;
+        self.said = false;
+    }
+}
+
+/// Whether a server has this name, by the rules that match a Host.
+fn named(shared: &Shared, server: usize, name: &[u8]) -> bool {
+    for own in &shared.config.servers[server].names {
+        if own.len() > 2 && own[0] == b'*' {
+            let suffix = &own[1..];
+            if name.len() > suffix.len() && http::chars::same(&name[name.len() - suffix.len()..], suffix) {
+                return true;
+            }
+        } else if http::chars::same(name, own) {
+            return true;
+        }
+    }
+    false
+}
+
+impl Worker {
+    /// Gives a new client TLS state. False if none is left.
+    pub fn tls_begin(&mut self, index: usize) -> bool {
+        let found = match self.secure_free.pop() {
+            Some(found) => found,
+            None => return false,
+        };
+        self.secures[found as usize].reset();
+        let conn = &mut self.conns[index];
+        conn.secure = found;
+        conn.handshaking = true;
+        conn.sealed = false;
+        true
+    }
+
+    /// Takes a closing slot's TLS state back. With `polite`, and if the
+    /// socket will take it at once, the client is told first that nothing
+    /// more is coming.
+    pub fn tls_end(&mut self, index: usize, polite: bool) {
+        let found = self.conns[index].secure;
+        if found == NONE {
+            return;
+        }
+        if polite {
+            self.tls_goodbye(index);
+        }
+        self.secures[found as usize].reset();
+        self.secure_free.push(found);
+        let conn = &mut self.conns[index];
+        conn.secure = NONE;
+        conn.sealed = false;
+        conn.handshaking = false;
+    }
+
+    /// Writes close_notify, once, if the connection is open and nothing
+    /// else is waiting to be written: after output that was dropped, it
+    /// would say that a cut response is whole. Whether it arrives is not
+    /// awaited.
+    pub fn tls_goodbye(&mut self, index: usize) {
+        let found = self.conns[index].secure;
+        if found == NONE {
+            return;
+        }
+        let conn = &self.conns[index];
+        let secure = &mut self.secures[found as usize];
+        if secure.said || conn.failed || !conn.writable || !secure.session.is_open()
+            || conn.output.len() != 0 || secure.sent != secure.sealed.len()
+        {
+            return;
+        }
+        secure.sealed.clear();
+        secure.sent = 0;
+        if secure.session.alert(record::CLOSE_NOTIFY, &mut secure.sealed) {
+            let _ = sys::write(conn.fd, &secure.sealed);
+        }
+        secure.sealed.clear();
+        secure.said = true;
+    }
+
+    /// Whether the handshake settled on HTTP/2.
+    pub fn tls_chose_h2(&self, index: usize) -> bool {
+        let found = self.conns[index].secure;
+        found != NONE && self.secures[found as usize].session.protocol == server::H2
+    }
+
+    /// Writes what is sealed. Returns 1 if some went, 0 if none did, and
+    /// -1 for an error.
+    fn tls_push(&mut self, index: usize) -> i8 {
+        let found = self.conns[index].secure as usize;
+        let conn = &mut self.conns[index];
+        let secure = &mut self.secures[found];
+        if secure.sent == secure.sealed.len() {
+            secure.sealed.clear();
+            secure.sent = 0;
+            conn.sealed = false;
+            return 0;
+        }
+        conn.sealed = true;
+        if !conn.writable {
+            return 0;
+        }
+        let wrote = sys::write(conn.fd, &secure.sealed[secure.sent..]);
+        if wrote > 0 {
+            secure.sent += wrote as usize;
+            if secure.sent == secure.sealed.len() {
+                secure.sealed.clear();
+                secure.sent = 0;
+                conn.sealed = false;
+                if secure.blocked {
+                    // There is room to answer again, so reading goes on.
+                    secure.blocked = false;
+                    conn.readable = true;
+                    self.enqueue(index);
+                }
+            } else {
+                conn.writable = false;
+            }
+            return 1;
+        }
+        if wrote == sys::EINTR {
+            self.enqueue(index);
+            return 0;
+        }
+        conn.writable = false;
+        if wrote == sys::EAGAIN || wrote == 0 {
+            return 0;
+        }
+        conn.failed = true;
+        -1
+    }
+
+    /// Refuses the connection: the alert is written if the socket takes
+    /// it, and the slot is marked for its caller to close.
+    fn tls_refuse(&mut self, index: usize, alert: u8) -> i8 {
+        let found = self.conns[index].secure as usize;
+        let secure = &mut self.secures[found];
+        if alert != 0 && secure.session.alert(alert, &mut secure.sealed) {
+            let _ = self.tls_push(index);
+        }
+        let conn = &mut self.conns[index];
+        self.secures[found].said = true;
+        conn.eof = true;
+        conn.failed = true;
+        conn.readable = false;
+        -1
+    }
+
+    /// `fill` for a client that speaks TLS: reads records and puts their
+    /// plaintext in the input. During the handshake the input's memory
+    /// holds the messages being put together, and the input stays empty.
+    pub fn tls_fill(&mut self, index: usize) -> i8 {
+        let found = self.conns[index].secure as usize;
+        if self.conns[index].eof {
+            return 0;
+        }
+        if self.tls_push(index) < 0 {
+            return self.tls_refuse(index, 0);
+        }
+        let mut got = 0i8;
+        // Whether the socket may have more, and whether bytes that have
+        // been read wait here for room in the input.
+        let mut readable = self.conns[index].readable;
+        let mut waiting = false;
+        loop {
+            let conn = &mut self.conns[index];
+            let secure = &mut self.secures[found];
+            if secure.plain < secure.plain_end {
+                let space = conn.input.space();
+                if space == 0 {
+                    waiting = true;
+                    break;
+                }
+                let mut count = secure.plain_end - secure.plain;
+                if count > space {
+                    count = space;
+                }
+                conn.input.put(&secure.raw[secure.plain..secure.plain + count]);
+                secure.plain += count;
+                got = 1;
+                if secure.plain < secure.plain_end {
+                    waiting = true;
+                    break;
+                }
+                secure.start = secure.next;
+                continue;
+            }
+            // A hello waits for its answer.
+            if secure.chosen {
+                break;
+            }
+            if !conn.handshaking {
+                if record::room(&secure.sealed) < server::REPLY {
+                    // A record may have to be answered, and there is no
+                    // room to. Nothing is read until the client has taken
+                    // what it is owed: `tls_push` starts reading again.
+                    secure.blocked = true;
+                    readable = false;
+                    break;
+                }
+                if conn.input.space() == 0 {
+                    waiting = secure.start < secure.end;
+                    break;
+                }
+            }
+            let step = secure.session.receive(&mut secure.raw[secure.start..secure.end], &mut conn.input.mem, &mut secure.sealed);
+            match step.kind {
+                server::MORE => {
+                    if !readable {
+                        break;
+                    }
+                    if secure.start > 0 {
+                        secure.raw.copy_within(secure.start..secure.end, 0);
+                        secure.end -= secure.start;
+                        secure.start = 0;
+                    }
+                    if secure.end >= secure.raw.len() {
+                        // No record is this long: `receive` refuses first.
+                        return self.tls_refuse(index, record::INTERNAL_ERROR);
+                    }
+                    let end = secure.end;
+                    let count = sys::read(conn.fd, &mut secure.raw[end..]);
+                    if count > 0 {
+                        secure.end += count as usize;
+                        if secure.end < secure.raw.len() {
+                            // A short read drains the socket, unless its
+                            // end is waiting.
+                            readable = conn.hup;
+                        }
+                        continue;
+                    }
+                    if count == 0 {
+                        conn.eof = true;
+                        readable = false;
+                        got = 1;
+                        break;
+                    }
+                    if count == sys::EINTR {
+                        self.enqueue(index);
+                        break;
+                    }
+                    readable = false;
+                    if count == sys::EAGAIN {
+                        break;
+                    }
+                    conn.eof = true;
+                    conn.failed = true;
+                    conn.readable = false;
+                    return -1;
+                }
+                server::NOTHING => secure.start += step.used,
+                server::HELLO => {
+                    secure.start += step.used;
+                    secure.chosen = true;
+                }
+                server::OPENED => {
+                    secure.start += step.used;
+                    conn.handshaking = false;
+                }
+                server::DATA => {
+                    secure.plain = secure.start + step.start;
+                    secure.plain_end = secure.plain + step.length;
+                    secure.next = secure.start + step.used;
+                }
+                server::END => {
+                    secure.start += step.used;
+                    if !secure.session.is_open() {
+                        // The client gave the connection up with an alert.
+                        return self.tls_refuse(index, 0);
+                    }
+                    conn.eof = true;
+                    readable = false;
+                    got = 1;
+                    break;
+                }
+                _ => return self.tls_refuse(index, step.alert),
+            }
+        }
+        self.conns[index].readable = readable || waiting;
+        // What the session wrote in answer goes out now if it can.
+        if self.tls_push(index) < 0 {
+            return self.tls_refuse(index, 0);
+        }
+        got
+    }
+
+    /// Answers the ClientHello that `tls_fill` stopped at: the name it
+    /// asks for picks the server whose certificate is sent. False if the
+    /// connection is to be closed.
+    pub fn tls_answer(&mut self, shared: &Shared, index: usize) -> bool {
+        let found = self.conns[index].secure as usize;
+        if !self.secures[found].chosen {
+            return true;
+        }
+        let conn = &self.conns[index];
+        let secure = &mut self.secures[found];
+        secure.chosen = false;
+        let listener = conn.listener as usize;
+        let fallback = shared.config.listeners[listener].servers[0];
+        let name = secure.session.name(&conn.input.mem);
+        let mut server = fallback;
+        let mut matched = false;
+        if !name.is_empty() {
+            server = select_server(&shared.config, listener, name);
+            matched = named(shared, server, name);
+        }
+        let identity = match (&shared.identities[server], &shared.curve) {
+            (Some(identity), Some(curve)) => Some((identity, curve)),
+            _ => None,
+        };
+        let mut random = [0u8; 64];
+        let mut alert = record::INTERNAL_ERROR;
+        if let Some((identity, curve)) = identity {
+            // Nothing else is waiting to be written during a handshake.
+            if secure.sent == secure.sealed.len() && sys::random(&mut random) {
+                secure.sealed.clear();
+                secure.sent = 0;
+                let h2 = shared.config.servers[fallback].http2;
+                alert = secure.session.answer(&conn.input.mem, identity, curve, h2, matched, &random, &mut secure.sealed);
+            }
+        }
+        if alert != 0 {
+            self.tls_refuse(index, alert);
+            return false;
+        }
+        self.tls_push(index) >= 0
+    }
+
+    /// `flush` for a client that speaks TLS: seals the output a record at
+    /// a time and writes the records. As after `flush`, either nothing is
+    /// left to write or the socket would take no more.
+    pub fn tls_flush(&mut self, index: usize) -> i8 {
+        let found = self.conns[index].secure as usize;
+        let mut wrote = 0i8;
+        // Each turn takes some of the output or is the last.
+        loop {
+            let pushed = self.tls_push(index);
+            if pushed < 0 {
+                return -1;
+            }
+            if pushed > 0 {
+                wrote = 1;
+            }
+            let conn = &mut self.conns[index];
+            let secure = &mut self.secures[found];
+            if secure.sent != secure.sealed.len() || conn.output.len() == 0 {
+                break;
+            }
+            if !secure.session.is_open() {
+                // There is no one left to seal it for.
+                conn.failed = true;
+                return -1;
+            }
+            let mut count = conn.output.len();
+            if count > record::LARGEST {
+                count = record::LARGEST;
+            }
+            let start = conn.output.start;
+            if !secure.session.send(&conn.output.mem[start..start + count], &mut secure.sealed) {
+                conn.failed = true;
+                return -1;
+            }
+            conn.output.consume(count);
+            conn.sent = conn.sent.saturating_add(count as u64);
+            conn.sealed = true;
+        }
+        wrote
+    }
+}

@@ -340,6 +340,7 @@ class Client:
         self.share = x25519(self.private, b"\x09" + bytes(31))
         self.transcript = b""
         self.pending = b""
+        self.raw = b""
         self.read = self.write = None
         self.messages = []
         self.changes = 0
@@ -379,19 +380,26 @@ class Client:
 
     # Receiving.
 
-    def exactly(self, count):
-        data = b""
-        while len(data) < count:
-            more = self.sock.recv(count - len(data))
+    def need(self, count):
+        """Reads until `count` bytes are held. What came before a timeout
+        is kept, so a record can be read again after one."""
+        while len(self.raw) < count:
+            more = self.sock.recv(65536)
             if not more:
                 raise Ended()
-            data += more
+            self.raw += more
+
+    def exactly(self, count):
+        self.need(count)
+        data, self.raw = self.raw[:count], self.raw[count:]
         return data
 
     def read_record(self):
         """The next record's kind and contents, opened if keys are on. An
         alert is raised, not returned."""
         while True:
+            self.need(5)
+            self.need(5 + struct.unpack(">H", self.raw[3:5])[0])
             header = self.exactly(5)
             body = self.exactly(struct.unpack(">H", header[3:])[0])
             kind = header[0]
@@ -555,3 +563,58 @@ class Client:
         except (Ended, ConnectionError, TimeoutError, OSError):
             return False
         return False
+
+
+class Stream:
+    """An open connection as the socket a test client expects: what is
+    sent is sealed and what is received is opened. `recv` returns nothing
+    at the end, and `ended` says how it came: "notify" for a close_notify,
+    "cut" for a connection closed without one, or the alert's number."""
+
+    def __init__(self, client, pieces=16384):
+        self.client = client
+        self.pieces = pieces
+        self.buffer = b""
+        self.ended = None
+        self.updates = 0
+
+    def sendall(self, data):
+        for at in range(0, len(data), self.pieces):
+            self.client.write_data(data[at:at + self.pieces])
+
+    def recv(self, count):
+        while not self.buffer and self.ended is None:
+            try:
+                kind, body = self.client.read_record()
+            except Alerted as alert:
+                self.ended = "notify" if alert.code == 0 else alert.code
+                break
+            except (Ended, ConnectionError):
+                self.ended = "cut"
+                break
+            if kind == HANDSHAKE:
+                assert body == b"\x18\x00\x00\x01\x00", body
+                self.client.read = self.client.read.next()
+                self.updates += 1
+                continue
+            assert kind == DATA, kind
+            self.buffer += body
+        data, self.buffer = self.buffer[:count], self.buffer[count:]
+        return data
+
+    def shutdown(self, how):
+        """Ends the sending side as TLS does, and then as TCP does."""
+        self.client.send_sealed(ALERT, b"\x01\x00")
+        self.client.sock.shutdown(how)
+
+    def settimeout(self, timeout):
+        self.client.sock.settimeout(timeout)
+
+    def gettimeout(self):
+        return self.client.sock.gettimeout()
+
+    def setsockopt(self, *arguments):
+        self.client.sock.setsockopt(*arguments)
+
+    def close(self):
+        self.client.sock.close()

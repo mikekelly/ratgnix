@@ -23,7 +23,7 @@ OMISSIONS = {
 PROGRAMS = {"ratgnix": "ratgnix", "h1check": "tools/h1check/h1check", "h2check": "tools/h2check/h2check",
             "tlscheck": "tools/tlscheck/tlscheck"}
 # The project crates each program must be linked with, and so proved with.
-CRATES = {"ratgnix": {"http", "h2"}, "h1check": {"http"}, "h2check": {"http", "h2"}, "tlscheck": {"tls"}}
+CRATES = {"ratgnix": {"http", "h2", "tls"}, "h1check": {"http"}, "h2check": {"http", "h2"}, "tlscheck": {"tls"}}
 COMPILER_PATH = "external/rattle+/rattle"
 
 

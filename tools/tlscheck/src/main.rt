@@ -289,7 +289,7 @@ fn serve(args: &[String]) -> ExitCode {
     };
     let mut session = Session::new();
     let mut input: Vec<u8> = Vec::with_capacity(65536);
-    let mut scratch: Vec<u8> = Vec::with_capacity(server::MESSAGE);
+    let mut scratch = vec![0u8; server::MESSAGE];
     let mut out: Vec<u8> = Vec::with_capacity(65536);
     let mut chunk = vec![0u8; 16384];
     loop {
@@ -300,12 +300,11 @@ fn serve(args: &[String]) -> ExitCode {
                 server::MORE => break,
                 server::NOTHING => {}
                 server::HELLO => {
-                    let hello = &session.hello;
                     let mut line = b"hello name=".to_vec();
-                    line.extend_from_slice(&scratch[hello.name..hello.name_end]);
-                    line.extend_from_slice(if hello.early { b" early=1" } else { b" early=0" });
+                    line.extend_from_slice(session.name(&scratch));
+                    line.extend_from_slice(if session.hello.early { b" early=1" } else { b" early=0" });
                     say(&String::from_utf8_lossy(&line));
-                    let named = hello.name_end > hello.name;
+                    let named = !session.name(&scratch).is_empty();
                     let mut random = [0u8; 64];
                     let filled = match std::fs::File::open("/dev/urandom") {
                         Ok(mut source) => source.read_exact(&mut random).is_ok(),
@@ -314,7 +313,7 @@ fn serve(args: &[String]) -> ExitCode {
                     if !filled {
                         return ExitCode::from(1);
                     }
-                    let alert = session.answer(&mut scratch, &identity, &table, h2, named, &random, &mut out);
+                    let alert = session.answer(&scratch, &identity, &table, h2, named, &random, &mut out);
                     if alert != 0 {
                         say(&format!("refused alert={}", alert));
                         let _ = session.alert(alert, &mut out);

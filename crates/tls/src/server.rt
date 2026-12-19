@@ -89,6 +89,8 @@ pub struct Session {
     empties: u32,
     updates: u64,
     records: u64,
+    /// How much of a handshake message is in the caller's scratch space.
+    held: usize,
 }
 
 /// Writes a ServerHello, or with no share a HelloRetryRequest, and
@@ -145,6 +147,7 @@ impl Session {
             empties: 0,
             updates: 0,
             records: 0,
+            held: 0,
         }
     }
 
@@ -198,12 +201,13 @@ impl Session {
 
     /// Takes the next record from `input`, if a whole one is there.
     ///
-    /// `scratch` is an empty buffer of at least `MESSAGE` bytes that the
-    /// session uses for handshake messages until the connection is open.
-    /// Records the session has to send are appended to `out`, which must
-    /// have room: for `HELLO` nothing is written until `answer`, and once
-    /// open at most `REPLY` bytes are.
-    pub fn receive(&mut self, input: &mut [u8], scratch: &mut Vec<u8>, out: &mut Vec<u8>) -> Step {
+    /// `scratch` is space of at least `MESSAGE` bytes that the session
+    /// keeps handshake messages in until the connection is open, and that
+    /// the caller leaves alone until then. Records the session has to
+    /// send are appended to `out`, which must have room: for `HELLO`
+    /// nothing is written until `answer`, and once open at most `REPLY`
+    /// bytes are.
+    pub fn receive(&mut self, input: &mut [u8], scratch: &mut [u8], out: &mut Vec<u8>) -> Step {
         if self.state == DEAD || self.state == CHOSEN {
             return self.fail(record::INTERNAL_ERROR);
         }
@@ -237,16 +241,18 @@ impl Session {
 
     /// A record before any key is agreed: part of a ClientHello, or what
     /// a client may send between two of them.
-    fn before(&mut self, record: &mut [u8], scratch: &mut Vec<u8>, out: &mut Vec<u8>) -> Step {
+    fn before(&mut self, record: &mut [u8], scratch: &mut [u8], out: &mut Vec<u8>) -> Step {
         let used = record.len();
         match record[0] {
             record::HANDSHAKE => {
                 let body = &record[record::HEADER..];
-                if scratch.len() + body.len() > MESSAGE || record::room(scratch) < body.len() {
+                if self.held + body.len() > MESSAGE || scratch.len() < self.held + body.len() {
                     return self.fail(record::DECODE_ERROR);
                 }
-                scratch.extend_from_slice(body);
-                self.read_hello(scratch, out, used)
+                scratch[self.held..self.held + body.len()].copy_from_slice(body);
+                self.held += body.len();
+                let held = self.held;
+                self.read_hello(&scratch[..held], out, used)
             }
             record::CHANGE => {
                 if self.state != AGAIN {
@@ -264,7 +270,7 @@ impl Session {
         }
     }
 
-    fn read_hello(&mut self, scratch: &mut Vec<u8>, out: &mut Vec<u8>, used: usize) -> Step {
+    fn read_hello(&mut self, scratch: &[u8], out: &mut Vec<u8>, used: usize) -> Step {
         if scratch.len() < 4 {
             return step(NOTHING, used);
         }
@@ -310,7 +316,7 @@ impl Session {
             self.early = found.early;
             self.retried = true;
             self.state = AGAIN;
-            scratch.clear();
+            self.held = 0;
             return step(NOTHING, used);
         } else {
             self.transcript = Sha256::new();
@@ -322,6 +328,15 @@ impl Session {
         step(HELLO, used)
     }
 
+    /// The host name in the ClientHello that `receive` reported. Empty if
+    /// the client sent none.
+    pub fn name<'a>(&self, scratch: &'a [u8]) -> &'a [u8] {
+        if self.state != CHOSEN || self.hello.name > self.hello.name_end || self.hello.name_end > scratch.len() {
+            return &scratch[..0];
+        }
+        &scratch[self.hello.name..self.hello.name_end]
+    }
+
     /// Answers the ClientHello that `receive` reported, which is still in
     /// `scratch`, with everything the server sends in the handshake.
     ///
@@ -329,7 +344,7 @@ impl Session {
     /// name the client sent chose `identity`. `random` is 64 fresh random
     /// bytes. `out` must have room for `FLIGHT` bytes and the chain.
     /// Returns zero, or the alert to send before closing.
-    pub fn answer(&mut self, scratch: &mut Vec<u8>, identity: &Identity, table: &Table, h2: bool, named: bool, random: &[u8; 64], out: &mut Vec<u8>) -> u8 {
+    pub fn answer(&mut self, scratch: &[u8], identity: &Identity, table: &Table, h2: bool, named: bool, random: &[u8; 64], out: &mut Vec<u8>) -> u8 {
         if self.state != CHOSEN {
             self.state = DEAD;
             return record::INTERNAL_ERROR;
@@ -346,7 +361,7 @@ impl Session {
             }
         }
         let chain = &identity.chain;
-        if self.hello.session_end > scratch.len() || self.hello.session > self.hello.session_end {
+        if self.hello.session_end > self.held || self.held > scratch.len() || self.hello.session > self.hello.session_end {
             return record::INTERNAL_ERROR;
         }
         if chain.len() + FLIGHT > record::LARGEST || record::room(out) < chain.len() + FLIGHT {
@@ -437,13 +452,13 @@ impl Session {
         self.server = schedule::label(&master, b"s ap traffic", &hash);
         let next = self.server;
         self.write.set(&next);
-        scratch.clear();
+        self.held = 0;
         self.state = FINISH;
         0
     }
 
     /// A record while the client's Finished is awaited.
-    fn finishing(&mut self, record: &mut [u8], scratch: &mut Vec<u8>) -> Step {
+    fn finishing(&mut self, record: &mut [u8], scratch: &mut [u8]) -> Step {
         let used = record.len();
         match record[0] {
             record::CHANGE => self.change(record),
@@ -462,21 +477,22 @@ impl Session {
                     return self.fail(record::UNEXPECTED_MESSAGE);
                 }
                 let body = &record[record::HEADER..record::HEADER + opened.length];
-                if scratch.len() + body.len() > 36 || record::room(scratch) < body.len() {
+                if self.held + body.len() > 36 || scratch.len() < 36 {
                     return self.fail(record::UNEXPECTED_MESSAGE);
                 }
-                scratch.extend_from_slice(body);
+                scratch[self.held..self.held + body.len()].copy_from_slice(body);
+                self.held += body.len();
                 // Only a Finished of 32 bytes can come, and what has
                 // arrived of its header already has to say so.
                 let header = [20u8, 0, 0, 32];
                 let mut i = 0;
-                while i < 4 && i < scratch.len() {
+                while i < 4 && i < self.held {
                     if scratch[i] != header[i] {
                         return self.fail(record::UNEXPECTED_MESSAGE);
                     }
                     i += 1;
                 }
-                if scratch.len() < 36 {
+                if self.held < 36 {
                     return step(NOTHING, used);
                 }
                 let mut difference = 0u8;
@@ -490,7 +506,7 @@ impl Session {
                 }
                 let next = self.client;
                 self.read.set(&next);
-                scratch.clear();
+                self.held = 0;
                 self.state = OPEN;
                 step(OPENED, used)
             }

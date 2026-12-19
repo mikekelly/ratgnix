@@ -6,6 +6,7 @@ rattle_binary(
     deps = [
         "//crates/h2",
         "//crates/http",
+        "//crates/tls",
         "@rattle//library/std",
     ],
     o3 = True,

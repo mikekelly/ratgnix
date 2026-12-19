@@ -14,6 +14,8 @@ use std::process::ExitCode;
 use std::signal::{Signal, Signals};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tls::p256::Table;
+use tls::server::Identity;
 
 const VERSION: &str = "ratgnix/0.0.0\n";
 const USAGE: &str = "usage: ratgnix [-c FILE] [-t] [-v]\n";
@@ -67,11 +69,20 @@ fn main() -> ExitCode {
     };
     // Preflight must reject the same unsupported features as a real start.
     for listener in &parsed.listeners {
-        if listener.transport != config::Transport::Plain {
-            say("ratgnix: ssl and quic listeners are not implemented yet\n");
+        if listener.transport == config::Transport::Quic {
+            say("ratgnix: quic listeners are not implemented yet\n");
             return ExitCode::FAILURE;
         }
     }
+    let (curve, identities) = match identities(&parsed, &config) {
+        Ok(found) => found,
+        Err(message) => {
+            say("ratgnix: ");
+            say(&message);
+            say("\n");
+            return ExitCode::FAILURE;
+        }
+    };
     for server in &parsed.servers {
         if server.access_log.is_some() {
             say("ratgnix: access_log is not implemented yet\n");
@@ -91,7 +102,51 @@ fn main() -> ExitCode {
         resources(&parsed, workers);
         return ExitCode::SUCCESS;
     }
-    serve(parsed, workers)
+    serve(parsed, workers, curve, identities)
+}
+
+/// A file named in the configuration, taken from the configuration's own
+/// directory unless its path starts at the root.
+fn beside(config: &str, name: &[u8]) -> String {
+    let name = String::from_utf8_lossy(name).into_owned();
+    if name.starts_with('/') {
+        return name;
+    }
+    match config.rfind('/') {
+        Some(at) => format!("{}/{}", &config[..at], name),
+        None => name,
+    }
+}
+
+/// Reads the certificate chain and the key of every server that names
+/// them, and checks that each pair belongs together. Preflight does this
+/// too, so that `-t` finds a certificate that would not load.
+fn identities(parsed: &config::Config, config: &str) -> Result<(Option<Table>, Vec<Option<Identity>>), String> {
+    let mut found = Vec::with_capacity(parsed.servers.len());
+    let mut curve = None;
+    for server in &parsed.servers {
+        let (certificate, key) = match (&server.certificate, &server.certificate_key) {
+            (Some(certificate), Some(key)) => (beside(config, certificate), beside(config, key)),
+            _ => {
+                found.push(None);
+                continue;
+            }
+        };
+        if curve.is_none() {
+            curve = Table::new();
+        }
+        let table = match &curve {
+            Some(table) => table,
+            None => return Err(String::from("cannot reserve memory for signing")),
+        };
+        let chain = std::fs::read(&certificate).map_err(|_| format!("cannot read {}", certificate))?;
+        let secret = std::fs::read(&key).map_err(|_| format!("cannot read {}", key))?;
+        match tls::identity::load(table, &chain, &secret) {
+            Ok(identity) => found.push(Some(identity)),
+            Err(reason) => return Err(format!("{} and {}: {}", certificate, key, reason)),
+        }
+    }
+    Ok((curve, found))
 }
 
 /// These are the configured payload sizes, not the resident set. The
@@ -113,12 +168,14 @@ fn resources(parsed: &config::Config, workers: usize) {
     let (slots, sessions, http2) = worker::storage(parsed);
     say(&format!("ratgnix: slot_arrays_bytes={} http2_sessions={} http2_bytes={}\n",
         workers * slots, workers * sessions, workers * http2));
+    let (states, bytes) = worker::secure_storage(parsed);
+    say(&format!("ratgnix: tls_states={} tls_bytes={}\n", workers * states, workers * bytes));
 }
 
 /// Open and register every listener and allocate every worker before
 /// allowing any thread to accept. On startup failure the process exits
 /// without serving, releasing all descriptors.
-fn serve(parsed: config::Config, workers: usize) -> ExitCode {
+fn serve(parsed: config::Config, workers: usize, curve: Option<Table>, identities: Vec<Option<Identity>>) -> ExitCode {
     let mut sockets: Vec<Vec<u32>> = Vec::with_capacity(workers);
     let mut failed = false;
     for _ in 0..workers {
@@ -158,6 +215,8 @@ fn serve(parsed: config::Config, workers: usize) -> ExitCode {
     }
     let shared = Arc::new(worker::Shared {
         config: parsed,
+        identities,
+        curve,
         health,
         started: AtomicBool::new(false),
         stopping: AtomicBool::new(false),

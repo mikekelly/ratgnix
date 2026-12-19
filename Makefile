@@ -21,13 +21,14 @@ inputs := core=$(libs)/core/src/lib.rt \
 
 crates := http=crates/http/src/lib.rt,core,std \
           h2=crates/h2/src/lib.rt,core,std,http
+secure := tls=crates/tls/src/lib.rt,core,std
 
 fast: flags = -O3 --whole-program
 dev fast:
 	mkdir -p $(OUT)
 	$(RATTLE)/build/rattle build --unproved $(flags) --crate-name ratgnix \
 		--library-crates core,os,access,heap,global,alloc,std \
-		--output $(OUT)/ratgnix-$@ $(inputs) $(crates) ratgnix=src/main.rt,core,std,http,h2
+		--output $(OUT)/ratgnix-$@ $(inputs) $(crates) $(secure) ratgnix=src/main.rt,core,std,http,h2,tls
 
 # The harnesses that tests drive: see tools/h1check and tools/h2check.
 h1check:
@@ -46,7 +47,7 @@ tlscheck:
 	mkdir -p $(OUT)
 	$(RATTLE)/build/rattle build --unproved $(TLSFLAGS) --crate-name tlscheck \
 		--library-crates core,os,access,heap,global,alloc,std \
-		--output $(OUT)/tlscheck $(inputs) tls=crates/tls/src/lib.rt,core,std tlscheck=tools/tlscheck/src/main.rt,core,std,tls
+		--output $(OUT)/tlscheck $(inputs) $(secure) tlscheck=tools/tlscheck/src/main.rt,core,std,tls
 
 # Runs the suite against the unproved build. Set RATGNIX, H1CHECK, H2CHECK and
 # TLSCHECK to test other executables, such as the ones `make check` leaves in

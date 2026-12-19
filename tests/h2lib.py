@@ -289,8 +289,8 @@ class Connection:
     not ask for, except the answers that keep a connection alive: settings
     and ping acknowledgements and, unless `credit` is off, window updates."""
 
-    def __init__(self, port, preface=True, own_settings=(), credit=True, timeout=5):
-        self.socket = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    def __init__(self, port, preface=True, own_settings=(), credit=True, timeout=5, sock=None):
+        self.socket = sock or socket.create_connection(("127.0.0.1", port), timeout=timeout)
         self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.timeout = timeout
         self.pending = b""

@@ -192,6 +192,12 @@ pub fn socket_error(fd: u32) -> isize {
     0 - (code as isize)
 }
 
+/// Fills `out` with random bytes from the kernel. False if it did not.
+#[never_panics]
+pub fn random(out: &mut [u8; 64]) -> bool {
+    linux::getrandom(out, 0) == 64
+}
+
 #[never_panics]
 pub fn read(fd: u32, buffer: &mut [u8]) -> isize {
     linux::recvfrom_no_address(fd, buffer, 0, 0)

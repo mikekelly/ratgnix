@@ -9,7 +9,7 @@
 #![dialect(Rust)]
 
 use crate::balance::{self, Health, Reservation, Tier};
-use crate::config::{Config, Server, BUFFER};
+use crate::config::{Config, Server, Transport, BUFFER};
 use crate::idle;
 use crate::sys::{self, Address};
 use http::body::{self, Decoder};
@@ -20,6 +20,7 @@ use http::response::{self, Response};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod http2;
+mod secure;
 
 /// The least free space worth moving payload into.
 const ROOM: usize = 64;
@@ -123,6 +124,10 @@ const MAX_INTERIMS: u8 = 8;
 
 pub struct Shared {
     pub config: Config,
+    /// For each server, its certificate chain and key if it has them, and
+    /// the table that signing with any of them needs.
+    pub identities: Vec<Option<tls::server::Identity>>,
+    pub curve: Option<tls::p256::Table>,
     /// One counter set per backend, by group.
     pub health: Vec<Health>,
     pub started: AtomicBool,
@@ -288,6 +293,12 @@ struct Conn {
     has_declared: bool,
     declared: u64,
     received: u64,
+    /// The TLS state of a client that came by a TLS listener. While
+    /// `handshaking`, the input's memory holds handshake messages. While
+    /// `sealed`, output that left `output` is not all written yet.
+    secure: u32,
+    handshaking: bool,
+    sealed: bool,
 }
 
 impl Conn {
@@ -362,13 +373,21 @@ impl Conn {
             has_declared: false,
             declared: 0,
             received: 0,
+            secure: NONE,
+            handshaking: false,
+            sealed: false,
         }
     }
 
     /// Whether all of the response so far is on its way: nothing is left
     /// in `output`, and a stream whose response is whole has said so.
     fn drained(&self) -> bool {
-        self.output.len() == 0 && (self.kind != STREAM || !self.response_done || self.end_queued)
+        !self.unsent() && (self.kind != STREAM || !self.response_done || self.end_queued)
+    }
+
+    /// Whether output is waiting for the socket, sealed or not.
+    fn unsent(&self) -> bool {
+        self.output.len() != 0 || self.sealed
     }
 
     fn is_client(&self) -> bool {
@@ -444,6 +463,10 @@ pub struct Worker {
     /// block of a response.
     list: h2::hpack::List,
     block: Vec<u8>,
+    /// One for each TLS connection there can be, if any listener takes
+    /// them, and the ones not in use.
+    secures: Vec<secure::Secure>,
+    secure_free: Vec<u32>,
 }
 
 /// The framing of a request's body as it lies in the client's input. A
@@ -638,6 +661,23 @@ fn session_count(config: &Config) -> usize {
     0
 }
 
+/// Half the slots are for clients, and every client of a TLS listener
+/// needs its state.
+fn secure_count(config: &Config) -> usize {
+    for listener in &config.listeners {
+        if listener.transport == Transport::Tls {
+            return config.connections / 2;
+        }
+    }
+    0
+}
+
+/// How many TLS states a worker reserves, and their bytes.
+pub fn secure_storage(config: &Config) -> (usize, usize) {
+    let count = secure_count(config);
+    (count, count * (std::mem::size_of::<secure::Secure>() + std::mem::size_of::<u32>() + 2 * secure::RAW))
+}
+
 /// Per-worker fixed array payloads. Account separately for slot records,
 /// free and ready lists, and the detached buffer handles. Session records
 /// include the HPACK entry ring but own two additional byte allocations.
@@ -710,6 +750,15 @@ impl Worker {
             session_free.push((session_count - 1 - i) as u32);
             i += 1;
         }
+        let secure_count = secure_count(&shared.config);
+        let mut secures = reserved(secure_count)?;
+        let mut secure_free = reserved(secure_count)?;
+        i = 0;
+        while i < secure_count {
+            secures.push(secure::Secure::reserved()?);
+            secure_free.push((secure_count - 1 - i) as u32);
+            i += 1;
+        }
         let now = sys::now_ms()?;
         let mut worker = Worker {
             poller: poller as u32,
@@ -738,6 +787,8 @@ impl Worker {
             session_free,
             list: h2::hpack::List::new(),
             block: vec![0u8; if session_count != 0 { http2::HEAD_BLOCK } else { 0 }],
+            secures,
+            secure_free,
         };
         worker.accept_more(true);
         if worker.poll_failed {
@@ -977,7 +1028,8 @@ impl Worker {
             self.conns[index] = conn;
             self.clients += 1;
             let token = ((generation as u64) << 32) | index as u64;
-            if sys::watch(self.poller, made as u32, token) < 0 {
+            let secure = shared.config.listeners[listener].transport == Transport::Tls;
+            if (secure && !self.tls_begin(index)) || sys::watch(self.poller, made as u32, token) < 0 {
                 self.close(index);
                 self.accept_more(false);
                 self.paused = true;
@@ -1028,6 +1080,11 @@ impl Worker {
         if kind != BACKEND {
             self.clients -= 1;
         }
+        if self.conns[index].secure != NONE {
+            // A goodbye is owed where no response is cut short by it.
+            let state = self.conns[index].state;
+            self.tls_end(index, kind == H2 || state == HEAD);
+        }
         if kind != STREAM {
             sys::close(self.conns[index].fd);
         }
@@ -1053,6 +1110,9 @@ impl Worker {
             let fed = conn.fed;
             conn.fed = false;
             return if fed { 1 } else { 0 };
+        }
+        if conn.secure != NONE && conn.state != LINGER {
+            return self.tls_fill(index);
         }
         if !conn.readable || conn.eof {
             return 0;
@@ -1093,6 +1153,9 @@ impl Worker {
     fn flush(&mut self, index: usize) -> i8 {
         if self.conns[index].kind == STREAM {
             return self.stream_flush(index);
+        }
+        if self.conns[index].secure != NONE {
+            return self.tls_flush(index);
         }
         let conn = &mut self.conns[index];
         if conn.output.len() == 0 || !conn.writable {
@@ -1159,7 +1222,19 @@ impl Worker {
 
     fn read_head(&mut self, shared: &Shared, c: usize) {
         self.attach(c);
-        let filled = self.fill(c);
+        let mut filled = self.fill(c);
+        // A TLS handshake comes first. Its hello is answered here, where
+        // the configuration is at hand, and reading goes on from there.
+        while filled == 0 && self.conns[c].handshaking {
+            if !self.tls_answer(shared, c) {
+                filled = -1;
+                break;
+            }
+            filled = self.fill(c);
+            if !self.conns[c].readable {
+                break;
+            }
+        }
         if filled < 0 {
             self.close(c);
             return;
@@ -1167,6 +1242,11 @@ impl Worker {
         let preface = self.h2_preface(shared, c);
         if preface == 2 {
             self.h2_start(shared, c);
+            return;
+        }
+        if preface == 3 {
+            // HTTP/2 was agreed in the handshake, and this is not it.
+            self.close(c);
             return;
         }
         if preface == 1 && self.conns[c].input.len() > 0 {
@@ -1208,7 +1288,7 @@ impl Worker {
                 self.close(c);
             } else if conn.readable {
                 self.enqueue(c);
-            } else {
+            } else if !conn.handshaking {
                 // Nothing of a request yet: an idle connection holds no buffer.
                 self.detach(c);
             }
@@ -1533,10 +1613,12 @@ impl Worker {
                 let mut out = std::mem::replace(&mut self.conns[b].output, Buf::empty());
                 let client = &self.conns[c];
                 let head = &client.input.mem[..head_len];
+                let over = if client.kind == STREAM { &self.conns[client.parent as usize] } else { client };
+                let secure = over.secure != NONE;
                 let values = Values {
                     proxy_host: &location.upstream,
                     remote_addr: &client.remote[..client.remote_len as usize],
-                    scheme: b"http",
+                    scheme: if secure { b"https" } else { b"http" },
                 };
                 let framing = response::request_body(self.request.has_length, self.request.chunked);
                 let keep = group.keepalive > 0;
@@ -1922,7 +2004,7 @@ impl Worker {
         let send = active && !failed && self.conns[b].output.len() > 0;
         let conn = &mut self.conns[c];
         let read = active && !conn.response_done && (failed || conn.response_head || (conn.request_done && !send))
-            && (conn.output.len() == 0 || conn.writable);
+            && (!conn.unsent() || conn.writable);
         if active {
             conn.timers.connect = NEVER;
         }
@@ -2127,7 +2209,7 @@ impl Worker {
                     return;
                 }
             }
-            if self.conns[c].request_done && self.conns[c].output.len() == 0 {
+            if self.conns[c].request_done && !self.conns[c].unsent() {
                 self.settle(shared, c);
                 return;
             }
@@ -2180,6 +2262,8 @@ impl Worker {
     /// Closes a client after its last response, without resetting it: stop
     /// sending, then discard what it still sends for a short while.
     fn end_client(&mut self, c: usize) {
+        // Over TLS the client is told that this is the end and not a cut.
+        self.tls_goodbye(c);
         let conn = &mut self.conns[c];
         if conn.eof || conn.kind == STREAM {
             self.close(c);
