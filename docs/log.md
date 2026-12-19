@@ -164,3 +164,38 @@ What this does not show: more than one worker, more than 64 connections, a real 
 The two functions that search a buffer for the end of a head now carry `#[never_panics]` on a side branch. The default tactic proved both once the loop was given one line of invariant, that the scan limit plus three is the buffer's length. Writing the limit that way removed an addition that could have overflowed for a caller-supplied starting index.
 
 A planted fault confirms the contract is checked. With the limit off by one, the proof job fails with the goal `check_bound-allowed` at the line of the index. A crate-wide contract for the HTTP/1 core is the next experiment.
+
+## 2026-12-18 · HTTP/2 on plain listeners
+
+### How a stream is held
+
+A stream is a client slot without a socket. Its connection decodes the header block, `h2::request` checks the list against RFC 9113 §8 and writes it as an HTTP/1.1 head into the stream's input buffer, and the exchange with a backend then runs through the code that serves HTTP/1 clients: routing, retries, timeouts, body relay and failure marks are shared, not copied. Body bytes from `DATA` frames are appended to the same buffer. A response is staged in the stream's output buffer and moved to the connection's output as whole frames.
+
+The worker gained two slot kinds and about twenty small branches where a client's bytes meet a socket (`fill`, `flush`, `close`, local responses, the response head). The frame handling is one new module, [`src/worker/http2.rt`](../src/worker/http2.rt).
+
+The cost of this shape is that each stream takes a slot and two 32 KiB buffers while it is open, and that a stream's receive window is 16 KiB. The benefit is that there is one exchange state machine to get right.
+
+### Limits a client can lean on
+
+- Streams that wait for output space or for the connection's window are woken one at a time. An earlier draft woke every waiting stream when the output drained or a `WINDOW_UPDATE` came, which let one 13-byte frame buy 128 steps of work.
+- Window updates that arrive together are served together, so a burst of one-byte updates produces one frame. A client that paces them to force a frame per byte is cut off after 1,000 such frames beyond one for each KiB carried.
+- Resets and malformed streams are counted against completed exchanges, and frames that carry no request data against bytes that do.
+
+### What review and the first runs found
+
+- `DATA` frames holding only padding spent the stream's window and never got it back, because the stream was only given a turn when body bytes came. Found by review with a 64-frame reproducer. Padding now gives the stream a turn.
+- A body sent again to a second backend after a stale connection was credited to the client twice. Credit now follows the furthest point the body has reached.
+- The test client assumed the default 65,535-byte window for every new stream. The proxy answered with `FLOW_CONTROL_ERROR`, which was correct.
+
+### Evidence
+
+- 40 tests drive the listener with a client that sends exactly the frames a test names: bodies of both framings up to 300 KB, 120 concurrent streams, flow control in both directions, 25 connection errors, stream errors that leave the connection usable, failing backends, each flood limit, timeouts and `SIGTERM`. curl uploads and downloads through it with `--http2-prior-knowledge`.
+- [`tools/h2fuzz.py`](../tools/h2fuzz.py) sends frame sequences that are mostly well formed with faults mixed in. 1,800 connections over three seeds left the proxy answering and every slot recovered. This shows no crash was found, not that none exists.
+- The proof build passed with the listener linked in ([run 50422587202](https://github.com/mikolalysenko/ratgnix/actions/runs/50422587202)). The worker and the HTTP/2 crate do not yet carry a no-panic contract, so for them that run is a build and a test run on checked executables, nothing more.
+
+### Known gaps
+
+- No TLS yet, so no browser can reach the HTTP/2 listener. That is the next milestone.
+- `h2spec --strict` still flags a handful of cases, which are being compared with RFC 9113 one by one.
+- Upload throughput per stream is one 16 KiB window per round trip.
+- Request and response trailers are dropped, so gRPC does not work.
