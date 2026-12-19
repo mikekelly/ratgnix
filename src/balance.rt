@@ -1,9 +1,10 @@
 //! Choosing a backend. The choice is a function of weights, in-flight counts
-//! and which backends are eligible, so that it can be given contracts. The
-//! counters around it are atomics that every worker shares.
+//! and which backends are eligible. Selection and reservation share one
+//! short critical section per upstream. No socket IO occurs under the lock.
 #![dialect(Rust)]
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::config::Backend;
+use std::sync::Mutex;
 
 pub const MAX_BACKENDS: usize = 64;
 
@@ -12,13 +13,16 @@ pub const MAX_BACKENDS: usize = 64;
 /// backend eligible, each is chosen exactly `weight` times in any window of
 /// sum-of-weights choices.
 pub fn round_robin(weights: &[u32], eligible: u64, current: &mut [i64]) -> Option<usize> {
+    if weights.len() > MAX_BACKENDS || current.len() < weights.len() {
+        return None;
+    }
     let mut best: Option<usize> = None;
     let mut total = 0i64;
     let mut i = 0;
     while i < weights.len() && i < MAX_BACKENDS {
         if eligible & (1u64 << i) != 0 {
             let weight = weights[i] as i64;
-            current[i] += weight;
+            current[i] = current[i].saturating_add(weight);
             total += weight;
             best = match best {
                 Some(b) if current[b] >= current[i] => Some(b),
@@ -28,7 +32,7 @@ pub fn round_robin(weights: &[u32], eligible: u64, current: &mut [i64]) -> Optio
         i += 1;
     }
     if let Some(b) = best {
-        current[b] -= total;
+        current[b] = current[b].saturating_sub(total);
     }
     best
 }
@@ -36,6 +40,9 @@ pub fn round_robin(weights: &[u32], eligible: u64, current: &mut [i64]) -> Optio
 /// The eligible backends with the fewest exchanges in flight per unit of
 /// weight, as a mask. Counts are compared by cross-multiplying.
 pub fn least_loaded(weights: &[u32], eligible: u64, active: &[u32]) -> u64 {
+    if weights.len() > MAX_BACKENDS || active.len() < weights.len() {
+        return 0;
+    }
     let mut best: Option<usize> = None;
     let mut tied = 0u64;
     let mut i = 0;
@@ -63,119 +70,180 @@ pub fn least_loaded(weights: &[u32], eligible: u64, active: &[u32]) -> u64 {
     tied
 }
 
-/// What every worker knows about one backend.
+/// A bounded rolling window. When the ring is full, the oldest of the
+/// previous max_fails - 1 failures decides whether the new one trips it.
+struct Peer {
+    active: u32,
+    enabled: bool,
+    timeout: u64,
+    failures: Vec<u64>,
+    count: usize,
+    next: usize,
+    last: u64,
+    marked_until: u64,
+    probing: bool,
+    epoch: u64,
+}
+
+impl Peer {
+    fn new(backend: &Backend) -> Peer {
+        Peer {
+            active: 0,
+            enabled: backend.max_fails != 0,
+            timeout: backend.fail_timeout_ms,
+            failures: vec![0u64; backend.max_fails.saturating_sub(1) as usize],
+            count: 0,
+            next: 0,
+            last: 0,
+            marked_until: 0,
+            probing: false,
+            epoch: 0,
+        }
+    }
+
+    fn failed(&mut self, now: u64, probe: bool) {
+        if !self.enabled {
+            return;
+        }
+        // Workers sample their clocks independently. Keep timestamps
+        // ordered by the order in which the group observes the failures.
+        let now = now.max(self.last);
+        self.last = now;
+        let length = self.failures.len();
+        if probe || length == 0 || (self.count == length && now - self.failures[self.next] <= self.timeout) {
+            self.marked_until = now.saturating_add(self.timeout);
+            self.epoch = self.epoch.wrapping_add(1);
+            self.next = 0;
+            self.count = 0;
+        } else {
+            self.failures[self.next] = now;
+            self.next = if self.next + 1 == length { 0 } else { self.next + 1 };
+            if self.count < length {
+                self.count += 1;
+            }
+        }
+    }
+}
+
+/// Only the counters and recovery state are shared. Holding this lock for
+/// both the minimum search and the increment makes least_conn a snapshot,
+/// even when several workers choose at the same time.
 pub struct Health {
-    /// Exchanges in flight, over all workers.
-    pub active: AtomicU32,
-    fails: AtomicU32,
-    window_start: AtomicU64,
-    /// The backend is ineligible until this time, in milliseconds.
-    marked_until: AtomicU64,
+    peers: Mutex<Vec<Peer>>,
+}
+
+/// A successful pick owns one in-flight count until finish consumes it.
+/// A late result from an earlier health epoch cannot cancel a new mark.
+pub struct Reservation {
+    pub index: usize,
+    epoch: u64,
+    probe: bool,
 }
 
 impl Health {
-    pub fn new() -> Health {
-        Health {
-            active: AtomicU32::new(0),
-            fails: AtomicU32::new(0),
-            window_start: AtomicU64::new(0),
-            marked_until: AtomicU64::new(0),
+    pub fn new(backends: &[Backend]) -> Health {
+        let mut peers = Vec::with_capacity(backends.len());
+        for backend in backends {
+            peers.push(Peer::new(backend));
+        }
+        Health { peers: Mutex::new(peers) }
+    }
+
+    /// A complete final response head settles a probe. Normal successes
+    /// cannot erase failures that are still within the configured window.
+    pub fn responded(&self, held: &mut Reservation) {
+        if held.probe {
+            let mut peers = self.peers.lock().unwrap_or_else(|error| error.into_inner());
+            let peer = &mut peers[held.index];
+            if peer.epoch == held.epoch {
+                peer.probing = false;
+                peer.marked_until = 0;
+            }
+            held.probe = false;
         }
     }
 
-    pub fn marked(&self, now: u64) -> bool {
-        now < self.marked_until.load(Ordering::Relaxed)
-    }
-
-    pub fn clear(&self) {
-        self.marked_until.store(0, Ordering::Relaxed);
-    }
-
-    pub fn succeeded(&self) {
-        if self.fails.load(Ordering::Relaxed) != 0 {
-            self.fails.store(0, Ordering::Relaxed);
+    /// A client abort or local resource failure cancels a probe without
+    /// penalizing the peer. The next request may probe immediately.
+    pub fn finish(&self, held: Reservation, failure: Option<u64>) {
+        let mut peers = self.peers.lock().unwrap_or_else(|error| error.into_inner());
+        let peer = &mut peers[held.index];
+        peer.active -= 1;
+        if peer.epoch == held.epoch {
+            if held.probe {
+                peer.probing = false;
+            }
+            if let Some(now) = failure {
+                peer.failed(now, held.probe);
+            }
         }
-    }
-
-    /// Counts a failure. After `max_fails` within `fail_timeout`, the backend
-    /// is marked for `fail_timeout`, and one more failure marks it again.
-    pub fn failed(&self, now: u64, max_fails: u32, fail_timeout: u64) {
-        if max_fails == 0 {
-            return;
-        }
-        let start = self.window_start.load(Ordering::Relaxed);
-        if now.saturating_sub(start) > fail_timeout {
-            self.window_start.store(now, Ordering::Relaxed);
-            self.fails.store(0, Ordering::Relaxed);
-        }
-        let fails = self.fails.fetch_add(1, Ordering::Relaxed) + 1;
-        if fails >= max_fails {
-            self.marked_until.store(now.saturating_add(fail_timeout), Ordering::Relaxed);
-            self.window_start.store(now.saturating_add(fail_timeout), Ordering::Relaxed);
-            self.fails.store(max_fails - 1, Ordering::Relaxed);
-        }
-    }
-
-    pub fn enter(&self) {
-        self.active.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn leave(&self) {
-        // Each exchange enters once and leaves once, so this can't wrap.
-        self.active.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-/// The fixed facts of one group, as selection needs them.
+/// Each worker keeps the normal primary rotation separate from retries,
+/// failover and partial sets. A retry cannot change future healthy shares.
 pub struct Tier {
     pub weights: Vec<u32>,
-    /// Backends that are not `down` and not `backup`.
     pub primary: u64,
-    /// Backends that are `backup` and not `down`.
     pub backup: u64,
     pub least_conn: bool,
+    pub normal: Vec<i64>,
+    pub alternate: Vec<i64>,
 }
 
-/// Picks a backend that hasn't been tried for this request. Primaries come
-/// before backups. If failure marks rule out every remaining backend, the
-/// marks are cleared and the choice is made among them anyway.
-pub fn pick(tier: &Tier, health: &[Health], current: &mut [i64], tried: u64, now: u64) -> Option<usize> {
-    let mut marked = 0u64;
+pub fn pick(tier: &mut Tier, health: &Health, tried: u64, now: u64) -> Option<Reservation> {
+    let mut peers = health.peers.lock().unwrap_or_else(|error| error.into_inner());
+    let count = tier.weights.len();
+    if count > MAX_BACKENDS || peers.len() != count {
+        return None;
+    }
+    let mut blocked = 0u64;
+    let mut probing = 0u64;
+    let mut active = [0u32; MAX_BACKENDS];
     let mut i = 0;
-    while i < tier.weights.len() && i < MAX_BACKENDS {
-        if health[i].marked(now) {
-            marked |= 1u64 << i;
+    while i < count {
+        let peer = &peers[i];
+        if peer.probing {
+            probing |= 1u64 << i;
+        } else if now < peer.marked_until {
+            blocked |= 1u64 << i;
+        }
+        if tier.least_conn {
+            active[i] = peer.active;
         }
         i += 1;
     }
-    let mut candidates = tier.primary & !tried & !marked;
-    if candidates == 0 {
-        candidates = tier.backup & !tried & !marked;
-    }
-    if candidates == 0 {
-        candidates = (tier.primary | tier.backup) & !tried;
-        if candidates == 0 {
-            return None;
-        }
+    let all = tier.primary | tier.backup;
+    let mut eligible = all & !blocked & !probing;
+    if eligible == 0 && probing == 0 && all & !tried != 0 {
+        // Only a globally marked group fails open. Exhausting the untried
+        // set on a retry isn't evidence that the whole group is unhealthy.
         i = 0;
-        while i < tier.weights.len() && i < MAX_BACKENDS {
-            if candidates & (1u64 << i) != 0 {
-                health[i].clear();
-            }
+        while i < count {
+            peers[i].marked_until = 0;
             i += 1;
         }
-        if tier.primary & candidates != 0 {
-            candidates &= tier.primary;
-        }
+        eligible = all;
+    }
+    let mut candidates = tier.primary & eligible & !tried;
+    if candidates == 0 {
+        candidates = tier.backup & eligible & !tried;
+    }
+    if candidates == 0 {
+        return None;
     }
     if tier.least_conn {
-        let mut active = [0u32; MAX_BACKENDS];
-        i = 0;
-        while i < tier.weights.len() && i < MAX_BACKENDS {
-            active[i] = health[i].active.load(Ordering::Relaxed);
-            i += 1;
-        }
         candidates = least_loaded(&tier.weights, candidates, &active);
     }
-    round_robin(&tier.weights, candidates, current)
+    let index = if candidates == tier.primary && tried == 0 {
+        round_robin(&tier.weights, candidates, &mut tier.normal)?
+    } else {
+        round_robin(&tier.weights, candidates, &mut tier.alternate)?
+    };
+    let peer = &mut peers[index];
+    let probe = peer.marked_until != 0;
+    peer.probing = probe;
+    // At most 64 workers with 32768 client slots can hold a reservation.
+    peer.active += 1;
+    Some(Reservation { index, epoch: peer.epoch, probe })
 }

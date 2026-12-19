@@ -8,7 +8,7 @@
 //! `Worker::new`.
 #![dialect(Rust)]
 
-use crate::balance::{self, Health, Tier};
+use crate::balance::{self, Health, Reservation, Tier};
 use crate::config::{Config, Server, BUFFER};
 use crate::sys::{self, Address};
 use http::body::{self, Decoder};
@@ -86,7 +86,7 @@ const MAX_INTERIMS: u8 = 8;
 pub struct Shared {
     pub config: Config,
     /// One counter set per backend, by group.
-    pub health: Vec<Vec<Health>>,
+    pub health: Vec<Health>,
     pub started: AtomicBool,
     pub stopping: AtomicBool,
 }
@@ -202,7 +202,7 @@ struct Conn {
     /// Bytes written to this backend for the current exchange.
     sent: u64,
     /// Whether the current exchange is counted in the backend's `active`.
-    counted: bool,
+    held: Option<Reservation>,
 }
 
 impl Conn {
@@ -255,7 +255,7 @@ impl Conn {
             backend: 0,
             reused: false,
             sent: 0,
-            counted: false,
+            held: None,
         }
     }
 
@@ -291,7 +291,6 @@ impl Conn {
 /// connections to each backend.
 struct Pool {
     tier: Tier,
-    current: Vec<i64>,
     idle: Vec<Vec<u32>>,
     idle_count: usize,
 }
@@ -525,8 +524,11 @@ impl Worker {
                 }
             }
             pools.push(Pool {
-                tier: Tier { weights, primary, backup, least_conn: group.least_conn },
-                current: vec![0i64; group.backends.len()],
+                tier: Tier {
+                    weights, primary, backup, least_conn: group.least_conn,
+                    normal: vec![0i64; group.backends.len()],
+                    alternate: vec![0i64; group.backends.len()],
+                },
                 idle,
                 idle_count: 0,
             });
@@ -591,10 +593,10 @@ impl Worker {
         for &fd in &self.listeners {
             sys::close(fd);
         }
-        for conn in &self.conns {
+        for conn in self.conns.iter_mut() {
             if conn.kind != FREE {
-                if conn.kind == BACKEND && conn.counted {
-                    shared.health[conn.group as usize][conn.backend as usize].leave();
+                if let Some(held) = conn.held.take() {
+                    shared.health[conn.group as usize].finish(held, None);
                 }
                 sys::close(conn.fd);
             }
@@ -1164,15 +1166,16 @@ impl Worker {
             }
             let tried = self.conns[c].tried;
             let pool = &mut self.pools[group_index];
-            let chosen = balance::pick(&pool.tier, &shared.health[group_index], &mut pool.current, tried, self.now);
-            let chosen = match chosen {
-                Some(chosen) => chosen,
+            let health = &shared.health[group_index];
+            let held = match balance::pick(&mut pool.tier, health, tried, self.now) {
+                Some(held) => held,
                 None => {
                     let status = if self.conns[c].timed_out { 504 } else { 502 };
                     self.fail_exchange(shared, c, status);
                     return;
                 }
             };
+            let chosen = held.index;
             self.conns[c].tried |= 1u64 << chosen;
             self.conns[c].attempts += 1;
 
@@ -1193,6 +1196,7 @@ impl Worker {
             }
             if b == NONE {
                 if self.free.is_empty() && !self.evict_idle() {
+                    health.finish(held, None);
                     self.fail_exchange(shared, c, 503);
                     return;
                 }
@@ -1201,18 +1205,20 @@ impl Worker {
                 if made < 0 && sys::is_local_shortage(made) {
                     // Out of descriptors, memory or ports: not the backend's
                     // doing, and no other backend would fare better.
+                    health.finish(held, None);
                     self.fail_exchange(shared, c, 503);
                     return;
                 }
                 if made < 0 {
-                    let backend = &group.backends[chosen];
-                    shared.health[group_index][chosen].failed(self.now, backend.max_fails, backend.fail_timeout_ms);
+                    health.finish(held, Some(self.now));
+                    self.conns[c].timed_out = false;
                     continue;
                 }
                 let index = match self.free.pop() {
                     Some(index) => index as usize,
                     None => {
                         sys::close(made as u32);
+                        health.finish(held, None);
                         self.fail_exchange(shared, c, 503);
                         return;
                     }
@@ -1229,6 +1235,7 @@ impl Worker {
                 let token = ((generation as u64) << 32) | index as u64;
                 if sys::watch(self.poller, made as u32, token) < 0 {
                     self.close(index);
+                    health.finish(held, None);
                     self.fail_exchange(shared, c, 503);
                     return;
                 }
@@ -1244,13 +1251,12 @@ impl Worker {
             backend.reused = reused;
             backend.sent = 0;
             backend.scanned = 0;
-            backend.counted = true;
+            backend.held = Some(held);
             backend.deadline = NEVER;
             backend.input.start = 0;
             backend.input.end = 0;
             backend.output.start = 0;
             backend.output.end = 0;
-            shared.health[group_index][chosen].enter();
 
             // Write the request head from the retained bytes.
             let head_len = self.conns[c].head_len;
@@ -1309,9 +1315,8 @@ impl Worker {
         self.conns[c].peer = NONE;
         let group = self.conns[b].group as usize;
         let chosen = self.conns[b].backend as usize;
-        if self.conns[b].counted {
-            self.conns[b].counted = false;
-            shared.health[group][chosen].leave();
+        if let Some(held) = self.conns[b].held.take() {
+            shared.health[group].finish(held, None);
         }
         self.conns[b].peer = NONE;
         let limit = shared.config.groups[group].keepalive;
@@ -1369,15 +1374,17 @@ impl Worker {
         let chosen = self.conns[b].backend as usize;
         let stale = self.conns[b].reused && !self.conns[c].response_head && self.conns[b].input.len() == 0 && !timed_out;
         let sent = self.conns[b].sent;
+        if !stale && !self.conns[c].response_head {
+            if let Some(held) = self.conns[b].held.take() {
+                shared.health[group].finish(held, Some(self.now));
+            }
+        }
         self.release_backend(shared, c, false);
         if stale {
             // The backend closed an idle connection. That says nothing of
             // its health, and it may be chosen again.
             self.conns[c].tried &= !(1u64 << chosen);
             self.conns[c].attempts -= 1;
-        } else {
-            let backend = &shared.config.groups[group].backends[chosen];
-            shared.health[group][chosen].failed(self.now, backend.max_fails, backend.fail_timeout_ms);
         }
         self.conns[c].timed_out = timed_out;
         let conn = &self.conns[c];
@@ -1649,8 +1656,9 @@ impl Worker {
     fn respond(&mut self, shared: &Shared, c: usize, b: usize, end: usize) -> bool {
         let location = &shared.config.servers[self.conns[c].server as usize].locations[self.conns[c].location as usize];
         let group = self.conns[b].group as usize;
-        let chosen = self.conns[b].backend as usize;
-        shared.health[group][chosen].succeeded();
+        if let Some(held) = &mut self.conns[b].held {
+            shared.health[group].responded(held);
+        }
 
         let framing = response::response_body(self.conns[c].to_head, self.response.status, self.response.has_length, self.response.chunked);
         let unknown_length = framing == response::BY_CHUNKS || framing == response::BY_CLOSE;

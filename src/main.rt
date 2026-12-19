@@ -129,11 +129,7 @@ fn serve(parsed: config::Config) -> ExitCode {
 
     let mut health = Vec::with_capacity(parsed.groups.len());
     for group in &parsed.groups {
-        let mut counters = Vec::with_capacity(group.backends.len());
-        for _ in &group.backends {
-            counters.push(balance::Health::new());
-        }
-        health.push(counters);
+        health.push(balance::Health::new(&group.backends));
     }
     let shared = Arc::new(worker::Shared {
         config: parsed,
