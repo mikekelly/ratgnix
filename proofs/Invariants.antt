@@ -2,16 +2,19 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use
-    ℕ, Some, length, bit_and, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌, ◌-◌, ◌*◌, ◌^◌
+    ℕ, Some, length, bit_and, ◌≡◌, ◌≢◌, ◌≤◌, ◌<◌, ◌-◌, ◌*◌, ◌^◌, ◌%◌
 from Rattle.ratgnix.crate.given use balance-round_robin-given, balance-least_loaded-given
 
 -- Each successful comparison leaves an index from the prefix examined
--- so far. The sum cannot exceed 64 unsigned 32-bit weights.
+-- so far. The sum cannot exceed 64 unsigned 32-bit weights. Spell
+-- the shift out as the machine operation. Since k < i ≤ 64 the
+-- remainder modulo 2^64 leaves the single bit at k unchanged.
 abbrev pub balance-round_robin {𝓁} : balance-round_robin-given {𝓁, _}
 balance-round_robin = record {
   loop-i = λ now. now.i ≤ length now.weights.now × now.i ≤ 64 ×
     now.total ≤ now.i * 4294967295 ×
-    ((k : ℕ) → now.best ≡ Some k → k < now.i × bit_and now.eligible (2 ^ k) ≢ 0);
+    ((k : ℕ) → now.best ≡ Some k → k < now.i ×
+       bit_and now.eligible ((1 * (2 ^ k)) % (2 ^ 64)) ≢ 0);
   loop-i-measure = λ now. 64 - now.i;
 }
 
