@@ -1155,14 +1155,11 @@ impl Worker {
                     self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
                     return STOP;
                 }
-                // A stream that has ended, which the client may not know
-                // yet, or one that came after this server said to stop.
-                let unseen = state.closing && header.stream > state.promised;
+                // Frames can be in flight when a stream closes. Account
+                // for connection-level flow control and discard them.
+                // RFC 9113 section 5.1 permits this for all closed streams.
                 if !self.h2_counted(shared, p, length) {
                     return STOP;
-                }
-                if !unseen {
-                    self.h2_rst(p, header.stream, frame::STREAM_CLOSED);
                 }
                 return NEXT;
             }
@@ -1305,9 +1302,6 @@ impl Worker {
             self.h2_fail(shared, p, code);
             return STOP;
         }
-        let state = &mut self.sessions[session];
-        state.useful = state.useful.saturating_add(size as u64);
-
         if let Some(s) = self.h2_find(p, stream) {
             // An open stream: these are trailers, which must end it.
             if self.conns[s].ended {
@@ -1316,12 +1310,14 @@ impl Worker {
             if !ends || bad || !h2::request::valid_trailers(&self.list) {
                 return self.stream_error(shared, p, s, frame::PROTOCOL_ERROR);
             }
+            let state = &mut self.sessions[session];
+            state.useful = state.useful.saturating_add(size as u64);
             return self.stream_ended(shared, p, s);
         }
         let state = &mut self.sessions[session];
         if stream <= state.last_stream {
-            // A stream that has ended. The client may not know yet.
-            self.h2_rst(p, stream, frame::STREAM_CLOSED);
+            // HPACK state was updated above even for a closed stream.
+            // Do not reward discarded blocks with more noise allowance.
             return NEXT;
         }
         state.last_stream = stream;
@@ -1387,6 +1383,7 @@ impl Worker {
         self.conns[s] = conn;
         self.clients += 1;
         let state = &mut self.sessions[session];
+        state.useful = state.useful.saturating_add(size as u64);
         state.streams += 1;
         state.opened = state.opened.saturating_add(1);
         let limit = shared.config.servers[self.conns[s].server as usize].keepalive_requests;
@@ -1450,8 +1447,11 @@ impl Worker {
         match self.h2_find(p, header.stream) {
             Some(s) => self.stream_error(shared, p, s, code),
             None => {
-                self.h2_rst(p, header.stream, code);
-                self.h2_misuse(shared, p)
+                // PRIORITY cannot open a stream. RST_STREAM is forbidden
+                // on idle and closed streams, so escalate a malformed
+                // priority frame (RFC 9113 sections 5.4.1, 6.3 and 6.4).
+                self.h2_fail(shared, p, code);
+                STOP
             }
         }
     }

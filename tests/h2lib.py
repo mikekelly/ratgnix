@@ -352,9 +352,9 @@ class Connection:
             size = min(pieces, len(body) - at)
             last = at + size == len(body)
             if size > 0:
-                deadline = time.time() + self.timeout
+                deadline = time.monotonic() + self.timeout
                 while min(self.window, self.windows.get(stream, self.settings.get(4, 65535))) < size:
-                    if time.time() > deadline:
+                    if time.monotonic() > deadline:
                         raise TimeoutError("no window for stream %d" % stream)
                     self.read_some()
                     if self.response(stream).reset is not None or self.response(stream).ended:
@@ -464,10 +464,10 @@ class Connection:
 
     def wait(self, stream, timeout=None):
         """The response on a stream, once it has ended or been reset."""
-        deadline = time.time() + (self.timeout if timeout is None else timeout)
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         response = self.response(stream)
         while not response.ended and response.reset is None:
-            left = deadline - time.time()
+            left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError("stream %d never ended" % stream)
             try:
@@ -481,9 +481,9 @@ class Connection:
     def wait_goaway(self, timeout=None):
         """The error code of the GOAWAY the proxy sends, or None if it just
         closes or says nothing in time."""
-        deadline = time.time() + (self.timeout if timeout is None else timeout)
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         while self.goaway is None:
-            left = deadline - time.time()
+            left = deadline - time.monotonic()
             if left <= 0:
                 return None
             try:
@@ -493,9 +493,9 @@ class Connection:
         return None if self.goaway is None else self.goaway[1]
 
     def wait_closed(self, timeout=None):
-        deadline = time.time() + (self.timeout if timeout is None else timeout)
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         while True:
-            left = deadline - time.time()
+            left = deadline - time.monotonic()
             if left <= 0:
                 return False
             try:
@@ -507,8 +507,8 @@ class Connection:
         """Sends a ping and waits for its acknowledgement."""
         first = len(self.frames)
         self.send(frame(PING, 0, 0, payload))
-        deadline = time.time() + self.timeout
+        deadline = time.monotonic() + self.timeout
         while not any(kind == PING and flags & ACK and data == payload for kind, flags, _, data in self.frames[first:]):
-            if time.time() > deadline:
+            if time.monotonic() > deadline:
                 raise TimeoutError("no ping acknowledgement")
-            self.read_some(max(0.0, deadline - time.time()))
+            self.read_some(max(0.0, deadline - time.monotonic()))

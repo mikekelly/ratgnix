@@ -186,8 +186,8 @@ class Requests(Live):
         connection = self.connect()
         fields = [(b":method", b"POST"), (b":scheme", b"http"), (b":path", b"/echo"), (b":authority", b"x"), (b"expect", b"100-continue"), (b"content-length", b"4")]
         stream = connection.headers(fields, end_stream=False)
-        deadline = time.time() + 5
-        while not connection.response(stream).heads and time.time() < deadline:
+        deadline = time.monotonic() + 5
+        while not connection.response(stream).heads and time.monotonic() < deadline:
             connection.read_some(1)
         self.assertEqual(connection.response(stream).heads, [[(b":status", b"100")]])
         connection.data(stream, b"body")
@@ -308,7 +308,7 @@ class Windows(Live):
             for count in range(1, 3000):
                 connection.send(h2lib.window_update(stream, 1))
                 while len(response.body) < count + 1 and connection.goaway is None:
-                    connection.read_some(5)
+                    self.assertTrue(connection.read_some(5), "no DATA or GOAWAY within five seconds")
                 if connection.goaway is not None:
                     break
         except Closed:
@@ -336,9 +336,10 @@ class Windows(Live):
         finally:
             self.proxy.signal(signal.SIGCONT)
         self.assertEqual(connection.wait(stream).reset, FLOW_CONTROL_ERROR)
+        connection.send(frame(DATA, END_STREAM, stream, b"still in flight"))
         self.usable(connection)
         resets = [payload for kind, _, where, payload in connection.frames if kind == RST_STREAM and where == stream]
-        self.assertEqual(resets[0], struct.pack(">I", FLOW_CONTROL_ERROR))
+        self.assertEqual(resets, [struct.pack(">I", FLOW_CONTROL_ERROR)])
 
     def test_padding_is_given_back(self):
         self.start(server="client_body_timeout 5s;")
@@ -495,19 +496,34 @@ class Faults(Live):
         get = h2lib.encode(GET + [(b":path", b"/hello")])
         connection.send(frame(HEADERS, END_HEADERS | END_STREAM | h2lib.HAS_PRIORITY, 1, struct.pack(">IB", 1, 0) + get))
         self.assertEqual(connection.wait(1).reset, PROTOCOL_ERROR)
-        connection.next_stream = 3
+        # On an open stream, bad priority information resets just that stream.
+        connection.headers(GET + [(b":path", b"/echo")], stream=3, end_stream=False)
         connection.send(frame(PRIORITY, 0, 3, struct.pack(">IB", 3, 0)))
         self.assertEqual(connection.wait(3).reset, PROTOCOL_ERROR)
+        connection.headers(GET + [(b":path", b"/echo")], stream=5, end_stream=False)
         connection.send(frame(PRIORITY, 0, 5, bytes(4)))
         self.assertEqual(connection.wait(5).reset, FRAME_SIZE_ERROR)
         done = connection.get(b"/hello", stream=7)
         self.assertEqual(connection.wait(done).body, b"hello\n")
         connection.send(frame(DATA, END_STREAM, done, b"late"))
-        connection.send(frame(HEADERS, END_HEADERS | END_STREAM, done, get))
-        connection.next_stream = 9
+        # A discarded block still inserts a dynamic table entry. A later
+        # request must decode index 62 even though this stream has ended.
+        insert = b"\x40" + h2lib.string(b"x-state") + h2lib.string(b"tracked")
+        connection.send(frame(HEADERS, END_HEADERS | END_STREAM, done, insert))
+        block = h2lib.encode(GET + [(b":path", b"/echo")]) + b"\xbe"
+        connection.send(frame(HEADERS, END_HEADERS | END_STREAM, 9, block))
+        self.assertIn(["x-state", "tracked"], self.echo(connection.wait(9))["headers"])
+        connection.next_stream = 11
         self.usable(connection)
-        self.assertEqual([payload for kind, _, stream, payload in connection.frames if kind == RST_STREAM and stream == done],
-                         [struct.pack(">I", STREAM_CLOSED)] * 2)
+        self.assertEqual([k for k, _, stream, _ in connection.frames if k == RST_STREAM and stream == done], [])
+
+    def test_cannot_reset_an_idle_stream_on_a_priority_error(self):
+        self.start()
+        for payload, code in ((struct.pack(">IB", 3, 0), PROTOCOL_ERROR), (bytes(4), FRAME_SIZE_ERROR)):
+            connection = self.connect()
+            connection.send(frame(PRIORITY, 0, 3, payload))
+            self.assertEqual(connection.wait_goaway(1), code)
+            self.assertFalse(any(k == RST_STREAM for k, *_ in connection.frames))
 
     def test_failing_backends(self):
         self.start()
@@ -556,10 +572,10 @@ class Faults(Live):
             connection.ping()
             connection.close()
         connection = self.connect()
-        deadline = time.time() + 5
+        deadline = time.monotonic() + 5
         while True:
             response = connection.wait(connection.get(b"/echo"))
-            if response.status == 200 or time.time() > deadline:
+            if response.status == 200 or time.monotonic() > deadline:
                 break
             time.sleep(0.05)
         self.assertEqual(response.status, 200)
@@ -634,10 +650,10 @@ class Limits(Live):
     def test_timeouts(self):
         self.start(server="client_header_timeout 300ms; keepalive_timeout 400ms; client_body_timeout 300ms;")
         idle = self.connect()
-        started = time.time()
+        started = time.monotonic()
         self.assertEqual(idle.wait_goaway(), NO_ERROR)
         self.assertTrue(idle.wait_closed(5))
-        self.assertLess(time.time() - started, 2)
+        self.assertLess(time.monotonic() - started, 2)
         # A frame, a header block and a preface that never finish.
         for data in (frame(PING, 0, 0, bytes(8))[:12], frame(HEADERS, 0, 1, b"\x82")):
             connection = self.connect()
