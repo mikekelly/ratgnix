@@ -47,7 +47,10 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    pub fn new(kind: u8, length: u64) -> Decoder {
+    #[total]
+    pub fn new(kind: u8, length: u64) -> Decoder
+        ensures { result.remaining ≡ cond (eqb kind 1) length 0 × result.total ≡ 0 }
+    {
         let state = if kind == NO_BODY || (kind == BY_LENGTH && length == 0) { ENDED } else { SIZE };
         let remaining = if kind == BY_LENGTH { length } else { 0 };
         Decoder { kind, state, remaining, count: 0, trailer: 0, total: 0 }
@@ -65,7 +68,13 @@ impl Decoder {
     /// Examines the start of `input` and returns the next run, with at most
     /// `limit` bytes of payload. A run of no bytes at all means that more
     /// input is needed, or that `limit` is 0.
-    pub fn next(&mut self, input: &[u8], limit: usize) -> Run {
+    #[total]
+    pub fn next(&mut self, input: &[u8], limit: usize) -> Run
+        ensures {
+            result.framing + result.data ≤ length input.now × result.data ≤ limit ×
+            result.state ≤ 2
+        }
+    {
         if self.state == ENDED {
             return Run { framing: 0, data: 0, state: DONE };
         }
@@ -206,7 +215,10 @@ impl Decoder {
     }
 }
 
-fn bad(framing: usize) -> Run {
+#[total]
+fn bad(framing: usize) -> Run
+    ensures { result.framing ≡ framing × result.data ≡ 0 × result.state ≡ 2 }
+{
     Run { framing, data: 0, state: BAD }
 }
 

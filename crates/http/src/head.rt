@@ -96,8 +96,10 @@ pub fn known(name: &[u8]) -> u8 {
 /// The index just after the first empty line at or after `from`, if the
 /// buffer holds one. A caller that found none can resume three bytes before
 /// the buffer's old end, so each byte is examined a bounded number of times.
-#[never_panics]
-pub fn find_end(buffer: &[u8], from: usize) -> Option<usize> {
+#[total]
+pub fn find_end(buffer: &[u8], from: usize) -> Option<usize>
+    ensures { elim result [ Some end ↦ from + 4 ≤ end × end ≤ length buffer.now | None ↦ ⊤ ] }
+{
     if buffer.len() < 4 {
         return None;
     }
@@ -122,7 +124,7 @@ pub fn find_end(buffer: &[u8], from: usize) -> Option<usize> {
 /// Whether a line feed without a carriage return before it lies at or after
 /// `from`. No head may hold one, so a caller still waiting for the end of a
 /// head can refuse at once instead of waiting for more.
-#[never_panics]
+#[total]
 pub fn bare_lf(buffer: &[u8], from: usize) -> bool {
     let mut i = from;
     while i < buffer.len() {

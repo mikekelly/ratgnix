@@ -7,15 +7,29 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.http.crate.given use
+    body-impl-Decoder-next-given, head-bare_lf-given,
     emit-host_only-given, emit-impl-Writer-a-decimal-given, emit-impl-Writer-a-hex-given,
     head-field_line-given, head-find_end-given, head-impl-Hops-read-given, head-valid_host-given,
     request-close_segment-given, request-normalize-given, request-parse-given, response-parse-given
 
 -- An index stays within its buffer: each loop says so of what it moves.
 
+abbrev pub body-impl-Decoder-next {𝓁} : body-impl-Decoder-next-given {𝓁, _}
+body-impl-Decoder-next = record {
+  loop-i = λ now. now.i ≤ now.length;
+  loop-i-measure = λ now. now.length - now.i;
+}
+
+abbrev pub head-bare_lf {𝓁} : head-bare_lf-given {𝓁, _}
+head-bare_lf = record {
+  loop-i = λ _. ⊤;
+  loop-i-measure = λ now. length now.buffer.now - now.i;
+}
+
 abbrev pub head-find_end {𝓁} : head-find_end-given {𝓁, _}
 head-find_end = record {
-  loop-i = λ now. now.last + 3 ≡ length now.buffer.now;
+  loop-i = λ now. now.last + 3 ≡ length now.buffer.now × now.from ≤ now.i;
+  loop-i-measure = λ now. now.last - now.i;
 }
 
 abbrev pub head-field_line {𝓁} : head-field_line-given {𝓁, _}

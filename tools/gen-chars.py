@@ -33,12 +33,14 @@ static CLASS: [u8; 256] = [
 ];
 
 #[inline(always)]
+#[total]
 pub fn is(byte: u8, class: u8) -> bool {{
     CLASS[byte as usize] & class != 0
 }}
 
 /// ASCII lowercase of a byte, and the byte itself if it has none.
 #[inline(always)]
+#[total]
 pub fn lower(byte: u8) -> u8 {{
     if byte >= b'A' && byte <= b'Z' {{ byte + 32 }} else {{ byte }}
 }}
@@ -60,16 +62,24 @@ pub fn same(text: &[u8], name: &[u8]) -> bool {{
 
 /// The value of a decimal digit, and 0 for any other byte.
 #[inline(always)]
+#[total]
 pub fn digit_value(byte: u8) -> u8
     ensures {{ result < 10 }}
 {{
     if byte >= b'0' && byte <= b'9' {{ byte - b'0' }} else {{ 0 }}
 }}
 
-/// The value of a hexadecimal digit. The caller checks the class first: for
-/// any other byte the result means nothing, and the arithmetic wraps so that
-/// no byte can panic.
+/// The value of a hexadecimal digit, and zero for other bytes.
 #[inline(always)]
-pub fn hex_value(byte: u8) -> u8 {{
-    if byte <= b'9' {{ byte.wrapping_sub(b'0') }} else {{ lower(byte).wrapping_sub(b'a').wrapping_add(10) }}
+#[total]
+pub fn hex_value(byte: u8) -> u8
+    ensures {{ result < 16 }}
+{{
+    if byte >= b'A' && byte <= b'F' {{
+        byte - b'A' + 10
+    }} else if byte >= b'a' && byte <= b'f' {{
+        byte - b'a' + 10
+    }} else {{
+        digit_value(byte)
+    }}
 }}""")
