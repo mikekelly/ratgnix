@@ -563,6 +563,42 @@ class Codec(unittest.TestCase):
         for numbers, said in zip(cases, found):
             self.assertEqual(said, self.model(numbers), numbers)
 
+    def test_what_a_stream_sent_is_all_acknowledged_in_the_end(self):
+        # A stream remembers only so many runs of bytes that were lost or
+        # acknowledged out of order. Whatever it forgets, every byte goes
+        # until the peer has said it has it, and none that the peer has
+        # said so of, below the base, goes again.
+        rng = random.Random(77)
+        # Every other frame of a long flight is lost, then some come late.
+        cases = [[60000] + [0, 1100] * 50 + [step for at in range(50) for step in (1 + at % 2, 0)][:60] + [1, 3] * 12 + [3, 0] * 200]
+        for _ in range(150):
+            script = [rng.randrange(1, 150000)]
+            for _ in range(rng.randrange(10, 700)):
+                step = rng.choice([0, 0, 0, 1, 1, 2])
+                script += [step, rng.randrange(1, 1400) if step == 0 else rng.choice([0, 0, rng.randrange(1000)])]
+            cases.append(script + [3, 0] * 400)
+        found = groups(check("sends", *[" ".join(map(str, script)).encode() for script in cases]))
+        self.assertEqual(len(found), len(cases))
+        for script, said in zip(cases, found):
+            size, base, whole = script[0], 0, 0
+            have = bytearray(size)
+            for line in said:
+                words = line.split()
+                if words[0] == "idle":
+                    continue
+                offset, length = int(words[1]), int(words[2])
+                self.assertTrue(0 < length and offset + length <= size, (line, script))
+                if words[0] == "wrote":
+                    self.assertGreaterEqual(offset, base, (line, script))
+                elif words[0] == "acked":
+                    have[offset:offset + length] = b"\x01" * length
+                    while whole < size and have[whole]:
+                        whole += 1
+                    self.assertGreaterEqual(int(words[3]), base, (line, script))
+                    base = int(words[3])
+                    self.assertLessEqual(base, whole, (line, script))
+            self.assertEqual(base, size, script)
+
     def test_what_this_server_writes(self):
         said = dict(line.split(" ", 1) for line in check("written"))
         frames = read_frames(bytes.fromhex(said["frames"]))
@@ -927,6 +963,23 @@ class Served(Serving, unittest.TestCase):
             self.assertLessEqual(set(range(sent)), client.acked[0])
             pipe.close()
 
+    def test_bytes_of_a_hello_that_come_again_change_nothing(self):
+        # First packets are under keys that anyone who sees them can make,
+        # so the same place in the hello may come twice with other bytes.
+        # What came first stays, and the handshake is the client's own.
+        pipe, client = self.serve()
+        hello = client.hello()
+        cut = len(hello) // 2
+        client.send(INITIAL, crypto(0, hello[:cut]))
+        client.send(INITIAL, crypto(8, bytes(cut - 8)))
+        client.send(INITIAL, crypto(cut - 20, bytes(20) + hello[cut:]))
+        client.crypto_sent[INITIAL] = len(hello)
+        client.finish(self.public)
+        client.stream_send(0, b"still here")
+        client.until(lambda: client.complete(0))
+        self.assertEqual(client.streams[0], b"still here")
+        self.assertEqual(pipe.events, ["hello name=example.test", "answered", "opened"])
+
     def test_hellos_this_server_refuses(self):
         def share(client):
             return ((0x1d, client.tls.share),)
@@ -1171,6 +1224,38 @@ class Served(Serving, unittest.TestCase):
                 self.assertEqual(client.streams[8], pattern(sizes[2]))
                 self.assertNotIn("gone", pipe.events)
                 pipe.close()
+
+    def test_more_gaps_than_are_remembered(self):
+        # Every other packet of a long flight is lost, and the client says
+        # so in one acknowledgment: more gaps than a stream keeps count
+        # of. What it cannot remember it sends again, all of it.
+        state = {"lose": False, "seen": 0}
+
+        def lose(way, data):
+            if way != "out" or not state["lose"] or len(data) < 1000:
+                return False
+            state["seen"] += 1
+            return state["seen"] % 2 == 1
+
+        pipe, client = self.open(lose=lose)
+        # First a window wide enough for many packets at once.
+        client.stream_send(0, b"send 300000\n")
+        client.until(lambda: client.complete(0))
+        self.drain(client)
+        client.auto_ack = False
+        pipe.patience = 0
+        state["lose"] = True
+        client.stream_send(4, b"send 60000\n")
+        self.drain(client)
+        self.assertGreaterEqual(state["seen"], 40)
+        state["lose"] = False
+        pipe.patience = Pipe.patience
+        client.auto_ack = True
+        client.unacknowledged[2] = True
+        client.acknowledge()
+        client.until(lambda: client.complete(4))
+        self.assertEqual(client.streams[4], pattern(60000))
+        self.assertNotIn("gone", pipe.events)
 
     def test_when_what_is_lost_comes_again(self):
         lost = []

@@ -284,10 +284,18 @@ impl Handshake {
         }
         let from = from as usize;
         let to = from + fresh.len();
-        self.hello[from..to].copy_from_slice(fresh);
+        // A byte that has come stays as it came. First packets are
+        // protected by keys anyone on the path can make, so that the
+        // same place may come again with other bytes, and then what the
+        // client sent first is more likely its own (RFC 9000 13.3 lets
+        // either be kept).
         let mut i = from;
         while i < to {
-            self.have[i / 64] |= 1u64 << (i % 64);
+            let bit = 1u64 << (i % 64);
+            if self.have[i / 64] & bit == 0 {
+                self.hello[i] = fresh[i - from];
+                self.have[i / 64] |= bit;
+            }
             i += 1;
         }
         if to > self.top {

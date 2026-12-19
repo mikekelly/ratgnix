@@ -10,6 +10,7 @@ import signal
 import socket
 import struct
 import subprocess
+import threading
 import time
 import unittest
 
@@ -581,6 +582,75 @@ class Faults(Live):
             connection.data(stream, bytes(1000), end_stream=False)
             response = connection.wait(stream)
             self.assertEqual((response.body, response.ended), (b"early\n", True), path)
+        self.usable(connection)
+
+    def test_an_early_answer_while_the_body_is_held_back(self):
+        # A backend that takes the head, leaves the body, and then answers
+        # with more than the client's window for the stream. The client
+        # has sent all that the window it began with allows, which is more
+        # than the stream has room for, so a frame of the body waits at
+        # the connection. The answer must not wait behind it: the window
+        # update that lets the rest go is behind that frame.
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        answer, over = threading.Event(), threading.Event()
+        self.addCleanup(over.set)
+
+        def serve():
+            backend, _ = listener.accept()
+            with backend:
+                head = b""
+                while not head.endswith(b"\r\n\r\n"):
+                    byte = backend.recv(1)
+                    if not byte:
+                        return
+                    head += byte
+                answer.wait(30)
+                backend.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n" + pattern(5000))
+                over.wait(30)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.start(server="client_max_body_size 0; location /raw { proxy_pass http://raw; }",
+                   http="upstream raw { server 127.0.0.1:%d; }" % listener.getsockname()[1])
+        connection = self.connect(own_settings=[(4, 1000)], credit=False)
+        # This client never says it has read the proxy's settings, so the
+        # window it may fill stays the one every stream begins with.
+        acknowledgment, send = h2lib.settings(ack=True), connection.send
+        connection.send = lambda data: None if data == acknowledgment else send(data)
+        stream = connection.headers([(b":method", b"POST"), (b":scheme", b"http"), (b":path", b"/raw"), (b":authority", b"x")], end_stream=False)
+        sent = 0
+
+        def allowed():
+            given = sum(struct.unpack(">I", payload)[0] for kind, _, number, payload in connection.frames
+                        if kind == WINDOW_UPDATE and number == stream)
+            return 65535 + given - sent
+
+        while True:
+            size = min(allowed(), connection.window, 16384)
+            if size > 0:
+                connection.send(frame(DATA, 0, stream, bytes(size)))
+                connection.window -= size
+                sent += size
+            elif not connection.read_some(0.5):
+                break
+        # It is the stream's window that ran out, with more of the body
+        # on its way than one stream holds.
+        self.assertEqual(allowed(), 0)
+        self.assertGreater(connection.window, 0)
+        self.assertEqual(connection.response(stream).heads, [])
+        answer.set()
+        while connection.read_some(0.5):
+            pass
+        response = connection.response(stream)
+        self.assertEqual((len(response.body), response.ended), (1000, False))
+        connection.send(h2lib.window_update(stream, 100000))
+        response = connection.wait(stream, timeout=5)
+        self.assertEqual((response.status, response.body, response.ended), (403, pattern(5000), True))
         self.usable(connection)
 
     def test_a_reset_gives_up_the_backend(self):

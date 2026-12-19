@@ -530,7 +530,7 @@ impl Worker {
     }
 
     /// Lets a connection read on, if it was waiting for this stream.
-    fn stream_unblock(&mut self, s: usize) {
+    pub fn stream_unblock(&mut self, s: usize) {
         if let Some(p) = self.parent_of(s) {
             let session = self.conns[p].session as usize;
             if self.sessions[session].blocked == s as u32 {

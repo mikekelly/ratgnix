@@ -244,9 +244,9 @@ fn add(runs: &mut [(u64, u64); RUNS], count: &mut usize, low: u64, high: u64) ->
 }
 
 /// Takes the bytes from `low` to `high` out of runs kept in order. A run
-/// cut in two needs room for one more: with none, the upper part is
-/// kept and the lower is not, which is why this is only for bytes that
-/// may be sent again without harm.
+/// cut in two needs room for one more: with none, the run is left whole,
+/// which is why this is only for bytes that may be sent again without
+/// harm.
 fn cut(runs: &mut [(u64, u64); RUNS], count: &mut usize, low: u64, high: u64) {
     if *count > RUNS {
         *count = RUNS;
@@ -261,8 +261,8 @@ fn cut(runs: &mut [(u64, u64); RUNS], count: &mut usize, low: u64, high: u64) {
         } else if from >= low && to <= high {
             remove(runs, count, i);
         } else if from < low && to > high {
-            runs[i] = (from, low);
             if *count < RUNS {
+                runs[i] = (from, low);
                 let mut j = *count;
                 while j > i + 1 {
                     runs[j] = runs[j - 1];
@@ -360,6 +360,10 @@ impl Send {
                 remove(&mut self.acked, &mut self.ackeds, 0);
             }
         }
+        // What is to go again may hold bytes the peer has after all, where
+        // runs were joined or one could not be cut. Those below the base
+        // are not asked for again: the caller has let go of them.
+        cut(&mut self.lost, &mut self.losts, 0, self.base);
         self.base
     }
 

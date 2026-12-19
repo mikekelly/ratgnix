@@ -622,10 +622,14 @@ class Errors(Live):
         # exchange that is completed.
         for _ in range(100):
             self.assertEqual(self.reset_of(connection, give_up()), REQUEST_CANCELLED)
+        # An exchange counts once the proxy has let go of its stream, which
+        # is a moment after the client has the whole answer.
         self.usable(client)
+        self.quiet(connection, 0.2)
         for _ in range(2):
             self.assertEqual(self.reset_of(connection, give_up()), REQUEST_CANCELLED)
         self.usable(client)
+        self.quiet(connection, 0.2)
         for _ in range(2):
             self.assertEqual(self.reset_of(connection, give_up()), REQUEST_CANCELLED)
         # A malformed request counts as one given up.
@@ -853,6 +857,22 @@ class Limits(Live):
             other.send(INITIAL, crypto(0, hello))
             (packet,) = other.receive()
             self.assertEqual(packet.level, RETRY)
+        # Nor is it for another place: the port is part of where a client
+        # is, so that one token cannot be used from many at once.
+        first = Connection(self.port)
+        self.addCleanup(first.close)
+        hello = first.hello(own=Serving.own(first))
+        first.send(INITIAL, crypto(0, hello))
+        (packet,) = first.receive()
+        self.assertEqual(packet.level, RETRY)
+        other = Connection(self.port)
+        self.addCleanup(other.close)
+        hello = other.hello(own=Serving.own(other))
+        other.destination, other.token = packet.source, packet.token
+        other.write[INITIAL], other.read[INITIAL] = quiclib.initial_keys(other.destination)
+        other.send(INITIAL, crypto(0, hello))
+        (packet,) = other.receive()
+        self.assertEqual(packet.level, RETRY)
         # Those who have shown where they are fill the rest, and then
         # there is no answer at all.
         held = []

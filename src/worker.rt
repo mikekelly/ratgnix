@@ -2218,6 +2218,10 @@ impl Worker {
             conn.state = FLUSH;
             let server = &shared.config.servers[conn.server as usize];
             conn.deadline = gap(conn.timers.client_send, self.now, server.send_timeout_ms, true, false);
+            // An HTTP/2 connection that held a frame of this stream's body
+            // back reads on: the body has nowhere to go now, and the
+            // window update this answer may wait for is behind that frame.
+            self.stream_unblock(c);
             self.flush_client(shared, c);
             return;
         }

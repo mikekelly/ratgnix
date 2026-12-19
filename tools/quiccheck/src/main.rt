@@ -15,6 +15,8 @@
 //!                        Retry packet without its tag
 //!   quiccheck acks       each is packet numbers as text: the ACK frame
 //!                        after each has come
+//!   quiccheck sends      each is a stream's size and steps as text: what
+//!                        the stream's account of its sending does at each
 //!   quiccheck written    the packets that answer no connection, and the
 //!                        frames this server writes, as bytes
 //!   quiccheck sizes      how many bytes a connection and a handshake hold
@@ -442,6 +444,85 @@ fn acks(out: &mut Vec<u8>, line: &[u8]) {
         } else {
             text(out, "nothing\n");
         }
+    }
+    text(out, "end\n");
+}
+
+/// Keeps one stream's account of what it sent through a script, and says
+/// what came of each step, for a test that keeps its own account. The
+/// script is the stream's size and then pairs of numbers: 0 and the room
+/// in a frame, to write one; 1 or 2 and which frame in flight, counted
+/// from the oldest and around, to have it acknowledged or lost; 3, to
+/// write all there is to write and have all of it acknowledged.
+fn sends(out: &mut Vec<u8>, line: &[u8]) {
+    let script = numbers(line);
+    let size = if script.is_empty() { 0 } else { script[0] };
+    let mut send = Send::new(u64::MAX);
+    let mut flying: Vec<(u64, usize)> = Vec::new();
+    let mut at = 1;
+    while at + 1 < script.len() {
+        let (step, value) = (script[at], script[at + 1]);
+        at += 2;
+        if step == 0 || step == 3 {
+            let room = if step == 0 { value.min(1 << 20) as usize } else { 1200 };
+            let mut frames = 0;
+            let mut any = false;
+            while frames < 64 {
+                let (offset, length, _) = match send.next(size, false, room, u64::MAX) {
+                    Some(found) => found,
+                    None => break,
+                };
+                let _ = send.wrote(offset, length, false);
+                flying.push((offset, length));
+                text(out, "wrote");
+                number(out, offset);
+                number(out, length as u64);
+                out.push(b'\n');
+                any = true;
+                frames += 1;
+                if step == 0 {
+                    break;
+                }
+            }
+            if step == 3 {
+                for &(offset, length) in flying.iter() {
+                    let base = send.acknowledged(offset, length, false);
+                    text(out, "acked");
+                    number(out, offset);
+                    number(out, length as u64);
+                    number(out, base);
+                    out.push(b'\n');
+                    any = true;
+                }
+                flying.clear();
+            }
+            if !any {
+                text(out, "idle\n");
+            }
+            continue;
+        }
+        if flying.is_empty() || step > 2 {
+            text(out, "idle\n");
+            continue;
+        }
+        let last = flying.len() - 1;
+        let which = (value % flying.len() as u64) as usize;
+        let (offset, length) = flying[which];
+        flying[which] = flying[last];
+        flying.truncate(last);
+        if step == 1 {
+            let base = send.acknowledged(offset, length, false);
+            text(out, "acked");
+            number(out, offset);
+            number(out, length as u64);
+            number(out, base);
+        } else {
+            send.lose(offset, length, false);
+            text(out, "lost");
+            number(out, offset);
+            number(out, length as u64);
+        }
+        out.push(b'\n');
     }
     text(out, "end\n");
 }
@@ -1510,7 +1591,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let arity = match mode {
-        "frames" | "params" | "acks" => 1,
+        "frames" | "params" | "acks" | "sends" => 1,
         "retry" => 2,
         "numbers" | "open" => 3,
         "seal" => 6,
@@ -1537,6 +1618,7 @@ fn main() -> ExitCode {
             "frames" => frames(&mut out, group[0]),
             "params" => shown_params(&mut out, group[0]),
             "acks" => acks(&mut out, group[0]),
+            "sends" => sends(&mut out, group[0]),
             "retry" => {
                 match Retry::new().tag(group[0], group[1]) {
                     Some(tag) => hex(&mut out, &tag),

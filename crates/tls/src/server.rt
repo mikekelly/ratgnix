@@ -308,7 +308,12 @@ impl Session {
         let start = self.write.begin(out);
         let open = match self.flight.rest(identity, table, named, &[], &handshake, out) {
             Ok(open) => open,
-            Err(alert) => return alert,
+            Err(alert) => {
+                // Nothing of a record that was not finished is sent: the
+                // alert follows the hello, under the keys it agreed.
+                out.truncate(start);
+                return alert;
+            }
         };
         if !self.write.finish(record::HANDSHAKE, out, start) {
             return record::INTERNAL_ERROR;
