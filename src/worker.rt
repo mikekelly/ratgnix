@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const ROOM: usize = 64;
 const NONE: u32 = u32::MAX;
 const NEVER: u64 = u64::MAX;
+const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
 const FREE: u8 = 0;
 const CLIENT: u8 = 1;
@@ -194,12 +195,14 @@ struct Conn {
     timed_out: bool,
     /// Interim responses the backend has sent for this request.
     interims: u8,
+    /// Bytes before the final response in this exchange's client output.
+    interim_len: u64,
 
     // A backend.
     group: u16,
     backend: u16,
     reused: bool,
-    /// Bytes written to this backend for the current exchange.
+    /// Bytes written to this socket for the current exchange.
     sent: u64,
     /// Whether the current exchange is counted in the backend's `active`.
     held: Option<Reservation>,
@@ -251,6 +254,7 @@ impl Conn {
             attempts: 0,
             timed_out: false,
             interims: 0,
+            interim_len: 0,
             group: 0,
             backend: 0,
             reused: false,
@@ -1126,9 +1130,11 @@ impl Worker {
         conn.timed_out = false;
         conn.group = found.group as u16;
         conn.state = EXCHANGE;
+        conn.sent = 0;
+        conn.interim_len = if expects { CONTINUE.len() as u64 } else { 0 };
         if expects {
             self.attach(c);
-            self.conns[c].output.put(b"HTTP/1.1 100 Continue\r\n\r\n");
+            self.conns[c].output.put(CONTINUE);
         }
         self.connect(shared, c);
         if self.conns[c].kind == CLIENT && self.conns[c].state == EXCHANGE {
@@ -1390,8 +1396,7 @@ impl Worker {
         self.conns[c].timed_out = timed_out;
         let conn = &self.conns[c];
         if conn.response_head {
-            // The client has part of a response. All that is left is to stop.
-            self.close(c);
+            self.fail_exchange(shared, c, if timed_out { 504 } else { 502 });
             return;
         }
         if conn.retained && (sent == 0 || conn.idempotent) {
@@ -1404,14 +1409,20 @@ impl Worker {
         self.fail_exchange(shared, c, if timed_out { 504 } else { 502 });
     }
 
-    /// Ends an exchange that has sent the client nothing with a local error.
+    /// A buffered final response can still be replaced. Once even a single
+    /// byte of it is on the wire, the only safe failure signal is a close.
     fn fail_exchange(&mut self, shared: &Shared, c: usize, status: u16) {
         self.release_backend(shared, c, false);
-        // Drop whatever interim response was queued, and the request.
         let conn = &mut self.conns[c];
-        if conn.output.attached() {
-            conn.output.start = 0;
-            conn.output.end = 0;
+        if conn.sent > conn.interim_len {
+            self.close(c);
+            return;
+        }
+        conn.output.start = 0;
+        conn.output.end = 0;
+        if conn.sent != 0 && conn.sent < conn.interim_len {
+            // An interrupted interim head must finish before the error.
+            conn.output.put(&CONTINUE[conn.sent as usize..]);
         }
         self.local(shared, c, status, usize::MAX, true);
     }
@@ -1472,12 +1483,7 @@ impl Worker {
                 let too_large = server.max_body != 0 && conn.request_body.total > server.max_body;
                 self.conns[b].output = out;
                 if state == body::BAD || too_large {
-                    if self.conns[c].response_head {
-                        self.release_backend(shared, c, false);
-                        self.close(c);
-                    } else {
-                        self.fail_exchange(shared, c, if too_large { 413 } else { 400 });
-                    }
+                    self.fail_exchange(shared, c, if too_large { 413 } else { 400 });
                     return;
                 }
                 if state == body::DONE {
@@ -1579,10 +1585,12 @@ impl Worker {
                 }
                 if state == body::MORE && backend.eof && backend.input.len() == 0 {
                     if decoder.ends_by_close() && !backend.failed {
-                        if chunked {
+                        if !chunked {
+                            state = body::DONE;
+                        } else if out.space() >= 5 {
                             out.put(b"0\r\n\r\n");
+                            state = body::DONE;
                         }
-                        state = body::DONE;
                     } else {
                         state = body::BAD;
                     }
@@ -1590,10 +1598,7 @@ impl Worker {
                 self.conns[c].output = out;
                 self.conns[c].response_body = decoder;
                 if state == body::BAD {
-                    // The backend's body is malformed or cut short. The
-                    // client must not take what it has for the whole.
-                    self.release_backend(shared, c, false);
-                    self.close(c);
+                    self.fail_exchange(shared, c, 502);
                     return;
                 }
                 if state == body::DONE {
@@ -1707,11 +1712,7 @@ impl Worker {
         self.conns[c].output = out;
         if full {
             // The head doesn't fit with what the proxy adds to it.
-            self.conns[c].response_head = false;
-            self.conns[c].output.start = 0;
-            self.conns[c].output.end = 0;
-            self.release_backend(shared, c, false);
-            self.local(shared, c, 502, usize::MAX, true);
+            self.fail_exchange(shared, c, 502);
             return false;
         }
         self.conns[b].input.consume(end);
@@ -1963,20 +1964,12 @@ impl Worker {
             EXCHANGE => match conn.waiting {
                 ON_CONNECT | ON_BACKEND | ON_BACKEND_SEND => {
                     if conn.response_head {
-                        self.release_backend(shared, index, false);
-                        self.close(index);
+                        self.fail_exchange(shared, index, 504);
                     } else {
                         self.backend_failed(shared, index, true);
                     }
                 }
-                ON_CLIENT_BODY => {
-                    if conn.response_head {
-                        self.release_backend(shared, index, false);
-                        self.close(index);
-                    } else {
-                        self.fail_exchange(shared, index, 408);
-                    }
-                }
+                ON_CLIENT_BODY => self.fail_exchange(shared, index, 408),
                 _ => {
                     self.release_backend(shared, index, false);
                     self.close(index);

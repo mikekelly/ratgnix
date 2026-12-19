@@ -512,11 +512,21 @@ class Backends(ProxyCase):
         self.assertEqual(origins, ["a", "a", "b", "b"])
 
     def test_cut_short_responses_are_not_passed_off_as_whole(self):
-        for target in ("/cut-length/1000", "/cut-chunked", "/bad-chunk"):
+        for target in ("/cut-length/1000", "/cut-chunked"):
             with Client(self.port) as client:
                 client.send(request(target=target))
-                with self.assertRaises(Incomplete, msg=target):
+                with self.assertRaisesRegex(Incomplete, "ended inside", msg=target):
                     client.response()
+
+    def test_bad_body_before_downstream_write_gets_502(self):
+        # The head and bad chunk are delivered in the same loopback write.
+        # A previous response on the client must not affect this decision.
+        with Client(self.port) as client:
+            client.send(request(target="/healthz"))
+            self.assertEqual(client.response().status, 200)
+            client.send(request(target="/bad-chunk"))
+            self.assertEqual(client.response().status, 502)
+            self.assertTrue(client.ended())
 
     def test_malformed_responses(self):
         for target in ("/garbage", "/huge-head", "/te-cl", "/two-lengths", "/lf-only", "/drop", "/reset", "/interim/20"):
@@ -543,7 +553,7 @@ class Backends(ProxyCase):
 class Rejections(ProxyCase):
     def test_rejected_requests(self):
         for what, data, status in REJECTED:
-            before = self.a.requests
+            before = self.a.requests, self.b.requests
             with Client(self.port) as client:
                 client.send(data)
                 found = client.response()
@@ -553,17 +563,17 @@ class Rejections(ProxyCase):
             if what not in BAD_BODY:
                 # A bad body is found after the head has gone on. Everything
                 # else is refused before the backend hears of it.
-                self.assertEqual(self.a.requests, before, what)
+                self.assertEqual((self.a.requests, self.b.requests), before, what)
 
     def test_nothing_follows_a_rejected_request(self):
         # The second request must not be read as if it stood alone.
         smuggled = b"GET /echo?smuggled HTTP/1.1\r\nHost: a\r\n\r\n"
         for what, data, status in REJECTED:
-            before = self.a.requests + self.b.requests
+            before_a, before_b = self.a.requests, self.b.requests
             answer = once(self.port, data + smuggled)
             self.assertEqual(answer.count(b"HTTP/1.1 "), 1, what)
             self.assertNotIn(b"smuggled", answer, what)
-            seen = [head for head in self.a.heads[-(self.a.requests - before):]] if self.a.requests > before else []
+            seen = self.a.heads_since(before_a) + self.b.heads_since(before_b)
             self.assertFalse(any(b"smuggled" in head for head in seen), what)
 
     def test_leading_empty_lines(self):

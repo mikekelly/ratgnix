@@ -30,19 +30,27 @@ class Proxy:
         with open(self.path, "w") as out:
             out.write(config)
         self.log = open(os.path.join(self.directory, "output"), "w+b")
-        self.process = subprocess.Popen([BINARY, "-c", self.path], stdout=self.log, stderr=subprocess.STDOUT)
-        deadline = time.time() + 10
-        while True:
-            if self.process.poll() is not None:
-                raise RuntimeError("the proxy exited with %s: %s" % (self.process.returncode, self.output()))
-            try:
-                socket.create_connection(("127.0.0.1", port), timeout=1).close()
-                return
-            except OSError:
-                if time.time() > deadline:
-                    self.process.kill()
-                    raise RuntimeError("the proxy never listened: %s" % self.output())
-                time.sleep(0.02)
+        self.process = None
+        try:
+            self.process = subprocess.Popen([BINARY, "-c", self.path], stdout=self.log, stderr=subprocess.STDOUT)
+            deadline = time.monotonic() + 10
+            while True:
+                if self.process.poll() is not None:
+                    raise RuntimeError("the proxy exited with %s: %s" % (self.process.returncode, self.output()))
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                    return
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("the proxy never listened: %s" % self.output())
+                    time.sleep(0.02)
+        except BaseException:
+            if self.process and self.alive():
+                self.process.kill()
+                self.process.wait()
+            self.log.close()
+            shutil.rmtree(self.directory, ignore_errors=True)
+            raise
 
     def output(self):
         self.log.flush()
@@ -73,7 +81,7 @@ class Proxy:
 
 
 class Incomplete(Exception):
-    """The connection ended, or went quiet, inside a response."""
+    """The connection ended inside a response. A timeout is a test failure."""
 
     def __init__(self, why, partial=b""):
         super().__init__(why)
@@ -144,7 +152,7 @@ class Client:
         try:
             data = self.sock.recv(262144)
         except socket.timeout:
-            raise Incomplete("timed out", self.buffer)
+            raise
         except OSError as problem:
             raise Incomplete("connection failed: %s" % problem, self.buffer)
         if not data:
@@ -230,7 +238,7 @@ class Client:
             return True
 
     def everything(self, timeout=5):
-        """All bytes until the proxy closes or goes quiet."""
+        """All bytes until the proxy closes. A quiet socket is still open."""
         self.sock.settimeout(timeout)
         try:
             while self._more():

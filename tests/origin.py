@@ -48,13 +48,23 @@ class Origin:
         self.requests = 0
         self.malformed = []
         self.heads = []
-        threading.Thread(target=self._accept, daemon=True).start()
+        self.accept_thread = threading.Thread(target=self._accept, daemon=True)
+        self.accept_thread.start()
 
     def close(self):
         try:
-            self.listener.close()
+            self.listener.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+        self.listener.close()
+        self.accept_thread.join(timeout=1)
+
+    def heads_since(self, before):
+        with self.lock:
+            count = self.requests - before
+            if count > len(self.heads):
+                raise AssertionError("origin head log overflow")
+            return self.heads[-count:] if count else []
 
     def _accept(self):
         while True:
