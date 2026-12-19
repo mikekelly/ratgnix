@@ -6,7 +6,7 @@
 //! other head, and is the second check, not the first.
 #![dialect(Rust)]
 
-use crate::hpack::List;
+use crate::hpack::{self, List};
 use http::chars::{self, TARGET, TOKEN, VALUE};
 use http::emit::Writer;
 use http::head;
