@@ -116,6 +116,19 @@ class Startup(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(b"epoll", result.stderr)
 
+    def test_oversized_or_non_regular_config_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            big = pathlib.Path(directory) / "big.conf"
+            big.write_bytes(b" " * ((1 << 20) + 1))
+            result = subprocess.run([BINARY, "-t", "-c", big], capture_output=True, timeout=4)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(b"too long", result.stderr)
+            sub = pathlib.Path(directory) / "dir"
+            sub.mkdir()
+            result = subprocess.run([BINARY, "-t", "-c", sub], capture_output=True, timeout=4)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(b"cannot read", result.stderr)
+
     def test_interrupt_stops_idle_workers(self):
         port = free_port()
         text = """worker_processes 4; events { worker_connections 16; }

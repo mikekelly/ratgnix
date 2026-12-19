@@ -223,17 +223,17 @@ def main():
             count = int(found.group(1))
             return count / int(found.group(2)), used / tick * 1e6 / count
 
-        def download(process, port, suite, scheme):
+        def download(name, process, port, suite, scheme):
             before = ticks(process.pid)
             done = subprocess.run(["curl", "-sS", "--cacert", certificate, "--resolve", "example.test:%d:127.0.0.1" % port,
                                    *(["--tls13-ciphers", suite] if suite else []), "-o", "/dev/null",
                                    "-w", "%{size_download} %{time_total}", "%s://example.test:%d/big" % (scheme, port)],
                                   capture_output=True, text=True)
             if done.returncode != 0:
-                raise SystemExit("curl failed: %s" % done.stderr)
+                raise SystemExit("curl failed for %s (rc=%s): %s" % (name, process.poll(), done.stderr))
             size, seconds = done.stdout.split()
             if int(size) != args.megabytes << 20:
-                raise SystemExit("a download was cut short at %s bytes" % size)
+                raise SystemExit("a download from %s was cut short at %s bytes" % (name, size))
             return args.megabytes / float(seconds), (ticks(process.pid) - before) / tick * 1024 / args.megabytes
 
         secure = [row for row in rows if row[4] == "https" and "unbuffered" not in row[0]]
@@ -244,7 +244,7 @@ def main():
         loads = {row[0]: [] for row in rows}
         for round in range(args.rounds):
             for name, process, port, suite, scheme in rows if round % 2 == 0 else rows[::-1]:
-                loads[name].append(download(process, port, suite, scheme))
+                loads[name].append(download(name, process, port, suite, scheme))
         print("| | handshakes/s | proxy time each | download MiB/s | proxy time per GiB |")
         print("| --- | ---: | ---: | ---: | ---: |")
         for name, _, _, _, _ in rows:

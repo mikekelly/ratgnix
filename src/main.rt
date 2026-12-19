@@ -19,6 +19,7 @@ use tls::server::Identity;
 
 const VERSION: &str = "ratgnix/0.0.0\n";
 const USAGE: &str = "usage: ratgnix [-c FILE] [-t] [-v]\n";
+const MAX_CONFIG: usize = 1 << 20;
 
 #[never_panics]
 fn say(text: &str) {
@@ -49,11 +50,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let source = match std::fs::read(&config) {
+    let source = match read_capped(&config, MAX_CONFIG) {
         Ok(bytes) => bytes,
-        Err(_) => {
-            say("ratgnix: cannot read ");
-            say(&config);
+        Err(message) => {
+            say("ratgnix: ");
+            say(&message);
             say("\n");
             return ExitCode::FAILURE;
         }
