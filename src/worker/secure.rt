@@ -15,9 +15,10 @@ use crate::sys;
 use tls::record;
 use tls::server::{self, Session};
 
-/// Room for the longest record a client may send, and for the longest
-/// this server makes with room to answer a key update besides.
+/// Room for the longest record a client may send, and room for two full
+/// outgoing records plus a key update reply so 32 KiB writes go in one syscall.
 pub const RAW: usize = 16896;
+pub const SEALED: usize = 32896;
 
 pub struct Secure {
     session: Session,
@@ -50,7 +51,7 @@ impl Secure {
         let mut raw: Vec<u8> = Vec::new();
         raw.try_reserve_exact(RAW).ok()?;
         let mut sealed: Vec<u8> = Vec::new();
-        sealed.try_reserve_exact(RAW).ok()?;
+        sealed.try_reserve_exact(SEALED).ok()?;
         Some(Secure {
             session: Session::new(),
             raw,
@@ -74,8 +75,8 @@ impl Secure {
         if self.raw.is_empty() {
             self.raw.resize(RAW, 0u8);
         }
-        if self.sealed.len() < RAW {
-            self.sealed.resize(RAW, 0u8);
+        if self.sealed.len() < SEALED {
+            self.sealed.resize(SEALED, 0u8);
         }
         self.start = 0;
         self.end = 0;
@@ -284,8 +285,8 @@ impl Worker {
             let mut buf = [0u8; server::REPLY];
             let n = secure.session.alert_into(alert, &mut buf);
             if n > 0 && n <= buf.len() {
-                if secure.sealed.len() < RAW {
-                    secure.sealed.resize(RAW, 0u8);
+                if secure.sealed.len() < SEALED {
+                    secure.sealed.resize(SEALED, 0u8);
                 }
                 if secure.sealed_len <= secure.sealed.len() && n <= secure.sealed.len() - secure.sealed_len {
                     secure.sealed[secure.sealed_len..secure.sealed_len + n].copy_from_slice(&buf[..n]);
@@ -368,7 +369,7 @@ impl Worker {
                 break;
             }
             if !conn.handshaking {
-                if secure.sealed_len > RAW || RAW - secure.sealed_len < server::REPLY {
+                if secure.sealed_len > SEALED || SEALED - secure.sealed_len < server::REPLY {
                     // A record may have to be answered, and there is no
                     // room to. Nothing is read until the client has taken
                     // what it is owed: `tls_push` starts reading again.
@@ -389,8 +390,8 @@ impl Worker {
                 let mut reply = [0u8; server::REPLY];
                 let (found_step, wrote) = secure.session.receive_open(&mut secure.raw[secure.start..secure.end], &mut reply);
                 if wrote > 0 {
-                    if secure.sealed.len() < RAW {
-                        secure.sealed.resize(RAW, 0u8);
+                    if secure.sealed.len() < SEALED {
+                        secure.sealed.resize(SEALED, 0u8);
                     }
                     if wrote > reply.len() || secure.sealed_len > secure.sealed.len() || wrote > secure.sealed.len() - secure.sealed_len {
                         return self.tls_refuse(index, record::INTERNAL_ERROR);
@@ -595,28 +596,35 @@ impl Worker {
                 conn.failed = true;
                 return -1;
             }
-            let mut count = conn.output.len();
-            if count > record::LARGEST {
-                count = record::LARGEST;
-            }
-            let start = conn.output.start;
-            if start > conn.output.end || conn.output.end > conn.output.mem.len() || count > conn.output.end - start {
-                conn.failed = true;
-                return -1;
-            }
-            if secure.sealed.len() < RAW {
-                secure.sealed.resize(RAW, 0u8);
-            }
-            let n = secure.session.send_into(&conn.output.mem[start..start + count], &mut secure.sealed);
-            if n == 0 || n > secure.sealed.len() {
-                conn.failed = true;
-                return -1;
+            if secure.sealed.len() < SEALED {
+                secure.sealed.resize(SEALED, 0u8);
             }
             secure.sent = 0;
-            secure.sealed_len = n;
-            conn.output.consume(count);
-            conn.sent = conn.sent.saturating_add(count as u64);
-            conn.sealed = true;
+            secure.sealed_len = 0;
+            while conn.output.len() > 0 && secure.sealed_len <= SEALED - (record::LARGEST + record::OVERHEAD) {
+                let mut count = conn.output.len();
+                if count > record::LARGEST {
+                    count = record::LARGEST;
+                }
+                let start = conn.output.start;
+                if start > conn.output.end || conn.output.end > conn.output.mem.len() || count > conn.output.end - start {
+                    conn.failed = true;
+                    return -1;
+                }
+                if secure.sealed_len > secure.sealed.len() {
+                    conn.failed = true;
+                    return -1;
+                }
+                let n = secure.session.send_into(&conn.output.mem[start..start + count], &mut secure.sealed[secure.sealed_len..]);
+                if n == 0 || n > secure.sealed.len() - secure.sealed_len {
+                    conn.failed = true;
+                    return -1;
+                }
+                secure.sealed_len += n;
+                conn.output.consume(count);
+                conn.sent = conn.sent.saturating_add(count as u64);
+                conn.sealed = true;
+            }
         }
         wrote
     }

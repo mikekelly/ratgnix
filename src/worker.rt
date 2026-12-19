@@ -739,7 +739,7 @@ pub fn secure_storage(config: &Config) -> (usize, usize) {
     let count = secure_count(config);
     let each = std::mem::size_of::<secure::Secure>()
         .saturating_add(std::mem::size_of::<u32>())
-        .saturating_add(2usize.saturating_mul(secure::RAW));
+        .saturating_add(secure::RAW.saturating_add(secure::SEALED));
     (count, count.saturating_mul(each))
 }
 
