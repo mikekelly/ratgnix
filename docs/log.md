@@ -409,3 +409,110 @@ The new paths are tested against the Python reference at the lengths around eigh
 - Each worker has a socket of its own and the kernel shares datagrams out by the client's address. Nothing steers by connection ID.
 - Finding a stream walks its connection's streams, 128 at most.
 
+
+## 2026-12-19 · HTTP/3 measured against nginx
+
+### What was built
+
+[`tools/h3bench.py`](../tools/h3bench.py) runs ratgnix and nginx 1.30.9 as HTTP/3 proxies in turn, one worker each, on loopback, in front of the same nginx origin, with curl 8.14 as the client. curl is the only HTTP/3 client the builder has. Its QUIC is OpenSSL 3.5's and its HTTP/3 is nghttp3.
+
+This is not W4 as it was [declared before measuring](#before-measuring). W4 is 16 connections of 32 streams each from `h2load`, with a 99th-percentile latency, on cores of its own. The builder cannot build `h2load` and has two cores for everything. What follows is what curl can do there, and W4 stands unmeasured.
+
+There are seven workloads, each run five times with the median reported:
+
+- one download and one upload of 256 MiB;
+- 256 downloads of 1 MiB on one connection, four at a time and sixteen at a time;
+- 5,000 requests for 1 KiB on one connection, 64 at a time and one at a time;
+- 1,000 connections that carry one request each, 32 at a time.
+
+nginx is run four ways, because it differs from ratgnix in two things that say nothing about how either is written. ratgnix has one cipher suite, ChaCha20-Poly1305, and passes bodies on as they arrive. nginx and curl prefer AES-256-GCM, and nginx buffers. The rows are:
+
+- **nginx unbuffered, same suite**: ratgnix's suite and no buffering, which is the like-for-like row;
+- **nginx, same suite**: ratgnix's suite and nginx's default buffering;
+- **nginx, its suite**: what nginx does when left alone;
+- **nginx, its suite, quic_gso**: the same with `quic_gso on`, which hands the kernel many datagrams in one call.
+
+At startup the tool checks that each row is on the suite it claims: a client that offers only AES-256-GCM must be refused by the first two and served by the last two. A run counts only if every transfer in it was HTTP/3, was answered 200, carried exactly the bytes expected and used as many connections as the workload says.
+
+### What the benchmark found before any number
+
+- **A rate here is the whole machine's.** Client, proxy and origin share two cores. On a download curl spends about as much processor time as the proxy and the two fill both cores. On small requests curl spends about four times what the proxy does. So a rate is what this one client got on this machine, and not what a proxy can carry. The figure that compares two proxies is the proxy's own processor time for each GiB, request or connection, read from `/proc`.
+- **curl slows down against nginx as a connection ages.** Its own processor time for a request was 296 µs over 5,000 requests on one connection to nginx, 530 µs over 20,000 and 1,125 µs over 40,000. Against ratgnix it was about 200 µs at every length. The workloads make 5,000 requests so that this does not decide a row. The cause was not looked for.
+- **An origin that answers before it has read an upload measures nothing.** ratgnix passes the early answer on and curl stops sending, and unbuffered nginx gives curl an error. The origin now reads every upload to its end.
+- **Sixteen downloads at once lose datagrams, and then curl and nginx can stop.** The machine's socket buffers are left as they are. In that workload the kernel threw datagrams away for want of room: by the thousand at curl's socket when it faced nginx and at nginx's own in some rows, a few dozen at curl's when it faced ratgnix, and none at ratgnix's. The counts are below. After such loss some transfers never finished: unbuffered nginx reset three or four of 256 streams when its 60 s `send_timeout` ran out, and one buffered run sat for eleven minutes with curl in `poll` and nginx idle. Which of the two is at fault was not determined. The first such run was taken for ratgnix's, until the stuck client's socket was matched to nginx's port in `/proc`. The tool now gives every transfer 30 seconds, counts a run with a stalled transfer as failed, and counts the datagrams dropped at each socket.
+- **One request at a time, curl sometimes waits a second against ratgnix.** The rate for that workload swung between 843 and 2,937 requests a second from round to round against ratgnix, and stayed near 2,000 against nginx. A build of ratgnix that logs every datagram with its time, over 20,000 requests, showed the proxy answering in 92 µs at the median, 375 µs at the 99th percentile and 5.3 ms at worst, from the request's datagram in to the response's out. curl sends an acknowledgment by itself after every second response. About once in 2,500 of those its next request comes 1.001 to 1.006 s later, which is curl's own 1,000 ms `poll` timeout, and nothing is owed to it meanwhile: the proxy has sent everything, and its connection to the backend was reused with nothing on it sent twice. Against nginx there were no such waits. So the wait is in the client, and something in how ratgnix's packets are spaced brings it on. What that is was not found. The tool now reports the median time to the first byte and counts the transfers that waited more than half a second, since the rate of that workload says more about the client than about the proxy.
+- **The first reading does not stand.** The entry before this one gave 50 MB/s down and 41 MB/s up for one stream. The same download now reads 156 MiB/s when the builder starts out idle and 46 MiB/s when other jobs fill its two cores, which is likely what the first reading caught.
+
+### Measured
+
+The builder is a virtual machine with two cores of an i5-12600H and Linux 7.0, shared with other jobs. Everything is on loopback with the kernel's default socket buffers. `worker_processes 1` and `worker_connections 4096` for both proxies.
+
+There were two runs of five rounds. The first began with the builder idle and ended with other jobs on it, on the build of `8dc5b46`. The second ran while other jobs filled both cores throughout, on the build of `f8bd289`, which is the same proxy with four faults fixed. Rates in the second run are about a third of the first. The processor time for each unit of work moved by less than a tenth between the runs in 24 of the 35 cells and by a quarter at most, so both are given, the first run before the stroke.
+
+Proxy processor time for each GiB, request or connection:
+
+| Workload | ratgnix | nginx unbuffered, same suite | nginx, same suite | nginx, its suite | nginx, its suite, `quic_gso` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Download, one stream, s a GiB | 5.68 / 5.96 | 7.80 / 6.52 | 7.68 / 7.04 | 6.24 / 5.56 | 2.92 / 2.92 |
+| Upload, one stream, s a GiB | 6.44 / 6.00 | 17.88 / 15.48 | 9.64 / 9.68 | 8.08 / 8.08 | 8.04 / 8.00 |
+| Downloads of 1 MiB, 4 at a time, s a GiB | 6.16 / 6.08 | 6.60 / 6.68 | 7.44 / 7.28 | 5.96 / 5.84 | 3.40 / 3.36 |
+| Downloads of 1 MiB, 16 at a time, s a GiB | 8.60 / 8.40 | 7.44 / 6.56 | 8.04 / 7.08 | 5.92 / 5.76 | 3.32 / 3.24 |
+| Requests for 1 KiB, 64 at a time, µs each | 48 / 38 | 66 / 58 | 68 / 56 | 66 / 56 | 68 / 50 |
+| Requests for 1 KiB, one at a time, µs each | 66 / 64 | 92 / 94 | 92 / 98 | 92 / 94 | 92 / 92 |
+| A connection for each request, µs each | 530 / 470 | 920 / 940 | 920 / 940 | 1,000 / 960 | 980 / 980 |
+
+About half of either proxy's time is inside the kernel on the first six workloads: 37% to 59% of ratgnix's and 44% to 66% of nginx's. A connection with its handshake is mostly outside it: 26% for ratgnix and 11% to 18% for nginx.
+
+The rate curl got in the first run, which is the one that started on an idle machine:
+
+| Workload | ratgnix | nginx unbuffered, same suite | nginx, same suite | nginx, its suite | nginx, its suite, `quic_gso` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Download, one stream, MiB/s | 156 | 126 | 124 | 139 | 223 |
+| Upload, one stream, MiB/s | 42 | 26 | 45 | 57 | 57 |
+| Downloads of 1 MiB, 4 at a time, MiB/s | 75 | 68 | 63 | 79 | 121 |
+| Downloads of 1 MiB, 16 at a time, MiB/s | 52 | 58 | 60 | 76 | 116 |
+| Requests for 1 KiB, 64 at a time, a second | 3,396 | 2,250 | 2,616 | 2,674 | 2,734 |
+| Requests for 1 KiB, one at a time, a second | 1,283 | 2,027 | 1,993 | 2,092 | 1,940 |
+| A connection for each request, a second | 469 | 529 | 484 | 346 | 487 |
+
+curl's own processor time in the same run, since a proxy can make the same client work harder:
+
+| Workload | ratgnix | nginx unbuffered, same suite | nginx, same suite | nginx, its suite | nginx, its suite, `quic_gso` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Download, one stream, s a GiB | 6.11 | 7.86 | 7.25 | 5.75 | 3.87 |
+| Upload, one stream, s a GiB | 14.42 | 17.74 | 10.25 | 8.60 | 8.49 |
+| Downloads of 1 MiB, 4 at a time, s a GiB | 7.20 | 7.88 | 8.40 | 6.74 | 4.55 |
+| Downloads of 1 MiB, 16 at a time, s a GiB | 11.94 | 11.92 | 10.10 | 7.73 | 4.75 |
+| Requests for 1 KiB, 64 at a time, µs each | 197 | 300 | 290 | 290 | 289 |
+| Requests for 1 KiB, one at a time, µs each | 241 | 350 | 343 | 338 | 342 |
+| A connection for each request, µs each | 1,722 | 1,791 | 1,782 | 1,845 | 1,843 |
+
+- **Runs that failed.** One of 175 in the first run: unbuffered nginx with sixteen downloads at once, where a transfer stopped at 924,170 of 1,048,576 bytes and ran into the 30 s limit. None in the second.
+- **Datagrams the kernel dropped.** At ratgnix's socket, none in either run. At nginx's, in the first run, 3,649, 5, 851 and 0 in its four rows with sixteen downloads at once, and 2 to 63 with a connection for each request, and none in the second run. At curl's socket, with four and sixteen downloads at once, 52 to 64 when it faced ratgnix and 1,196 to 5,960 when it faced nginx.
+- **Time to the first byte**, by curl's clock, in the second run. One request at a time, the median was 177 µs through ratgnix and 326 to 352 µs through nginx. With 64 at a time it was 7.7 ms and 9.8 to 14 ms. No request waited half a second in that run. The one-second waits of the earlier runs did not come back under load.
+- **Resident memory at its largest.** ratgnix 112 MiB and 100 MiB in the two runs. nginx 55 to 59 MiB and 49 to 55 MiB, and 18 to 19 MiB when it only carries single streams or small requests.
+
+### What this says and does not say
+
+- **Small requests and new connections cost ratgnix less.** A request costs it a quarter to a third less processor time than any nginx row, and a connection with its handshake about half. Both hold in both runs.
+- **An upload costs ratgnix less and its client more.** ratgnix spends 6.0 to 6.4 s on a GiB where nginx spends 8.0 at best. curl spends 14.4 s against ratgnix and 8.5 to 10.3 s against buffering nginx, and gets 42 MiB/s where nginx with its own suite gives it 57. ratgnix's window for an upload is 16 KiB, so the client is told to go on, and has to hear it, far more often.
+- **One download costs about what nginx's does, and twice what nginx with `quic_gso` does.** ratgnix is 9% to 27% under nginx on the same suite, level with nginx on its own suite, and at 5.7 to 6.0 s a GiB against 2.9 for nginx with `quic_gso`. ratgnix makes one system call for each datagram in either direction.
+- **Many streams at once cost ratgnix more.** From four downloads at a time to sixteen its cost for a GiB goes from 6.1 to 8.5 s, and nginx's hardly moves. At sixteen it is the dearest row in both runs, and no row makes the client work harder. A stream has 32 KiB on its way at most, so sixteen of them are sixteen small bursts, and finding a stream walks its connection's streams. Which of these it is has not been measured.
+- **ratgnix holds twice the memory.** Every table for every connection it could ever have is written at startup. nginx's memory grows with use.
+- **None of this is a capacity, and none of it is W4.** No rate above is a proxy's limit. Nothing here has more than 32 connections at once, a round trip longer than loopback's, a lost datagram that the kernel did not drop for want of room, more than one worker, or a latency percentile. The target declared for W4 is a higher request rate than nginx and a 99th percentile no worse, and this says nothing of either. What it does say is where the processor time goes on one core, and there a download through `quic_gso` and sixteen streams at once go to nginx.
+
+### Evidence
+
+- The tables above are the figures `tools/h3bench.py` printed for the two runs, turned so that the proxies stand side by side.
+- The first run took 10 minutes and the second 20. Before them: single runs of each workload to find the faults in the method listed above, a run of seven rounds of the one-at-a-time workload, and four runs of 5,000 requests through a build that logs each datagram, which is not kept.
+- The proxy measured in the second run is the one the hosted job proved and ran 508 tests against, seven of them skipped there. On the builder one of the 508 failed once, under load, for a race in the test itself, and passed fifteen times of fifteen after.
+
+### Known gaps
+
+- W4 is not measured. That needs `h2load`, which wants libraries the builder lacks, and a machine with cores for a client, a proxy and an origin each. Until then there are no latency percentiles and nothing about many connections at once.
+- curl's one-second waits against ratgnix are not explained. They are the client's timer, they came once in a few thousand requests when the machine was quiet and not at all when it was busy, and they came against ratgnix only.
+- Whose fault the stalls between curl and nginx after loss are was not determined.
+- ratgnix makes a system call for each datagram. `sendmmsg`, `recvmmsg` and segmentation offload are not used, and that is where nginx with `quic_gso` is twice as cheap on a download.
+- The 16 KiB upload window and the 32 KiB a stream may have on its way were chosen for memory, and the upload and sixteen-stream rows are what they cost on loopback. On a path with a real round trip they will cost more.
+- Memory is written at startup and not as it is used. That fails early when there is not enough, and it is why an idle ratgnix is larger than a busy nginx. Whether to keep it is a decision that has not been made.
+- The hosted job cannot run this benchmark: its curl has no HTTP/3.
