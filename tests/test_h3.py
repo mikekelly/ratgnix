@@ -423,11 +423,12 @@ class Responses(unittest.TestCase):
 
         date = b"Sun, 06 Nov 1994 08:49:37 GMT"
         start = [(b"server", b"ratgnix"), (b"date", date), (b"content-type", b"text/plain"), (b"location", b"/elsewhere")]
+        no_body = [(b"server", b"ratgnix"), (b"date", date), (b"location", b"/elsewhere")]
         proceed = [(b":status", b"100")]
         self.assertEqual(local(404, 10), [[(b":status", b"404")] + start + [(b"content-length", b"10")], proceed])
-        self.assertEqual(local(204, 10), [[(b":status", b"204")] + start, proceed])
-        self.assertEqual(local(304, 10), [[(b":status", b"304")] + start, proceed])
-        self.assertEqual(local(205, 10), [[(b":status", b"205")] + start + [(b"content-length", b"0")], proceed])
+        self.assertEqual(local(204, 10), [[(b":status", b"204")] + no_body, proceed])
+        self.assertEqual(local(304, 10), [[(b":status", b"304")] + no_body, proceed])
+        self.assertEqual(local(205, 10), [[(b":status", b"205")] + no_body + [(b"content-length", b"0")], proceed])
         self.assertEqual(local(301, 0)[0][-1], (b"content-length", b"0"))
 
     def test_written(self):
@@ -720,8 +721,8 @@ class Control(unittest.TestCase):
         self.check(settings([(0x21, 1), (7, 0), (0x21, 2)]), SETTINGS_ERROR)
         self.check(settings([(1, 0), (6, 1), (7, 0), (1, 0)]), SETTINGS_ERROR)
         # As many as are remembered, and one more.
-        self.check(settings([(0x40 + index, index) for index in range(16)]), (None, True, None, False))
-        self.check(settings([(0x40 + index, index) for index in range(17)]), EXCESSIVE_LOAD)
+        self.check(settings([(0x40 + index, index) for index in range(64)]), (None, True, None, False))
+        self.check(settings([(0x40 + index, index) for index in range(65)]), EXCESSIVE_LOAD)
         # A frame that ends inside a setting.
         self.check(frame(SETTINGS, b"\x06"), FRAME_ERROR)
         self.check(frame(SETTINGS, b"\x06\x40"), FRAME_ERROR)
@@ -797,9 +798,10 @@ class Control(unittest.TestCase):
             self.assertEqual(error([said]), DECODER_STREAM_ERROR, said)
             self.assertEqual(error(cancels + [said]), DECODER_STREAM_ERROR, said)
             self.assertEqual(error([cancels[5][:1], cancels[5][1:], said]), DECODER_STREAM_ERROR, said)
-        # A number with no end.
+        # A number with no end, or one past 2^62 - 1.
         self.assertEqual(error([b"\x7f" + b"\x80" * 9]), 0)
         self.assertEqual(error([b"\x7f" + b"\x80" * 10]), DECODER_STREAM_ERROR)
+        self.assertEqual(error([b"\x7f" + b"\x80" * 8 + b"\x40"]), DECODER_STREAM_ERROR)
 
 
 @unittest.skipUnless(OPENSSL, "openssl is not installed")

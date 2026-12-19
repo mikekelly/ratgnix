@@ -85,13 +85,15 @@ impl Secure {
 
 /// Whether a server has this name, by the rules that match a Host.
 pub fn named(shared: &Shared, server: usize, name: &[u8]) -> bool {
+    let end = if name.len() > 1 && name[name.len() - 1] == b'.' { name.len() - 1 } else { name.len() };
+    let host = &name[..end];
     for own in &shared.config.servers[server].names {
         if own.len() > 2 && own[0] == b'*' {
             let suffix = &own[1..];
-            if name.len() > suffix.len() && http::chars::same(&name[name.len() - suffix.len()..], suffix) {
+            if host.len() > suffix.len() && http::chars::same(&host[host.len() - suffix.len()..], suffix) {
                 return true;
             }
-        } else if http::chars::same(name, own) {
+        } else if http::chars::same(host, own) {
             return true;
         }
     }
@@ -151,7 +153,14 @@ impl Worker {
         secure.sealed.clear();
         secure.sent = 0;
         if secure.session.alert(record::CLOSE_NOTIFY, &mut secure.sealed) {
-            let _ = sys::write(conn.fd, &secure.sealed);
+            let mut tries = 0;
+            while tries < 4 {
+                let wrote = sys::write(conn.fd, &secure.sealed);
+                if wrote != sys::EINTR {
+                    break;
+                }
+                tries += 1;
+            }
         }
         secure.sealed.clear();
         secure.said = true;
@@ -371,6 +380,10 @@ impl Worker {
         if !self.secures[found].chosen {
             return true;
         }
+        if self.secures[found].sent != self.secures[found].sealed.len() {
+            // Let a pending HelloRetryRequest finish writing first.
+            return self.tls_push(index) >= 0;
+        }
         let conn = &self.conns[index];
         let secure = &mut self.secures[found];
         secure.chosen = false;
@@ -394,7 +407,7 @@ impl Worker {
             if secure.sent == secure.sealed.len() && sys::random(&mut random) {
                 secure.sealed.clear();
                 secure.sent = 0;
-                let h2 = shared.config.servers[fallback].http2;
+                let h2 = shared.config.servers[server].http2;
                 alert = secure.session.answer(&conn.input.mem, identity, curve, h2, matched, &random, &mut secure.sealed);
             }
         }

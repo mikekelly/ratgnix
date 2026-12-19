@@ -262,6 +262,9 @@ fn ipv4(text: &[u8]) -> Option<[u8; 4]> {
             digits = 0;
             value = 0;
         } else if byte >= b'0' && byte <= b'9' && digits < 3 {
+            if digits > 0 && value == 0 {
+                return None;
+            }
             value = value * 10 + (byte - b'0') as u32;
             digits += 1;
             if value > 255 {

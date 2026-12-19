@@ -660,11 +660,20 @@ fn reserved<T>(capacity: usize) -> Option<Vec<T>> {
     Some(result)
 }
 
-/// The default server selects HTTP/2 before any authority is available.
-/// Even one such listener can receive all of this worker's clients.
+/// Any server on a listener may enable HTTP/2 via ALPN (TLS) or prior
+/// knowledge on the default server (cleartext). Even one such listener
+/// can receive all of this worker's clients.
 fn session_count(config: &Config) -> usize {
     for listener in &config.listeners {
-        if config.servers[listener.servers[0]].http2 {
+        if listener.transport == Transport::Tls {
+            for &server in &listener.servers {
+                if config.servers[server].http2 {
+                    return config.connections / 2;
+                }
+            }
+        } else if listener.transport == Transport::Tcp
+            && config.servers[listener.servers[0]].http2
+        {
             return config.connections / 2;
         }
     }
@@ -1776,9 +1785,9 @@ impl Worker {
         let group = self.conns[b].group as usize;
         // Even an already-consumed informational response distinguishes an
         // origin failure from a connection which died while idle.
-        let stale = self.conns[b].reused && !self.conns[c].response_head
-            && self.conns[c].interims == 0 && self.conns[b].input.len() == 0 && !timed_out;
         let sent = self.conns[b].sent;
+        let stale = sent == 0 && self.conns[b].reused && !self.conns[c].response_head
+            && self.conns[c].interims == 0 && self.conns[b].input.len() == 0 && !timed_out;
         if !stale && !self.conns[c].response_head {
             if let Some(held) = self.conns[b].held.take() {
                 shared.health[group].finish(held, Some(self.now));
@@ -2090,9 +2099,6 @@ impl Worker {
     fn respond(&mut self, shared: &Shared, c: usize, b: usize, end: usize) -> bool {
         let location = &shared.config.servers[self.conns[c].server as usize].locations[self.conns[c].location as usize];
         let group = self.conns[b].group as usize;
-        if let Some(held) = &mut self.conns[b].held {
-            shared.health[group].responded(held);
-        }
 
         let framing = response::response_body(self.conns[c].to_head, self.response.status, self.response.has_length, self.response.chunked);
         let unknown_length = framing == response::BY_CHUNKS || framing == response::BY_CLOSE;
@@ -2166,6 +2172,9 @@ impl Worker {
             // The head doesn't fit with what the proxy adds to it.
             self.fail_exchange(shared, c, 502);
             return false;
+        }
+        if let Some(held) = &mut self.conns[b].held {
+            shared.health[group].responded(held);
         }
         self.conns[b].input.consume(end);
         if self.conns[c].response_body.ended() {

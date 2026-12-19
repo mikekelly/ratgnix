@@ -286,7 +286,7 @@ impl Session {
         if self.held > scratch.len() {
             return record::INTERNAL_ERROR;
         }
-        if chain.len() + FLIGHT > record::LARGEST || record::room(out) < chain.len() + FLIGHT {
+        if chain.len() + FLIGHT > record::LARGEST || record::room(out) < chain.len() + FLIGHT + flight::HELLO + 40 {
             return record::INTERNAL_ERROR;
         }
         let mut message = [0u8; flight::HELLO];
@@ -406,7 +406,7 @@ impl Session {
                 if opened.length != 2 {
                     return self.fail(record::DECODE_ERROR);
                 }
-                if record[record::HEADER + 1] == record::CLOSE_NOTIFY {
+                if record[record::HEADER] == 1 && record[record::HEADER + 1] == record::CLOSE_NOTIFY {
                     return self.ended(SHUT, used);
                 }
                 // Every other alert ends the connection (section 6.2).

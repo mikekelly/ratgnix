@@ -9,7 +9,7 @@ use crate::flight::{Identity, FLIGHT};
 
 /// The most a file may hold, and the longest chain that fits one flight.
 pub const TEXT: usize = 65536;
-const CHAIN: usize = 16384 - FLIGHT;
+const CHAIN: usize = 16384 - FLIGHT - 8;
 
 fn find(text: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || text.len() < needle.len() {
@@ -245,7 +245,12 @@ pub fn chain(text: &[u8]) -> Result<(Vec<u8>, usize, usize), &'static str> {
     loop {
         let found = match block(text, from) {
             Some(found) => found,
-            None => break,
+            None => {
+                if find(text, from, b"-----BEGIN ").is_some() {
+                    return Err(NOT_A_CERTIFICATE);
+                }
+                break;
+            }
         };
         from = found.next;
         if &text[found.label..found.label_end] != b"CERTIFICATE" {

@@ -140,16 +140,29 @@ pub fn accept(listener: u32, peer: &mut Address) -> isize {
     if made < 0 {
         return made;
     }
-    let is_v6 = raw[0] == 10;
-    let mut i = 0;
-    while i < 28 {
-        if i < 16 {
-            peer.v4[i] = raw[i];
+    let length = (size[0] as u32) | ((size[1] as u32) << 8) | ((size[2] as u32) << 16) | ((size[3] as u32) << 24);
+    let is_v6 = raw[0] == 10 && raw[1] == 0;
+    peer.v4 = [0u8; 16];
+    peer.v6 = [0u8; 28];
+    if is_v6 && length >= 28 {
+        let mut i = 0;
+        while i < 28 {
+            peer.v6[i] = raw[i];
+            i += 1;
         }
-        peer.v6[i] = raw[i];
-        i += 1;
+        // Exclude sin6_flowinfo from address identity and token signing.
+        peer.v6[4] = 0;
+        peer.v6[5] = 0;
+        peer.v6[6] = 0;
+        peer.v6[7] = 0;
+    } else if !is_v6 && raw[0] == 2 && raw[1] == 0 && length >= 16 {
+        let mut i = 0;
+        while i < 16 {
+            peer.v4[i] = raw[i];
+            i += 1;
+        }
     }
-    peer.is_v6 = is_v6;
+    peer.is_v6 = is_v6 && length >= 28;
     let _ = linux::setsockopt_nodelay(made as u32, 6, 1, Some(&ONE), 4);
     made
 }
@@ -201,16 +214,28 @@ pub fn receive(fd: u32, buffer: &mut [u8], peer: &mut Address) -> isize {
     if got < 0 {
         return got;
     }
-    let is_v6 = raw[0] == 10;
-    let mut i = 0;
-    while i < 28 {
-        if i < 16 {
-            peer.v4[i] = raw[i];
+    let length = (size[0] as u32) | ((size[1] as u32) << 8) | ((size[2] as u32) << 16) | ((size[3] as u32) << 24);
+    let is_v6 = raw[0] == 10 && raw[1] == 0;
+    peer.v4 = [0u8; 16];
+    peer.v6 = [0u8; 28];
+    if is_v6 && length >= 28 {
+        let mut i = 0;
+        while i < 28 {
+            peer.v6[i] = raw[i];
+            i += 1;
         }
-        peer.v6[i] = raw[i];
-        i += 1;
+        peer.v6[4] = 0;
+        peer.v6[5] = 0;
+        peer.v6[6] = 0;
+        peer.v6[7] = 0;
+    } else if !is_v6 && raw[0] == 2 && raw[1] == 0 && length >= 16 {
+        let mut i = 0;
+        while i < 16 {
+            peer.v4[i] = raw[i];
+            i += 1;
+        }
     }
-    peer.is_v6 = is_v6;
+    peer.is_v6 = is_v6 && length >= 28;
     got
 }
 

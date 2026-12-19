@@ -112,6 +112,21 @@ fn beside(config: &str, name: &[u8]) -> String {
     }
 }
 
+fn read_capped(path: &str, limit: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|_| format!("cannot read {}", path))?;
+    let meta = file.metadata().map_err(|_| format!("cannot read {}", path))?;
+    if !meta.is_file() {
+        return Err(format!("cannot read {}", path));
+    }
+    let mut bytes = Vec::new();
+    let _ = file.take(limit.saturating_add(1) as u64).read_to_end(&mut bytes).map_err(|_| format!("cannot read {}", path))?;
+    if bytes.len() > limit {
+        return Err(format!("{} is too long", path));
+    }
+    Ok(bytes)
+}
+
 /// Reads the certificate chain and the key of every server that names
 /// them, and checks that each pair belongs together. Preflight does this
 /// too, so that `-t` finds a certificate that would not load.
@@ -133,8 +148,8 @@ fn identities(parsed: &config::Config, config: &str) -> Result<(Option<Table>, V
             Some(table) => table,
             None => return Err(String::from("cannot reserve memory for signing")),
         };
-        let chain = std::fs::read(&certificate).map_err(|_| format!("cannot read {}", certificate))?;
-        let secret = std::fs::read(&key).map_err(|_| format!("cannot read {}", key))?;
+        let chain = read_capped(&certificate, tls::identity::TEXT)?;
+        let secret = read_capped(&key, tls::identity::TEXT)?;
         match tls::identity::load(table, &chain, &secret) {
             Ok(identity) => found.push(Some(identity)),
             Err(reason) => return Err(format!("{} and {}: {}", certificate, key, reason)),

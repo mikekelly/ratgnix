@@ -38,6 +38,8 @@ class Config(unittest.TestCase):
 
     def test_limits_apply_to_the_complete_configuration(self):
         servers = ["server { listen %d; }" % (8080 + i) for i in range(17)]
+        self.check("http { server { listen 010.0.0.1:8080; } }")
+        self.check("http { upstream u { server 127.00.0.1:80; } server { listen 8080; } }")
         self.check("http { %s }" % " ".join(servers[:-1]), valid=True)
         self.check("http { %s }" % " ".join(servers))
         # Virtual hosts sharing the same socket count as a single listener.

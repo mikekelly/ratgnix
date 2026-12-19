@@ -108,7 +108,6 @@ impl Handshake {
     pub fn reserved(chain: usize) -> Option<Handshake> {
         let mut hello: Vec<u8> = Vec::new();
         hello.try_reserve_exact(HELLO).ok()?;
-        hello.resize(HELLO, 0u8);
         let mut answer: Vec<u8> = Vec::new();
         answer.try_reserve_exact(chain.saturating_add(SPARE)).ok()?;
         let (client, server) = keys::first(&[]);
@@ -151,6 +150,9 @@ impl Handshake {
     /// protected under, which is another after a Retry: then `retried`
     /// says so, and the client is known to be at its address.
     pub fn begin(&mut self, original: &[u8], keyed: &[u8], retried: bool) {
+        if self.hello.len() < HELLO {
+            self.hello.resize(HELLO, 0u8);
+        }
         let (client, server) = keys::first(keyed);
         self.state = WAITING;
         self.client = client;

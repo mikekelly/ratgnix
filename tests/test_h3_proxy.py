@@ -271,7 +271,7 @@ class Requests(Live):
         self.assertEqual((head.status, head.content, head.get(b"content-length")), (200, b"", [b"6"]))
         self.assertEqual([kind for kind, _ in h3lib.read_frames(connection.streams[stream])[0]], [HEADERS])
         nothing = client.response(client.get(b"/nothing"))
-        self.assertEqual((nothing.status, nothing.content, nothing.get(b"content-length")), (204, b"", []))
+        self.assertEqual((nothing.status, nothing.content, nothing.get(b"content-length"), nothing.get(b"content-type")), (204, b"", [], []))
         moved = client.response(client.get(b"/moved"))
         self.assertEqual((moved.status, moved.get(b"x-why")), (301, [b"moved"]))
         missing = client.response(client.get(b"/../etc"))

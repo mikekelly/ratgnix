@@ -12,7 +12,7 @@ pub const BLOCKED_STREAMS: u64 = 0x07;
 
 /// How many settings one frame may hold. Each is remembered until the
 /// frame ends, to see that none comes twice.
-pub const SETTINGS: usize = 16;
+pub const SETTINGS: usize = 64;
 
 const KIND: u8 = 0;
 const LENGTH: u8 = 1;
@@ -237,11 +237,13 @@ pub struct Decoder {
     /// Inside the number of the stream given up.
     inside: bool,
     bytes: u8,
+    value: u64,
+    shift: u8,
 }
 
 impl Decoder {
     pub fn new() -> Decoder {
-        Decoder { inside: false, bytes: 0 }
+        Decoder { inside: false, bytes: 0, value: 0, shift: 0 }
     }
 
     /// Reads the stream's next bytes. Zero, or the error that ends the
@@ -254,13 +256,25 @@ impl Decoder {
             if self.inside {
                 // An integer of 62 bits ends within nine more bytes.
                 self.bytes += 1;
-                if self.bytes > 9 {
+                if self.bytes > 9 || self.shift > 56 {
                     return frame::DECODER_STREAM_ERROR;
                 }
+                let piece = (byte & 0x7f) as u64;
+                if self.shift == 56 && piece > 0x3f {
+                    return frame::DECODER_STREAM_ERROR;
+                }
+                self.value = match self.value.checked_add(piece << self.shift) {
+                    Some(v) if v < (1u64 << 62) => v,
+                    _ => return frame::DECODER_STREAM_ERROR,
+                };
+                self.shift += 7;
                 self.inside = byte & 0x80 != 0;
             } else if byte & 0xc0 == 0x40 {
-                self.inside = byte & 0x3f == 0x3f;
+                let prefix = (byte & 0x3f) as u64;
+                self.value = prefix;
+                self.shift = 0;
                 self.bytes = 0;
+                self.inside = prefix == 0x3f;
             } else {
                 return frame::DECODER_STREAM_ERROR;
             }

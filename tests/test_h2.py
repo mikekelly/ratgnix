@@ -882,10 +882,11 @@ class Responses(unittest.TestCase):
 
         date = b"Sun, 06 Nov 1994 08:49:37 GMT"
         start = [(b"server", b"ratgnix"), (b"date", date), (b"content-type", b"text/plain"), (b"location", b"/elsewhere")]
+        no_body = [(b"server", b"ratgnix"), (b"date", date), (b"location", b"/elsewhere")]
         self.assertEqual(local(404, 10), [(b":status", b"404")] + start + [(b"content-length", b"10"), (b":status", b"100")])
-        self.assertEqual(local(204, 10), [(b":status", b"204")] + start + [(b":status", b"100")])
-        self.assertEqual(local(304, 10), [(b":status", b"304")] + start + [(b":status", b"100")])
-        self.assertEqual(local(205, 10), [(b":status", b"205")] + start + [(b"content-length", b"0"), (b":status", b"100")])
+        self.assertEqual(local(204, 10), [(b":status", b"204")] + no_body + [(b":status", b"100")])
+        self.assertEqual(local(304, 10), [(b":status", b"304")] + no_body + [(b":status", b"100")])
+        self.assertEqual(local(205, 10), [(b":status", b"205")] + no_body + [(b"content-length", b"0"), (b":status", b"100")])
         self.assertEqual(local(301, 0)[-2], (b"content-length", b"0"))
 
 

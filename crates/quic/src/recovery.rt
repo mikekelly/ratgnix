@@ -119,7 +119,7 @@ impl Rtt {
     /// `delay` is the longest the peer holds one back.
     pub fn probe_after(&self, delay: u64) -> u64 {
         let spread = (4 * self.variance.min(1 << 40)).max(GRANULARITY);
-        self.smoothed.min(1 << 40) + spread + delay
+        self.smoothed.min(1 << 40).saturating_add(spread).saturating_add(delay)
     }
 
     /// How long after it was sent a packet is lost, when a later one has
@@ -212,15 +212,17 @@ pub struct Sent {
     pub flying: u32,
     /// How many packets `report` has something to tell of.
     untold: usize,
+    capacity: usize,
+    /// First logical index that may still be `ACKED` or `LOST`.
+    report_at: usize,
 }
 
 impl Sent {
-    /// Room for `capacity` packets in flight. `None` if there is no
-    /// memory for them.
+    /// Room for `capacity` packets in flight, written only when first used.
+    /// `None` if there is no memory for them.
     pub fn new(capacity: usize) -> Option<Sent> {
         let mut packets: Vec<Packet> = Vec::new();
         packets.try_reserve_exact(capacity).ok()?;
-        packets.resize(capacity, Packet { sent_at: 0, size: 0, flags: 0, state: TOLD, items: [NO_ITEM; ITEMS] });
         Some(Sent {
             packets,
             head: 0,
@@ -233,11 +235,20 @@ impl Sent {
             last_eliciting: 0,
             flying: 0,
             untold: 0,
+            capacity,
+            report_at: 0,
         })
+    }
+
+    fn ensure(&mut self) {
+        if self.packets.len() < self.capacity {
+            self.packets.resize(self.capacity, Packet { sent_at: 0, size: 0, flags: 0, state: TOLD, items: [NO_ITEM; ITEMS] });
+        }
     }
 
     /// Forgets everything, for another connection.
     pub fn reset(&mut self) {
+        self.ensure();
         self.head = 0;
         self.count = 0;
         self.first = 0;
@@ -248,19 +259,20 @@ impl Sent {
         self.last_eliciting = 0;
         self.flying = 0;
         self.untold = 0;
+        self.report_at = 0;
     }
 
     /// Whether no other packet can be kept, and so none sent.
     pub fn full(&self) -> bool {
-        self.count >= self.packets.len()
+        self.count >= self.capacity
     }
 
     /// Whether the room left is the little kept back for packets that
     /// carry no stream's bytes, so that a peer that reads slowly can
     /// still be acknowledged and told of limits.
     pub fn crowded(&self) -> bool {
-        let spare = (self.packets.len() / 8).max(SPARE);
-        self.count.saturating_add(spare) >= self.packets.len()
+        let spare = (self.capacity / 8).max(SPARE);
+        self.count.saturating_add(spare) >= self.capacity
     }
 
     /// What is told at the front of the ring makes room.
@@ -270,6 +282,9 @@ impl Sent {
             self.head = (self.head + 1) % size.max(1);
             self.count -= 1;
             self.first = self.first.saturating_add(1);
+            if self.report_at > 0 {
+                self.report_at -= 1;
+            }
         }
     }
 
@@ -285,6 +300,7 @@ impl Sent {
     /// is `next` as it was. `None` if the ring is `full`: then the packet
     /// must not be sent.
     pub fn record(&mut self, now: u64, size: usize, flags: u8, items: &[Item; ITEMS], control: &mut Control) -> Option<u64> {
+        self.ensure();
         self.trim();
         if self.full() || self.packets.is_empty() || self.next >= (1 << 62) - 1 {
             return None;
@@ -306,12 +322,13 @@ impl Sent {
             i += 1;
         }
         let at = self.slot(self.count);
-        self.packets[at] = Packet { sent_at: now, size: size.min(65535) as u16, flags, state, items: *items };
+        let kept = size.min(65535);
+        self.packets[at] = Packet { sent_at: now, size: kept as u16, flags, state, items: *items };
         self.count += 1;
         if flags & ELICITING != 0 {
             self.flying += 1;
             self.last_eliciting = now;
-            control.sent(size as u64);
+            control.sent(kept as u64);
         }
         Some(number)
     }
@@ -379,6 +396,9 @@ impl Sent {
                             largest_at = packet.sent_at;
                         }
                         self.settle(slot, ACKED, control);
+                        if (index as usize) < self.report_at {
+                            self.report_at = index as usize;
+                        }
                     }
                     index += 1;
                 }
@@ -442,6 +462,9 @@ impl Sent {
                         }
                     }
                     self.settle(slot, LOST, control);
+                    if index < self.report_at {
+                        self.report_at = index;
+                    }
                 } else {
                     let due = sent_at.saturating_add(wait);
                     if self.lost_at == 0 || due < self.lost_at {
@@ -467,6 +490,9 @@ impl Sent {
             let slot = self.slot(index);
             if self.packets[slot].state == FLYING && self.packets[slot].flags & ELICITING != 0 {
                 self.settle(slot, LOST, control);
+                if index < self.report_at {
+                    self.report_at = index;
+                }
                 given += 1;
             }
             index += 1;
@@ -490,12 +516,13 @@ impl Sent {
         self.count = 0;
         self.flying = 0;
         self.untold = 0;
+        self.report_at = 0;
         self.lost_at = 0;
     }
 
     /// The next thing to tell of a packet that was acknowledged or lost.
     pub fn report(&mut self) -> Option<Report> {
-        let mut index = 0;
+        let mut index = self.report_at;
         while self.untold > 0 && index < self.count {
             let slot = self.slot(index);
             let state = self.packets[slot].state;
@@ -505,6 +532,7 @@ impl Sent {
                 let flags = packet.flags & !ELICITING;
                 if flags != 0 {
                     packet.flags = 0;
+                    self.report_at = index;
                     return Some(Report { acked, flags, item: NO_ITEM });
                 }
                 let mut i = 0;
@@ -512,6 +540,7 @@ impl Sent {
                     if packet.items[i].kind != NOTHING {
                         let item = packet.items[i];
                         packet.items[i] = NO_ITEM;
+                        self.report_at = index;
                         return Some(Report { acked, flags: 0, item });
                     }
                     i += 1;
@@ -522,6 +551,7 @@ impl Sent {
             index += 1;
         }
         self.untold = 0;
+        self.report_at = 0;
         self.trim();
         None
     }

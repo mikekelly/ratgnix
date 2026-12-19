@@ -289,6 +289,29 @@ class Protocols(Secure):
         client.send_hello(extensions(shares=((0x1d, client.share),), alpn=(b"h2",)))
         self.assertEqual(client.expect_alert(), 120)
 
+    def test_http2_is_picked_from_the_named_server(self):
+        other_cert, other_key, other_pub = self.identity("h2.test", "h2vhost")
+        self.start(http2=False, http="""
+            server {
+                listen 127.0.0.1:PORT ssl;
+                server_name h2.test;
+                http2 on;
+                ssl_certificate %s;
+                ssl_certificate_key %s;
+                location = /hello { return 200 "h2\\n"; }
+            }""" % (other_cert, other_key))
+        # Default server has http2 off -> negotiates http/1.1.
+        stream = self.secure(name=b"example.test", alpn=(b"h2", b"http/1.1"))
+        self.assertEqual(stream.client.encrypted_extensions[16], tlslib.u16(tlslib.u8(b"http/1.1")))
+        self.hello(Client(self.port, sock=stream))
+        # Named server has http2 on -> negotiates h2.
+        h2_stream = self.secure(name=b"h2.test", public=other_pub, alpn=(b"h2", b"http/1.1"))
+        self.assertEqual(h2_stream.client.encrypted_extensions[16], tlslib.u16(tlslib.u8(b"h2")))
+        connection = Connection(self.port, sock=h2_stream)
+        self.addCleanup(connection.close)
+        reply = connection.wait(connection.get(b"/hello", authority=b"h2.test"))
+        self.assertEqual((reply.status, reply.body), (200, b"h2\n"))
+
 
 class Handshakes(Secure):
     def test_a_hello_that_arrives_in_pieces(self):

@@ -649,6 +649,7 @@ class Identities(Served):
         self.failed(self.write("long.pem", text * 45), self.key, "over 15 KiB")
         self.failed(self.write("broken.pem", text.replace("A", "!", 1)), self.key, "does not hold PEM certificates")
         self.failed(self.write("cut.pem", text[:len(text) // 2]), self.key, "does not hold PEM certificates")
+        self.failed(self.write("trailing.pem", text + "-----BEGIN CERTIFICATE-----\nAAAA"), self.key, "does not hold PEM certificates")
 
     def test_keys_of_other_kinds(self):
         p384 = self.write("p384.key", self.convert("ecparam", "-name", "secp384r1", "-genkey", "-noout"))

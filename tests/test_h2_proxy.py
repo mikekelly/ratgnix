@@ -94,7 +94,7 @@ class Requests(Live):
         head = connection.wait(connection.headers([(b":method", b"HEAD"), (b":scheme", b"http"), (b":path", b"/hello"), (b":authority", b"x")]))
         self.assertEqual((head.status, head.body, head.get(b"content-length"), head.ended), (200, b"", [b"6"], True))
         nothing = connection.wait(connection.get(b"/nothing"))
-        self.assertEqual((nothing.status, nothing.body, nothing.get(b"content-length")), (204, b"", []))
+        self.assertEqual((nothing.status, nothing.body, nothing.get(b"content-length"), nothing.get(b"content-type")), (204, b"", [], []))
         moved = connection.wait(connection.get(b"/moved"))
         self.assertEqual((moved.status, moved.get(b"x-why")), (301, [b"moved"]))
         # Only DATA frames carry a body, and each stream ends exactly once.

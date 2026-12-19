@@ -44,7 +44,17 @@ pub fn local(out: &mut Writer, status: u16, length: usize, date: &[u8], added: &
     hpack::put_status(out, status);
     hpack::put_field(out, b"server", b"ratgnix");
     hpack::put_field(out, b"date", date);
-    hpack::put_field(out, b"content-type", b"text/plain");
+    let mut has_type = false;
+    let mut i = 0;
+    while i < added.len() {
+        if http::chars::same(&added[i].name, b"content-type") {
+            has_type = true;
+        }
+        i += 1;
+    }
+    if !has_type && status != 204 && status != 205 && status != 304 {
+        hpack::put_field(out, b"content-type", b"text/plain");
+    }
     let mut i = 0;
     while i < added.len() {
         hpack::put_field(out, &added[i].name, &added[i].text);

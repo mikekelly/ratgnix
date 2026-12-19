@@ -193,7 +193,7 @@ pub fn number(expected: u64, truncated: u64, size: usize) -> u64 {
     if candidate > expected.saturating_add(half) && candidate >= window {
         return candidate - window;
     }
-    candidate
+    candidate.min((1 << 62) - 1)
 }
 
 /// How many bytes of the packet number `number` to send, when `acked` is

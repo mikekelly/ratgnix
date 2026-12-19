@@ -279,15 +279,17 @@ impl Worker {
         if self.sessions.is_empty() || conn.requests != 0 || conn.leading != 0 {
             return 0;
         }
-        let server = shared.config.listeners[conn.listener as usize].servers[0];
-        if !shared.config.servers[server].http2 {
-            return 0;
-        }
         // A TLS handshake settles the protocol (RFC 9113, section 3.2):
         // the preface is then due, or is not HTTP/2's to claim.
         let agreed = conn.secure != NONE;
         if agreed && !self.tls_chose_h2(c) {
             return 0;
+        }
+        if !agreed {
+            let server = shared.config.listeners[conn.listener as usize].servers[0];
+            if !shared.config.servers[server].http2 {
+                return 0;
+            }
         }
         let input = &conn.input.mem[conn.input.start..conn.input.end];
         let wanted = frame::PREFACE;

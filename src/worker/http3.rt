@@ -594,7 +594,7 @@ impl Worker {
     /// time, in milliseconds, and at most 100.
     pub fn quic_wait(&self) -> u64 {
         if self.quic.wheel.len() != WHEEL + 1 {
-            return 100;
+            return u64::MAX;
         }
         let mut ahead = 1u64;
         while ahead < 100 {

@@ -632,11 +632,25 @@ impl Conn {
             }
             return;
         }
+        // The bits no packet may set.
+        if first & (if level == ONE { 0x18 } else { 0x0c }) != 0 {
+            self.fail(frame::PROTOCOL_VIOLATION, false);
+            return;
+        }
+        let seen = if level == ONE { self.received.seen(number) } else { shake.received[level].seen(number) };
+        if seen {
+            return;
+        }
         if changed {
             // The peer may change keys only once it has been told that a
-            // packet under the keys it had has come: until this side has
-            // said so of one, it can't have been.
-            if !self.phase_acked {
+            // packet under the keys it had has come, and only on a packet
+            // number newer than everything already received in the old phase
+            // (RFC 9001 section 6.1).
+            let newer = match self.received.largest() {
+                Some(largest) => number > largest,
+                None => true,
+            };
+            if !self.phase_acked || !newer {
                 self.fail(frame::KEY_UPDATE_ERROR, false);
                 return;
             }
@@ -646,15 +660,6 @@ impl Conn {
             self.phase = !self.phase;
             self.phase_from = number;
             self.phase_acked = false;
-        }
-        // The bits no packet may set.
-        if first & (if level == ONE { 0x18 } else { 0x0c }) != 0 {
-            self.fail(frame::PROTOCOL_VIOLATION, false);
-            return;
-        }
-        let seen = if level == ONE { self.received.seen(number) } else { shake.received[level].seen(number) };
-        if seen {
-            return;
         }
         if body + TAG == header.end {
             // A packet has to hold a frame.
@@ -892,6 +897,17 @@ impl Conn {
         } else if self.has_spare && self.spare_sequence >= found.value && self.remote_sequence >= found.value {
             // A third, which is more than the two it was told it may give.
             return Err(frame::CONNECTION_ID_LIMIT_ERROR);
+        } else if self.has_spare && self.remote_sequence < found.value && self.spare_sequence >= found.value {
+            // Retire the active ID and promote the valid spare instead of
+            // discarding the spare before the peer retires it.
+            let old = self.remote_sequence;
+            self.remote = self.spare;
+            self.remote_len = self.spare_len;
+            self.remote_sequence = self.spare_sequence;
+            self.spare_sequence = sequence;
+            self.spare_len = id.len();
+            self.spare[..id.len()].copy_from_slice(id);
+            self.retire(old)?;
         } else {
             if self.has_spare {
                 // The spare is among those this frame retires.

@@ -16,7 +16,9 @@ pub struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     pub fn new(buffer: &'a mut [u8], length: usize) -> Writer<'a> {
-        Writer { buffer, length, full: false }
+        let full = length > buffer.len();
+        let clamped = if full { buffer.len() } else { length };
+        Writer { buffer, length: clamped, full }
     }
 
     pub fn put(&mut self, bytes: &[u8]) {
@@ -335,7 +337,18 @@ pub fn local(
     writer.put(phrase);
     writer.put(b"\r\nServer: ratgnix\r\nDate: ");
     writer.put(date);
-    writer.put(b"\r\nContent-Type: text/plain\r\n");
+    writer.put(b"\r\n");
+    let mut has_type = false;
+    let mut i = 0;
+    while i < added.len() {
+        if crate::chars::same(&added[i].name, b"content-type") {
+            has_type = true;
+        }
+        i += 1;
+    }
+    if !has_type && status != 204 && status != 205 && status != 304 {
+        writer.put(b"Content-Type: text/plain\r\n");
+    }
     let mut i = 0;
     while i < added.len() {
         writer.field(&added[i].name, &added[i].text);
