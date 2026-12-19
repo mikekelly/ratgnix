@@ -23,7 +23,7 @@ body-impl-Decoder-next = record {
 abbrev pub head-bare_lf {𝓁} : head-bare_lf-given {𝓁, _}
 head-bare_lf = record {
   loop-i = λ _. ⊤;
-  loop-i-measure = λ now. length now.buffer.now - now.i;
+  loop-i-measure = λ now. length now.buffer - now.i;
 }
 
 abbrev pub head-find_end {𝓁} : head-find_end-given {𝓁, _}
