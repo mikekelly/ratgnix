@@ -4,6 +4,7 @@ for its trouble."""
 
 import hashlib
 import json
+import os
 import shutil
 import signal
 import socket
@@ -323,9 +324,18 @@ class Windows(Live):
         connection.ping()
         self.assertTrue(connection.settings_acked)
         stream = connection.headers([(b":method", b"POST"), (b":scheme", b"http"), (b":path", b"/slow-read"), (b":authority", b"x")], end_stream=False)
-        for _ in range(4):
-            connection.send(frame(DATA, 0, stream, bytes(16384)))
-        connection.wait(stream)
+        connection.ping()
+        # Separate sends can race valid WINDOW_UPDATEs from the worker.
+        # Queue both frames in one small read before letting it run.
+        self.proxy.signal(signal.SIGSTOP)
+        try:
+            _, status = os.waitpid(self.proxy.process.pid, os.WUNTRACED)
+            self.assertTrue(os.WIFSTOPPED(status))
+            window = connection.settings[4]
+            connection.send(frame(DATA, 0, stream, bytes(window)) + frame(DATA, 0, stream, b"x"))
+        finally:
+            self.proxy.signal(signal.SIGCONT)
+        self.assertEqual(connection.wait(stream).reset, FLOW_CONTROL_ERROR)
         self.usable(connection)
         resets = [payload for kind, _, where, payload in connection.frames if kind == RST_STREAM and where == stream]
         self.assertEqual(resets[0], struct.pack(">I", FLOW_CONTROL_ERROR))

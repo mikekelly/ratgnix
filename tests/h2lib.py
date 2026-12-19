@@ -422,7 +422,8 @@ class Connection:
                 self.windows[stream] = self.windows.get(stream, self.settings.get(4, 65535)) + increment
         elif kind == RST_STREAM:
             assert stream != 0 and len(payload) == 4
-            self.response(stream).reset = struct.unpack(">I", payload)[0]
+            if self.response(stream).reset is None:
+                self.response(stream).reset = struct.unpack(">I", payload)[0]
         elif kind in (HEADERS, CONTINUATION):
             assert stream != 0 and not flags & (PADDED | HAS_PRIORITY)
             if kind == HEADERS:
@@ -504,9 +505,10 @@ class Connection:
 
     def ping(self, payload=b"testping"):
         """Sends a ping and waits for its acknowledgement."""
+        first = len(self.frames)
         self.send(frame(PING, 0, 0, payload))
         deadline = time.time() + self.timeout
-        while not any(kind == PING and flags & ACK and data == payload for kind, flags, _, data in self.frames):
+        while not any(kind == PING and flags & ACK and data == payload for kind, flags, _, data in self.frames[first:]):
             if time.time() > deadline:
                 raise TimeoutError("no ping acknowledgement")
-            self.read_some(deadline - time.time())
+            self.read_some(max(0.0, deadline - time.time()))
