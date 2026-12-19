@@ -19,12 +19,23 @@
 //!   tlscheck p256          scalar: the multiple of the base point
 //!   tlscheck ecdsa         private key, digest: public point, signature
 //!   tlscheck ecdsa-loop    private key, digest, four bytes of rounds
+//!   tlscheck hello         a ClientHello message: what was read, or the alert
+//!
+//! One mode takes no such input. It is a TLS server for one connection on
+//! standard input and output, which a test hands a socket. What it reads
+//! as application data it sends back, and it says what happens on
+//! standard error:
+//!
+//!   tlscheck serve CERTIFICATES KEY [h2]
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 use tls::p256::Table;
+use tls::server::{self, Session};
+use tls::hello::{self, Hello};
+use tls::{identity, record};
 use tls::{aead, chacha20, ecdsa, hmac, p256, poly1305, sha256, x25519};
 
 fn hex(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -183,6 +194,25 @@ fn check(mode: &str, pieces: usize, table: &Option<Table>, group: &[&[u8]], out:
             }
             None => refused(out),
         },
+        "hello" => {
+            let message = group[0];
+            let mut found = Hello::new();
+            let alert = hello::parse(message, &mut found);
+            if alert != 0 {
+                out.extend_from_slice(format!("alert={}\n", alert).as_bytes());
+            } else {
+                let mut line = b"name=".to_vec();
+                line.extend_from_slice(&message[found.name..found.name_end]);
+                line.extend_from_slice(format!(" alpn={} h2={} http1={} early={} session=", found.alpn, found.h2, found.http1, found.early).as_bytes());
+                out.extend_from_slice(&line);
+                hex(out, &message[found.session..found.session_end]);
+                if found.has_share {
+                    hex(out, &found.share);
+                } else {
+                    out.extend_from_slice(b"no share\n");
+                }
+            }
+        }
         "p256" => match (table, key32(group[0])) {
             (Some(table), Some(scalar)) => match table.multiply(&p256::from_bytes(&scalar)) {
                 Some((x, y)) => {
@@ -220,12 +250,142 @@ fn check(mode: &str, pieces: usize, table: &Option<Table>, group: &[&[u8]], out:
     }
 }
 
+fn say(text: &str) {
+    let _ = io::stderr().write_all(text.as_bytes());
+    let _ = io::stderr().write_all(b"\n");
+}
+
+fn flush(out: &mut Vec<u8>) -> bool {
+    let sent = io::stdout().write_all(out).is_ok() && io::stdout().flush().is_ok();
+    out.clear();
+    sent
+}
+
+/// Serves one connection. The exit code is 0 for a clean end, 3 for a
+/// certificate or key that cannot be used, 4 for a handshake or record
+/// that was refused, and 1 for anything else.
+fn serve(args: &[String]) -> ExitCode {
+    if args.len() < 4 {
+        return ExitCode::from(2);
+    }
+    let h2 = args.len() >= 5 && args[4] == "h2";
+    let (certificates, key) = match (std::fs::read(&args[2]), std::fs::read(&args[3])) {
+        (Ok(certificates), Ok(key)) => (certificates, key),
+        _ => {
+            say("cannot read the certificate or the key");
+            return ExitCode::from(3);
+        }
+    };
+    let table = match Table::new() {
+        Some(table) => table,
+        None => return ExitCode::from(1),
+    };
+    let identity = match identity::load(&table, &certificates, &key) {
+        Ok(identity) => identity,
+        Err(reason) => {
+            say(reason);
+            return ExitCode::from(3);
+        }
+    };
+    let mut session = Session::new();
+    let mut input: Vec<u8> = Vec::with_capacity(65536);
+    let mut scratch: Vec<u8> = Vec::with_capacity(server::MESSAGE);
+    let mut out: Vec<u8> = Vec::with_capacity(65536);
+    let mut chunk = vec![0u8; 16384];
+    loop {
+        let mut at = 0;
+        loop {
+            let found = session.receive(&mut input[at..], &mut scratch, &mut out);
+            match found.kind {
+                server::MORE => break,
+                server::NOTHING => {}
+                server::HELLO => {
+                    let hello = &session.hello;
+                    let mut line = b"hello name=".to_vec();
+                    line.extend_from_slice(&scratch[hello.name..hello.name_end]);
+                    line.extend_from_slice(if hello.early { b" early=1" } else { b" early=0" });
+                    say(&String::from_utf8_lossy(&line));
+                    let named = hello.name_end > hello.name;
+                    let mut random = [0u8; 64];
+                    let filled = match std::fs::File::open("/dev/urandom") {
+                        Ok(mut source) => source.read_exact(&mut random).is_ok(),
+                        Err(_) => false,
+                    };
+                    if !filled {
+                        return ExitCode::from(1);
+                    }
+                    let alert = session.answer(&mut scratch, &identity, &table, h2, named, &random, &mut out);
+                    if alert != 0 {
+                        say(&format!("refused alert={}", alert));
+                        let _ = session.alert(alert, &mut out);
+                        let _ = flush(&mut out);
+                        return ExitCode::from(4);
+                    }
+                }
+                server::OPENED => say(&format!("open protocol={}", session.protocol)),
+                server::DATA => {
+                    let start = at + found.start;
+                    let body = input[start..start + found.length].to_vec();
+                    if body.as_slice() == b"close\n" {
+                        say("closing");
+                        let _ = session.alert(record::CLOSE_NOTIFY, &mut out);
+                        let _ = flush(&mut out);
+                        return ExitCode::SUCCESS;
+                    }
+                    if !session.send(&body, &mut out) {
+                        return ExitCode::from(1);
+                    }
+                }
+                server::END => {
+                    // A goodbye is answered. An alert is not.
+                    say("end");
+                    if session.is_open() {
+                        let _ = session.alert(record::CLOSE_NOTIFY, &mut out);
+                    }
+                    let _ = flush(&mut out);
+                    return ExitCode::SUCCESS;
+                }
+                _ => {
+                    say(&format!("refused alert={}", found.alert));
+                    let _ = session.alert(found.alert, &mut out);
+                    let _ = flush(&mut out);
+                    return ExitCode::from(4);
+                }
+            }
+            at += found.used;
+            // Leave room for what the next record may have to answer.
+            if out.len() > 32768 && !flush(&mut out) {
+                return ExitCode::from(1);
+            }
+        }
+        if !flush(&mut out) {
+            return ExitCode::from(1);
+        }
+        input.drain(..at);
+        if input.len() > 32768 {
+            return ExitCode::from(1);
+        }
+        let count = match io::stdin().read(&mut chunk) {
+            Ok(count) => count,
+            Err(_) => return ExitCode::from(1),
+        };
+        if count == 0 {
+            say("eof");
+            return ExitCode::from(1);
+        }
+        input.extend_from_slice(&chunk[..count]);
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let mode = if args.len() >= 2 { args[1].as_str() } else { "" };
+    if mode == "serve" {
+        return serve(&args);
+    }
     let arity = match mode {
         "sha256" => 1,
-        "p256" => 1,
+        "p256" | "hello" => 1,
         "hmac" | "extract" | "poly1305" | "x25519" | "x25519-loop" | "ecdsa" => 2,
         "expand" | "ecdsa-loop" => 3,
         "label" | "chacha20" | "seal" => 4,

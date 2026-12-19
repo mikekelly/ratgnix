@@ -1,0 +1,40 @@
+//! The key schedule of TLS 1.3 (RFC 8446 section 7.1) for SHA-256, with no
+//! pre-shared key.
+#![dialect(Rust)]
+
+use crate::hmac;
+
+/// SHA-256 of nothing.
+const EMPTY: [u8; 32] = [
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+    0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+];
+
+/// HKDF-Expand-Label to 32 bytes. Every label here is short enough.
+pub fn label(secret: &[u8; 32], name: &[u8], context: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let _ = hmac::expand_label(secret, name, context, &mut out);
+    out
+}
+
+/// The handshake secret, from the secret both sides computed.
+pub fn handshake(shared: &[u8; 32]) -> [u8; 32] {
+    let early = hmac::extract(&[0u8; 32], &[0u8; 32]);
+    hmac::extract(&label(&early, b"derived", &EMPTY), shared)
+}
+
+/// The master secret.
+pub fn master(handshake: &[u8; 32]) -> [u8; 32] {
+    hmac::extract(&label(handshake, b"derived", &EMPTY), &[0u8; 32])
+}
+
+/// What a Finished message must hold, for the side whose handshake
+/// traffic secret this is.
+pub fn finished(secret: &[u8; 32], transcript: &[u8; 32]) -> [u8; 32] {
+    hmac::mac(&label(secret, b"finished", b""), transcript)
+}
+
+/// The traffic secret that follows this one after a KeyUpdate.
+pub fn next(secret: &[u8; 32]) -> [u8; 32] {
+    label(secret, b"traffic upd", b"")
+}

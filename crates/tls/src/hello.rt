@@ -1,0 +1,397 @@
+//! Reads a ClientHello (RFC 8446 section 4.1.2) and decides whether this
+//! server can answer it. Every length is checked against what is left,
+//! and nothing is kept but offsets into the message.
+#![dialect(Rust)]
+
+use crate::record::{DECODE_ERROR, HANDSHAKE_FAILURE, ILLEGAL_PARAMETER, MISSING_EXTENSION, PROTOCOL_VERSION};
+
+/// What this server speaks: TLS 1.3, TLS_CHACHA20_POLY1305_SHA256, X25519
+/// and ecdsa_secp256r1_sha256.
+pub const TLS13: usize = 0x0304;
+pub const SUITE: usize = 0x1303;
+pub const X25519: usize = 0x001d;
+pub const SCHEME: usize = 0x0403;
+
+/// More extensions than any client sends. Above it the hello is refused,
+/// which bounds the search for one sent twice.
+const EXTENSIONS: usize = 64;
+
+pub struct Hello {
+    /// Where the legacy session id is, to be sent back as it came.
+    pub session: usize,
+    pub session_end: usize,
+    /// The X25519 key share, if there is one.
+    pub has_share: bool,
+    pub share: [u8; 32],
+    /// Where the host name is. Empty if none was sent.
+    pub name: usize,
+    pub name_end: usize,
+    /// Whether protocols were offered at all, and which of ours.
+    pub alpn: bool,
+    pub h2: bool,
+    pub http1: bool,
+    /// The client means to send data before the handshake is over.
+    pub early: bool,
+}
+
+impl Hello {
+    pub fn new() -> Hello {
+        Hello {
+            session: 0,
+            session_end: 0,
+            has_share: false,
+            share: [0u8; 32],
+            name: 0,
+            name_end: 0,
+            alpn: false,
+            h2: false,
+            http1: false,
+            early: false,
+        }
+    }
+}
+
+fn byte(data: &[u8], at: &mut usize, end: usize) -> Option<usize> {
+    if *at >= end || end > data.len() {
+        return None;
+    }
+    let value = data[*at] as usize;
+    *at += 1;
+    Some(value)
+}
+
+fn pair(data: &[u8], at: &mut usize, end: usize) -> Option<usize> {
+    if end > data.len() || *at > end || end - *at < 2 {
+        return None;
+    }
+    let value = (data[*at] as usize) << 8 | data[*at + 1] as usize;
+    *at += 2;
+    Some(value)
+}
+
+/// Steps over `length` bytes and returns where they end.
+fn skip(at: &mut usize, end: usize, length: usize) -> Option<usize> {
+    if *at > end || end - *at < length {
+        return None;
+    }
+    *at += length;
+    Some(*at)
+}
+
+/// Whether a list of 16-bit values, which fills `data[at..end]`, has
+/// `wanted`. None if the list is empty or has an odd length.
+fn listed(data: &[u8], at: usize, end: usize, wanted: usize) -> Option<bool> {
+    if end > data.len() || at >= end || (end - at) % 2 != 0 {
+        return None;
+    }
+    let mut found = false;
+    let mut i = at;
+    while i < end {
+        if (data[i] as usize) << 8 | data[i + 1] as usize == wanted {
+            found = true;
+        }
+        i += 2;
+    }
+    Some(found)
+}
+
+fn host(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    for &b in name {
+        let fine = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'.' || b == b'-' || b == b'_';
+        if !fine {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads the body of one extension, `data[at..end]`. Zero, or an alert.
+fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello, found: &mut Found) -> u8 {
+    let mut at = at;
+    match kind {
+        // server_name (RFC 6066 section 3).
+        0 => {
+            let length = match pair(data, &mut at, end) {
+                Some(length) => length,
+                None => return DECODE_ERROR,
+            };
+            if length != end - at || length == 0 {
+                return DECODE_ERROR;
+            }
+            let mut named = false;
+            while at < end {
+                let name_type = match byte(data, &mut at, end) {
+                    Some(value) => value,
+                    None => return DECODE_ERROR,
+                };
+                let length = match pair(data, &mut at, end) {
+                    Some(length) => length,
+                    None => return DECODE_ERROR,
+                };
+                let start = at;
+                let stop = match skip(&mut at, end, length) {
+                    Some(stop) => stop,
+                    None => return DECODE_ERROR,
+                };
+                if name_type == 0 {
+                    // One name of a type at most.
+                    if named || !host(&data[start..stop]) {
+                        return ILLEGAL_PARAMETER;
+                    }
+                    named = true;
+                    hello.name = start;
+                    hello.name_end = stop;
+                }
+            }
+        }
+        // supported_groups.
+        10 => {
+            let length = match pair(data, &mut at, end) {
+                Some(length) => length,
+                None => return DECODE_ERROR,
+            };
+            if length != end - at {
+                return DECODE_ERROR;
+            }
+            match listed(data, at, end, X25519) {
+                Some(has) => found.group = has,
+                None => return DECODE_ERROR,
+            }
+            found.groups = true;
+        }
+        // signature_algorithms.
+        13 => {
+            let length = match pair(data, &mut at, end) {
+                Some(length) => length,
+                None => return DECODE_ERROR,
+            };
+            if length != end - at {
+                return DECODE_ERROR;
+            }
+            match listed(data, at, end, SCHEME) {
+                Some(has) => found.scheme = has,
+                None => return DECODE_ERROR,
+            }
+            found.schemes = true;
+        }
+        // application_layer_protocol_negotiation (RFC 7301).
+        16 => {
+            let length = match pair(data, &mut at, end) {
+                Some(length) => length,
+                None => return DECODE_ERROR,
+            };
+            if length != end - at || length == 0 {
+                return DECODE_ERROR;
+            }
+            while at < end {
+                let length = match byte(data, &mut at, end) {
+                    Some(length) => length,
+                    None => return DECODE_ERROR,
+                };
+                let start = at;
+                let stop = match skip(&mut at, end, length) {
+                    Some(stop) => stop,
+                    None => return DECODE_ERROR,
+                };
+                if length == 0 {
+                    return DECODE_ERROR;
+                }
+                if &data[start..stop] == b"h2" {
+                    hello.h2 = true;
+                }
+                if &data[start..stop] == b"http/1.1" {
+                    hello.http1 = true;
+                }
+            }
+            hello.alpn = true;
+        }
+        // early_data, which is empty in a ClientHello.
+        42 => {
+            if at != end {
+                return DECODE_ERROR;
+            }
+            hello.early = true;
+        }
+        // supported_versions.
+        43 => {
+            let length = match byte(data, &mut at, end) {
+                Some(length) => length,
+                None => return DECODE_ERROR,
+            };
+            if length != end - at {
+                return DECODE_ERROR;
+            }
+            match listed(data, at, end, TLS13) {
+                Some(has) => found.version = has,
+                None => return DECODE_ERROR,
+            }
+        }
+        // key_share.
+        51 => {
+            let length = match pair(data, &mut at, end) {
+                Some(length) => length,
+                None => return DECODE_ERROR,
+            };
+            if length != end - at {
+                return DECODE_ERROR;
+            }
+            while at < end {
+                let group = match pair(data, &mut at, end) {
+                    Some(group) => group,
+                    None => return DECODE_ERROR,
+                };
+                let length = match pair(data, &mut at, end) {
+                    Some(length) => length,
+                    None => return DECODE_ERROR,
+                };
+                let start = at;
+                let stop = match skip(&mut at, end, length) {
+                    Some(stop) => stop,
+                    None => return DECODE_ERROR,
+                };
+                if group == X25519 {
+                    // One share for a group, and of the group's size.
+                    if hello.has_share || length != 32 {
+                        return ILLEGAL_PARAMETER;
+                    }
+                    hello.share.copy_from_slice(&data[start..stop]);
+                    hello.has_share = true;
+                }
+            }
+            found.shares = true;
+        }
+        _ => {}
+    }
+    0
+}
+
+struct Found {
+    version: bool,
+    groups: bool,
+    group: bool,
+    schemes: bool,
+    scheme: bool,
+    shares: bool,
+}
+
+/// Reads a whole ClientHello message, its four bytes of header included.
+/// Returns zero and fills `hello`, or returns the alert that refuses it.
+pub fn parse(message: &[u8], hello: &mut Hello) -> u8 {
+    *hello = Hello::new();
+    let end = message.len();
+    if end < 4 || message[0] != 1 {
+        return DECODE_ERROR;
+    }
+    if (message[1] as usize) << 16 | (message[2] as usize) << 8 | message[3] as usize != end - 4 {
+        return DECODE_ERROR;
+    }
+    let mut at = 4;
+    // legacy_version and random.
+    if skip(&mut at, end, 2 + 32).is_none() {
+        return DECODE_ERROR;
+    }
+    let length = match byte(message, &mut at, end) {
+        Some(length) => length,
+        None => return DECODE_ERROR,
+    };
+    if length > 32 {
+        return DECODE_ERROR;
+    }
+    hello.session = at;
+    hello.session_end = match skip(&mut at, end, length) {
+        Some(stop) => stop,
+        None => return DECODE_ERROR,
+    };
+    let length = match pair(message, &mut at, end) {
+        Some(length) => length,
+        None => return DECODE_ERROR,
+    };
+    let suites = at;
+    let suites_end = match skip(&mut at, end, length) {
+        Some(stop) => stop,
+        None => return DECODE_ERROR,
+    };
+    let suite = match listed(message, suites, suites_end, SUITE) {
+        Some(has) => has,
+        None => return DECODE_ERROR,
+    };
+    let length = match byte(message, &mut at, end) {
+        Some(length) => length,
+        None => return DECODE_ERROR,
+    };
+    let methods = at;
+    if length == 0 || skip(&mut at, end, length).is_none() {
+        return DECODE_ERROR;
+    }
+    let uncompressed = length == 1 && message[methods] == 0;
+    let mut found = Found { version: false, groups: false, group: false, schemes: false, scheme: false, shares: false };
+    // A hello with no extensions is from before TLS 1.3.
+    if at < end {
+        let length = match pair(message, &mut at, end) {
+            Some(length) => length,
+            None => return DECODE_ERROR,
+        };
+        if length != end - at {
+            return DECODE_ERROR;
+        }
+        let mut seen = [0usize; EXTENSIONS];
+        let mut count = 0;
+        let mut last = 0;
+        while at < end {
+            let kind = match pair(message, &mut at, end) {
+                Some(kind) => kind,
+                None => return DECODE_ERROR,
+            };
+            let length = match pair(message, &mut at, end) {
+                Some(length) => length,
+                None => return DECODE_ERROR,
+            };
+            let start = at;
+            let stop = match skip(&mut at, end, length) {
+                Some(stop) => stop,
+                None => return DECODE_ERROR,
+            };
+            if count == EXTENSIONS {
+                return HANDSHAKE_FAILURE;
+            }
+            let mut i = 0;
+            while i < count {
+                if seen[i] == kind {
+                    return ILLEGAL_PARAMETER;
+                }
+                i += 1;
+            }
+            seen[count] = kind;
+            count += 1;
+            last = kind;
+            let alert = extension(message, kind, start, stop, hello, &mut found);
+            if alert != 0 {
+                return alert;
+            }
+        }
+        // pre_shared_key must come last (RFC 8446 section 4.2.11).
+        let mut i = 0;
+        while i < count {
+            if seen[i] == 41 && last != 41 {
+                return ILLEGAL_PARAMETER;
+            }
+            i += 1;
+        }
+    }
+    if !found.version {
+        return PROTOCOL_VERSION;
+    }
+    if !uncompressed {
+        return ILLEGAL_PARAMETER;
+    }
+    if !found.schemes || !found.groups || !found.shares {
+        return MISSING_EXTENSION;
+    }
+    if !suite || !found.scheme || !found.group {
+        return HANDSHAKE_FAILURE;
+    }
+    0
+}

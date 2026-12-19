@@ -1,0 +1,171 @@
+//! The record layer of TLS 1.3 (RFC 8446 section 5) with ChaCha20-Poly1305.
+#![dialect(Rust)]
+
+use crate::aead;
+use crate::hmac;
+
+pub const CHANGE: u8 = 20;
+pub const ALERT: u8 = 21;
+pub const HANDSHAKE: u8 = 22;
+pub const DATA: u8 = 23;
+
+/// The most plaintext a record may carry, and what protection adds to a
+/// record: its header, the byte that says what it holds, and the tag.
+pub const LARGEST: usize = 16384;
+pub const HEADER: usize = 5;
+pub const OVERHEAD: usize = HEADER + 1 + aead::TAG;
+/// The longest protected record body a peer may send.
+pub const LONGEST: usize = LARGEST + 256;
+
+// Alerts (RFC 8446 section 6).
+pub const CLOSE_NOTIFY: u8 = 0;
+pub const UNEXPECTED_MESSAGE: u8 = 10;
+pub const BAD_RECORD_MAC: u8 = 20;
+pub const RECORD_OVERFLOW: u8 = 22;
+pub const HANDSHAKE_FAILURE: u8 = 40;
+pub const ILLEGAL_PARAMETER: u8 = 47;
+pub const DECODE_ERROR: u8 = 50;
+pub const DECRYPT_ERROR: u8 = 51;
+pub const PROTOCOL_VERSION: u8 = 70;
+pub const INTERNAL_ERROR: u8 = 80;
+pub const USER_CANCELED: u8 = 90;
+pub const MISSING_EXTENSION: u8 = 109;
+pub const NO_APPLICATION_PROTOCOL: u8 = 120;
+
+/// Room left in a buffer that must not grow.
+pub fn room(out: &Vec<u8>) -> usize {
+    out.capacity() - out.len()
+}
+
+/// Appends an unprotected record. False, with nothing written, if it does
+/// not fit.
+pub fn plain(kind: u8, body: &[u8], out: &mut Vec<u8>) -> bool {
+    if body.len() > LARGEST || room(out) < HEADER + body.len() {
+        return false;
+    }
+    out.extend_from_slice(&[kind, 3, 3, (body.len() >> 8) as u8, body.len() as u8]);
+    out.extend_from_slice(body);
+    true
+}
+
+/// The keys of one direction and how many records they have protected.
+pub struct Direction {
+    key: [u8; 32],
+    iv: [u8; 12],
+    sequence: u64,
+    pub on: bool,
+}
+
+/// What `open` found: an alert to fail with, or a kind and a length.
+pub struct Opened {
+    pub alert: u8,
+    pub kind: u8,
+    pub length: usize,
+}
+
+impl Direction {
+    pub fn off() -> Direction {
+        Direction { key: [0u8; 32], iv: [0u8; 12], sequence: 0, on: false }
+    }
+
+    pub fn clear(&mut self) {
+        self.key = [0u8; 32];
+        self.iv = [0u8; 12];
+        self.sequence = 0;
+        self.on = false;
+    }
+
+    /// Takes the key and the nonce base from a traffic secret.
+    pub fn set(&mut self, secret: &[u8; 32]) {
+        let _ = hmac::expand_label(secret, b"key", b"", &mut self.key);
+        let _ = hmac::expand_label(secret, b"iv", b"", &mut self.iv);
+        self.sequence = 0;
+        self.on = true;
+    }
+
+    fn nonce(&self) -> [u8; 12] {
+        let mut nonce = self.iv;
+        let mut i = 0;
+        while i < 8 {
+            nonce[11 - i] ^= (self.sequence >> (8 * i as u32)) as u8;
+            i += 1;
+        }
+        nonce
+    }
+
+    /// Starts a protected record in `out`. The plaintext is appended after
+    /// this, and `finish` then protects it where it is. The caller has
+    /// checked that the plaintext and `OVERHEAD` fit.
+    pub fn begin(&self, out: &mut Vec<u8>) -> usize {
+        let start = out.len();
+        out.extend_from_slice(&[DATA, 3, 3, 0, 0]);
+        start
+    }
+
+    /// Protects what was appended since `begin` returned `start`, as a
+    /// record that holds `kind`. False if this cannot be done, and then
+    /// `out` is as it was before `begin`.
+    pub fn finish(&mut self, kind: u8, out: &mut Vec<u8>, start: usize) -> bool {
+        if !self.on || self.sequence == u64::MAX || start + HEADER > out.len() {
+            out.truncate(start);
+            return false;
+        }
+        let length = out.len() - start - HEADER;
+        if length > LARGEST || room(out) < 1 + aead::TAG {
+            out.truncate(start);
+            return false;
+        }
+        out.push(kind);
+        let sealed = length + 1 + aead::TAG;
+        let header = [DATA, 3, 3, (sealed >> 8) as u8, sealed as u8];
+        out[start..start + HEADER].copy_from_slice(&header);
+        let nonce = self.nonce();
+        let tag = aead::seal(&self.key, &nonce, &header, &mut out[start + HEADER..]);
+        out.extend_from_slice(&tag);
+        self.sequence += 1;
+        true
+    }
+
+    /// Appends one protected record holding `body`.
+    pub fn seal(&mut self, kind: u8, body: &[u8], out: &mut Vec<u8>) -> bool {
+        if body.len() > LARGEST || room(out) < body.len() + OVERHEAD {
+            return false;
+        }
+        let start = self.begin(out);
+        out.extend_from_slice(body);
+        self.finish(kind, out, start)
+    }
+
+    /// Opens a whole protected record, header included, where it is. The
+    /// plaintext is then `record[HEADER..HEADER + length]`. On a wrong tag
+    /// nothing is decrypted and the count of records does not move.
+    pub fn open(&mut self, record: &mut [u8]) -> Opened {
+        let failed = Opened { alert: BAD_RECORD_MAC, kind: 0, length: 0 };
+        if !self.on || self.sequence == u64::MAX || record.len() < HEADER + 1 + aead::TAG {
+            return failed;
+        }
+        let end = record.len() - aead::TAG;
+        let mut header = [0u8; HEADER];
+        header.copy_from_slice(&record[..HEADER]);
+        let mut tag = [0u8; aead::TAG];
+        tag.copy_from_slice(&record[end..]);
+        let nonce = self.nonce();
+        if !aead::open(&self.key, &nonce, &header, &mut record[HEADER..end], &tag) {
+            return failed;
+        }
+        self.sequence += 1;
+        // The kind is the last byte that is not padding.
+        let mut last = end;
+        while last > HEADER && record[last - 1] == 0 {
+            last -= 1;
+        }
+        if last == HEADER {
+            return Opened { alert: UNEXPECTED_MESSAGE, kind: 0, length: 0 };
+        }
+        let length = last - 1 - HEADER;
+        if length > LARGEST {
+            return Opened { alert: RECORD_OVERFLOW, kind: 0, length: 0 };
+        }
+        Opened { alert: 0, kind: record[last - 1], length }
+    }
+}

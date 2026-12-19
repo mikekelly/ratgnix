@@ -227,3 +227,331 @@ def der_signature(data):
     if s is None or at != len(data):
         return None
     return r, s
+
+
+# A TLS 1.3 client that does what a test tells it, right or wrong.
+
+CHANGE, ALERT, HANDSHAKE, DATA = 20, 21, 22, 23
+RETRY = hashlib.sha256(b"HelloRetryRequest").digest()
+USUAL = object()
+
+
+class Alerted(Exception):
+    """The server sent an alert."""
+
+    def __init__(self, level, code):
+        super().__init__("alert %d at level %d" % (code, level))
+        self.level, self.code = level, code
+
+
+class Ended(Exception):
+    """The server closed the connection without saying why."""
+
+
+def u8(body):
+    return bytes([len(body)]) + body
+
+
+def u16(body):
+    return struct.pack(">H", len(body)) + body
+
+
+def u24(body):
+    return struct.pack(">I", len(body))[1:] + body
+
+
+def extension(kind, body):
+    return struct.pack(">H", kind) + u16(body)
+
+
+def shorts(values):
+    return b"".join(struct.pack(">H", value) for value in values)
+
+
+def extensions(name=b"example.test", versions=(0x0304,), groups=(0x1d,), shares=(), schemes=(0x0403,), alpn=(), early=False,
+               first=(), last=()):
+    """The extensions of an ordinary ClientHello as (kind, body) pairs,
+    with room for a test to put others before and after."""
+    found = list(first)
+    if name is not None:
+        found.append((0, u16(b"\x00" + u16(name))))
+    if versions is not None:
+        found.append((43, u8(shorts(versions))))
+    if groups is not None:
+        found.append((10, u16(shorts(groups))))
+    if schemes is not None:
+        found.append((13, u16(shorts(schemes))))
+    if shares is not None:
+        found.append((51, u16(b"".join(struct.pack(">H", group) + u16(key) for group, key in shares))))
+    if alpn:
+        found.append((16, u16(b"".join(u8(protocol) for protocol in alpn))))
+    if early:
+        found.append((42, b""))
+    return found + list(last)
+
+
+def client_hello(found, random=bytes(32), session=b"", suites=(0x1303,), compression=b"\x00", version=0x0303, kind=1):
+    body = struct.pack(">H", version) + random + u8(session) + u16(shorts(suites)) + u8(compression)
+    if found is not None:
+        body += u16(b"".join(extension(kind, data) for kind, data in found))
+    return bytes([kind]) + u24(body)
+
+
+def record(kind, body, version=0x0303):
+    return bytes([kind]) + struct.pack(">H", version) + u16(body)
+
+
+class Keys:
+    """One direction's record protection."""
+
+    def __init__(self, secret):
+        self.secret = secret
+        self.key = expand_label(secret, b"key", b"", 32)
+        self.iv = expand_label(secret, b"iv", b"", 12)
+        self.sequence = 0
+
+    def nonce(self):
+        return (int.from_bytes(self.iv, "big") ^ self.sequence).to_bytes(12, "big")
+
+    def seal(self, kind, body, pad=0):
+        inner = body + bytes([kind]) + bytes(pad)
+        header = b"\x17\x03\x03" + struct.pack(">H", len(inner) + 16)
+        sealed = seal(self.key, self.nonce(), header, inner)
+        self.sequence += 1
+        return header + sealed
+
+    def open(self, header, body):
+        inner = open_(self.key, self.nonce(), header, body)
+        if inner is None:
+            raise AssertionError("the server sent a record that does not open")
+        self.sequence += 1
+        inner = inner.rstrip(b"\x00")
+        return inner[-1], inner[:-1]
+
+    def next(self):
+        return Keys(expand_label(self.secret, b"traffic upd", b"", 32))
+
+
+class Client:
+    def __init__(self, sock, private=None, timeout=10):
+        self.sock = sock
+        self.sock.settimeout(timeout)
+        self.private = private or bytes(range(1, 33))
+        self.share = x25519(self.private, b"\x09" + bytes(31))
+        self.transcript = b""
+        self.pending = b""
+        self.read = self.write = None
+        self.messages = []
+        self.changes = 0
+
+    # Sending.
+
+    def send(self, data):
+        self.sock.sendall(data)
+
+    def send_hello(self, found=USUAL, pieces=None, **more):
+        """Sends a ClientHello, by default one this server accepts, and
+        returns the message. `pieces` cuts it into records of that size."""
+        if found is USUAL:
+            found = extensions(shares=((0x1d, self.share),))
+        message = client_hello(found, **more)
+        self.transcript += message
+        self.send_message(message, pieces)
+        return message
+
+    def send_message(self, message, pieces=None):
+        pieces = pieces or len(message)
+        self.send(b"".join(record(HANDSHAKE, message[at:at + pieces], 0x0301) for at in range(0, len(message), pieces)))
+
+    def send_sealed(self, kind, body, pad=0):
+        self.send(self.write.seal(kind, body, pad))
+
+    def send_finished(self, change=True, verify=None, pieces=None):
+        if change:
+            self.send(record(CHANGE, b"\x01"))
+        if verify is None:
+            verify = self.finished(self.client_secret)
+        message = b"\x14" + u24(verify)
+        pieces = pieces or len(message)
+        for at in range(0, len(message), pieces):
+            self.send_sealed(HANDSHAKE, message[at:at + pieces])
+        self.write = Keys(self.client_application)
+
+    # Receiving.
+
+    def exactly(self, count):
+        data = b""
+        while len(data) < count:
+            more = self.sock.recv(count - len(data))
+            if not more:
+                raise Ended()
+            data += more
+        return data
+
+    def read_record(self):
+        """The next record's kind and contents, opened if keys are on. An
+        alert is raised, not returned."""
+        while True:
+            header = self.exactly(5)
+            body = self.exactly(struct.unpack(">H", header[3:])[0])
+            kind = header[0]
+            if kind == DATA and self.read is not None:
+                kind, body = self.read.open(header, body)
+            elif kind == CHANGE:
+                assert body == b"\x01", body
+                self.changes += 1
+                continue
+            if kind == ALERT:
+                raise Alerted(body[0], body[1])
+            return kind, body
+
+    def read_message(self):
+        """The next handshake message as (type, body), added to the
+        transcript."""
+        while len(self.pending) < 4 or len(self.pending) < 4 + int.from_bytes(self.pending[1:4], "big"):
+            kind, body = self.read_record()
+            assert kind == HANDSHAKE, kind
+            self.pending += body
+        end = 4 + int.from_bytes(self.pending[1:4], "big")
+        message, self.pending = self.pending[:end], self.pending[end:]
+        self.messages.append(message)
+        return message[0], message[4:], message
+
+    def expect_alert(self):
+        """The alert the server answers with, or None if it only closes."""
+        try:
+            while True:
+                self.read_record()
+        except Alerted as alert:
+            return alert.code
+        except (Ended, ConnectionError, TimeoutError, OSError):
+            return None
+
+    # The handshake.
+
+    def digest(self):
+        return hashlib.sha256(self.transcript).digest()
+
+    def finished(self, secret):
+        return hmac.new(expand_label(secret, b"finished", b"", 32), self.digest(), hashlib.sha256).digest()
+
+    def read_server_hello(self):
+        kind, body, message = self.read_message()
+        assert kind == 2 and body[:2] == b"\x03\x03", (kind, body[:2])
+        self.server_random = body[2:34]
+        length = body[34]
+        self.session_echo = body[35:35 + length]
+        at = 35 + length
+        assert body[at:at + 3] == b"\x13\x03\x00", body[at:at + 3]
+        self.server_extensions = self.parse_extensions(body[at + 3:])
+        if self.server_random == RETRY:
+            first = self.transcript
+            self.transcript = b"\xfe\x00\x00\x20" + hashlib.sha256(first).digest() + message
+            return False
+        self.transcript += message
+        assert self.server_extensions[43] == b"\x03\x04"
+        group, length = struct.unpack(">HH", self.server_extensions[51][:4])
+        assert (group, length) == (0x1d, 32)
+        shared = x25519(self.private, self.server_extensions[51][4:])
+        empty = hashlib.sha256(b"").digest()
+        early = hkdf_extract(bytes(32), bytes(32))
+        self.handshake_secret = hkdf_extract(expand_label(early, b"derived", empty, 32), shared)
+        self.client_secret = expand_label(self.handshake_secret, b"c hs traffic", self.digest(), 32)
+        self.server_secret = expand_label(self.handshake_secret, b"s hs traffic", self.digest(), 32)
+        self.read = Keys(self.server_secret)
+        self.write = Keys(self.client_secret)
+        return True
+
+    @staticmethod
+    def parse_extensions(data):
+        length = struct.unpack(">H", data[:2])[0]
+        assert length == len(data) - 2, (length, len(data))
+        found, at = {}, 2
+        while at < len(data):
+            kind, size = struct.unpack(">HH", data[at:at + 4])
+            assert kind not in found
+            found[kind] = data[at + 4:at + 4 + size]
+            at += 4 + size
+        assert at == len(data)
+        return found
+
+    def read_flight(self, public=None):
+        """Reads and checks the server's protected flight. `public` is the
+        point the certificate's key must be."""
+        kind, body, message = self.read_message()
+        assert kind == 8, kind
+        self.encrypted_extensions = self.parse_extensions(body)
+        self.transcript += message
+        kind, body, message = self.read_message()
+        assert kind == 11 and body[0] == 0, kind
+        assert int.from_bytes(body[1:4], "big") == len(body) - 4
+        self.certificates, at = [], 4
+        while at < len(body):
+            size = int.from_bytes(body[at:at + 3], "big")
+            self.certificates.append(body[at + 3:at + 3 + size])
+            at += 3 + size
+            assert body[at:at + 2] == b"\x00\x00"
+            at += 2
+        self.transcript += message
+        signed = b"\x20" * 64 + b"TLS 1.3, server CertificateVerify\x00" + self.digest()
+        kind, body, message = self.read_message()
+        assert kind == 15 and body[:2] == b"\x04\x03", (kind, body[:2])
+        assert struct.unpack(">H", body[2:4])[0] == len(body) - 4
+        pair = der_signature(body[4:])
+        assert pair is not None, body[4:].hex()
+        if public is not None:
+            assert ecdsa_verify(public, hashlib.sha256(signed).digest(), *pair), "the signature does not verify"
+        self.transcript += message
+        expected = self.finished(self.server_secret)
+        kind, body, message = self.read_message()
+        assert kind == 20 and body == expected, (kind, body.hex(), expected.hex())
+        self.transcript += message
+        assert self.pending == b""
+        master = hkdf_extract(expand_label(self.handshake_secret, b"derived", hashlib.sha256(b"").digest(), 32), bytes(32))
+        self.client_application = expand_label(master, b"c ap traffic", self.digest(), 32)
+        self.server_application = expand_label(master, b"s ap traffic", self.digest(), 32)
+        # What the server sends after its Finished is under these.
+        self.read = Keys(self.server_application)
+
+    def handshake(self, public=None, found=USUAL, **more):
+        self.send_hello(found, **more)
+        assert self.read_server_hello()
+        self.read_flight(public)
+        self.send_finished()
+        return self
+
+    # An open connection.
+
+    def write_data(self, data, pad=0):
+        self.send_sealed(DATA, data, pad)
+
+    def read_data(self, count):
+        """Exactly `count` bytes of application data. A KeyUpdate from the
+        server is followed on the way."""
+        data = b""
+        while len(data) < count:
+            kind, body = self.read_record()
+            if kind == HANDSHAKE:
+                assert body == b"\x18\x00\x00\x01\x00", body
+                self.read = self.read.next()
+                self.updated = True
+                continue
+            assert kind == DATA, kind
+            data += body
+        assert len(data) == count, (len(data), count)
+        return data
+
+    def update(self, request):
+        self.send_sealed(HANDSHAKE, b"\x18\x00\x00\x01" + bytes([request]))
+        self.write = self.write.next()
+
+    def close(self):
+        """Says goodbye and returns whether the server said it back."""
+        self.send_sealed(ALERT, b"\x01\x00")
+        try:
+            self.read_record()
+        except Alerted as alert:
+            return alert.code == 0
+        except (Ended, ConnectionError, TimeoutError, OSError):
+            return False
+        return False
