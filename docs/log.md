@@ -616,3 +616,45 @@ The second agent reviewed `main` at `8dc5b46` and listed fourteen faults as seri
 - **HTTP/3 re-benchmark:** `ubuntu-24.04`'s `curl 8.5.0` has no HTTP/3 support; Rattle's stdlib lacks `sendmmsg`, `recvmmsg`, and `quic_gso`, so buffered/GSO nginx remains faster on bulk HTTP/3 downloads.
 - **HTTP/1.1 W5 upload on CI:** packaged `nginx 1.24.0` failed with `open() "/var/lib/nginx/body/..." failed (13: Permission denied)` under the unprivileged runner.
 - **Other known limits:** pre-allocated startup pools hold higher RSS than nginx (43 vs 12 MiB on HTTP/1.1; 100–112 vs 18–59 MiB in prior HTTP/3 runs); buffered nginx leads TLS 1.3 downloads (1,056–1,406 vs 803 MiB/s); OpenSSL asm P-256 signing is faster (18.8 vs 47.5 µs); pre-ACK early HTTP/2 answers larger than `send_window` remain open; no constant-time/side-channel claim; preview Rattle compiler and machine model remain unaudited.
+
+## 2026-12-19 · Root crate `#[never_panics]`, ECDSA 5-bit signed table, and HTTP/1.1 W5 upload
+
+### What was proved and changed
+
+- **Root crate `src/` bounds/overflow guards and `#[never_panics]` (`5cd94b9`, CI run `50526388247`, green in 8m57s):**
+  - Added explicit bounds checks, overflow-safe arithmetic, and post-call re-checks across `src/main.rt`, `src/balance.rt`, `src/idle.rt`, `src/config.rt`, `src/worker.rt`, `src/worker/http2.rt`, `src/worker/http3.rt`, and `src/worker/secure.rt`, replaced derived `Transport` equality with `#[never_panics]` helpers, and replaced `.any`/`.position` closures in `config::parse`/`server` with plain loops.
+  - Under crate-level `#![never_panics]` (run `50525118980`), all local obligations in `src/` discharged; only 5 functions remained unproved due to 4 `@rattle//library/std` preconditions: `main` (`env::Args::next`, non-UTF-8 argv), `serve` (`thread::Builder::spawn`, `thread::JoinHandle::join`), and `balance::{Health::responded, Health::finish, pick}` (`sync::Mutex::lock`).
+  - Replaced crate-level `#![never_panics]` with explicit `#[never_panics]` annotations on all **224/282** root functions that do not transitively call those 4 stdlib APIs (`212` `#[never_panics]`, `12` `#[total]`: `config` 32/32, `idle` 7/7, `sys` 29/29, `worker/secure` 12/12, `balance` 6/9, `main` 5/7, `worker` 54/70, `worker/http2` 29/48, `worker/http3` 50/68). All 511 tests passed (`OK, skipped=7`), the verdict gate passed, and all 9 deliberate proof faults were rejected.
+- **`crates/tls` ECDSA/P-256 speedup (`4d8ef4c`):**
+  - Deferred RFC 6979's two "next candidate" HMAC-SHA256 calls in `crates/tls/src/ecdsa.rt` into a `retry()` helper called only when a candidate nonce is rejected.
+  - Switched `crates/tls/src/p256.rt`'s fixed base-point table from 4-bit unsigned (`WINDOWS = 64, EACH = 15`, 60 KiB) to branchless 5-bit signed (`WINDOWS = 52, EACH = 16`, 52 KiB), cutting `add_mixed` calls from 64 to 52 and table-scan entries from 960 to 832.
+- **Benchmark harness fix (`tools/bench.py`):**
+  - Created per-prefix `body/` directories and injected `client_body_temp_path` solely for nginx proxy configs (not `ratgnix`'s config), fixing `Permission denied` on `/var/lib/nginx/body/` for W5 upload.
+
+### Measured on `ubuntu-24.04` AVX2 (`nginx/1.24.0`, `OpenSSL 3.0.13`, disposable run `50527484549`)
+
+This runner was slower overall than run `50520636230` (baseline `chacha20` `2,751` vs `2,952 MiB/s`), so all comparisons below are same-runner head-to-head.
+
+- **ECDSA P-256 `ecdsa::sign` (identical 1,000-round signature verified):** `0b37fae` **56.2 µs/sign** → `4d8ef4c` **48.0 µs/sign** (−14.6%; OpenSSL 3.0.13 asm: `52,404.4 sign/s`).
+- **TLS 1.3 full handshakes (`tools/tlsbench.py`, 3 rounds, 128 MiB):** `0b37fae` `1,115 hs/s, 236 µs` → `4d8ef4c` **1,128 hs/s, 228 µs** proxy CPU/hs, vs `nginx` `1,090 / 297 µs` (same suite, −23.2% CPU) and `1,060 / 314 µs` (its suite, −27.4% CPU).
+- **TLS 1.3 128 MiB download:** `ratgnix` (`4d8ef4c`) **529 MiB/s, 1.92 s/GiB**, vs `nginx unbuffered, same suite` `307 MiB/s, 3.28 s/GiB` (−41.5% CPU) and `nginx unbuffered, its suite` `360 MiB/s, 2.88 s/GiB` (−33.3% CPU); buffered `nginx` is faster (`688 / 841 MiB/s`, `1.52 / 1.20 s/GiB`).
+- **TLS unit tests on `4d8ef4c`:** `Ran 121 tests in 55.120s — OK`.
+- **HTTP/1.1 (`tools/bench.py`, 3 rounds × 3 s, 0 failures):**
+
+| Workload | Through | Requests/s | p50 ms | p99 ms | Proxy CPU µs/req | RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| W1 keep-alive, 1 KiB | ratgnix (`4d8ef4c`) | 54,540 | 1.11 | 1.47 | 17.4 | 43 |
+| W1 keep-alive, 1 KiB | nginx / unbuffered | 54,362 / 56,001 | 1.11 / 1.09 | 1.78 / 1.67 | 18.4 / 17.8 | 12 |
+| W2 one req/conn, 1 KiB | ratgnix (`4d8ef4c`) | 22,371 | 2.80 | 3.96 | 43.8 | 43 |
+| W2 one req/conn, 1 KiB | nginx / unbuffered | 16,481 / 16,464 | 3.96 / 3.96 | 4.29 / 4.28 | 47.7 / 49.6 | 12 |
+| W5 download, 1 MiB | ratgnix (`4d8ef4c`) | 1,642 | 38.84 | 53.34 | 607.8 | 43 |
+| W5 download, 1 MiB | nginx / unbuffered | 749 / 413 | 85.55 / 154.83 | 133.37 / 171.25 | 1,330.1 / 2,421.9 | 12 |
+| W5 upload, 1 MiB | ratgnix (`4d8ef4c`) | 1,303 | 46.94 | 66.42 | 649.2 | 43 |
+| W5 upload, 1 MiB | nginx / unbuffered | 490 / 802 | 122.17 / 63.92 | 245.71 / 157.25 | 2,015.8 / 1,238.2 | 12 |
+
+### Remaining open gaps
+
+- **58 root `src/` functions not marked `#[never_panics]`:** `main`, `serve`, `balance::{responded,finish,pick}`, and their 53 transitive callers in `worker`/`http2`/`http3` depend on opaque `@rattle//library/std` preconditions for `env::Args::next`, `thread::Builder::spawn`, `thread::JoinHandle::join`, and `sync::Mutex::lock`.
+- **Full specification proofs (`P3–P15`):** counting-allocator proof (`P3`), AnTT protocol/crypto functional specs beyond existing contracts (`P4–P14`), and timeout liveness (`P15`) remain open.
+- **HTTP/3 re-benchmark & batching:** `ubuntu-24.04`'s `curl 8.5.0` has no HTTP/3 support; Rattle's stdlib lacks `sendmmsg`, `recvmmsg`, and `quic_gso`.
+- **Other known limits:** pre-allocated startup pools hold higher RSS than nginx (43 vs 12 MiB on HTTP/1.1; 100–112 vs 18–59 MiB in prior HTTP/3 runs); buffered nginx leads TLS 1.3 downloads due to OpenSSL asm + buffering; OpenSSL asm P-256 signing remains faster than pure-Rattle P-256; pre-ACK early HTTP/2 answers larger than `send_window` remain open; no constant-time/side-channel claim; preview Rattle compiler and machine model remain unaudited.
