@@ -1,7 +1,6 @@
 //! ratgnix: a minimal nginx-like HTTP reverse proxy. See docs/design.md.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
-#![never_panics]
 
 mod balance;
 mod config;

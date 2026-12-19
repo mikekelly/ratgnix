@@ -46,7 +46,7 @@ jobs:
         shell: bash
         run: |
           if [ -f "$RUNNER_TEMP/proof.log" ]; then
-            grep -E "^(ERROR:|error:|found [0-9]+|   -->|    goal |INFO: Build|INFO: Elapsed)" "$RUNNER_TEMP/proof.log" | head -n 500
+            grep -E "^(ERROR:|error:|found [0-9]+|   -->|    goal |INFO: Build|INFO: Elapsed)" "$RUNNER_TEMP/proof.log" | head -n 500 || true
             grep -c "^    goal " "$RUNNER_TEMP/proof.log" || true
           fi
       - name: Match each executable to its Rattle verdict

@@ -563,3 +563,56 @@ The second agent reviewed `main` at `8dc5b46` and listed fourteen faults as seri
   - A certificate chain of more than about 2.6 KiB waits for the client's next packet, since a server may send three times what it has received before it knows the address. Clients send again.
   - Bytes of datagrams that do not open still count towards that limit. RFC 9000, section 8.1, says they must.
   - A client that leaves a stream number out and never uses it stops being heard 256 streams later, where RFC 9000 has the lower streams count as opened. No client tried here does that.
+
+## 2026-12-19 · All five protocol crates proved `#![never_panics]`, parity fixes, and CI benchmarks
+
+### What was proved and fixed
+
+- **All five library crates prove `#![never_panics]`** (`crates/http`, `crates/h2`, `crates/h3`, `crates/tls`, `crates/quic`), verified with Bazel, the verdict gate, the full test suite, and `tools/check_proof_faults.py` (run `50518723375` passed on `ee04e80` in 9m36s).
+  - Proof support files added in `crates/h2/proofs/Invariants.antt`, `crates/h3/proofs/Lib.antt`, `crates/h3/proofs/Invariants.antt`, and `crates/quic/proofs/Lib.antt`, along with explicit bounds/overflow guards across `h2`, `h3`, `tls`, and `quic`.
+- **Correctness, security, and parity fixes:**
+  - Per-vhost TLS `http2 on/off`; `return 301/302/303/307/308 URL` emits a validated `Location` header (checked against H2's `HEAD_BLOCK`); `303`/`307`/`308` reason phrases; `204`/`205`/`304` omit `Content-Type` and deduplicate overridden `Content-Type`; `status >= 200` guards.
+  - `h2`: `frame::setting` overflow guard, `Table::insert` room guard, non-banking `noise` leaky bucket, closed-stream `RST_STREAM` counted under `h2_misuse`, locally refused streams excluded from `completed` reset credits.
+  - `h3`: `control::SETTINGS` limit `16 -> 64`, `Decoder::take` overflow/length checks, `frame::open` rejects `kind >= 64`, `qpack::put_status` rejects `101`/`> 599`, `request::scratch` `saturating_add`, `GOAWAY` emitted in `quic_opened` if `quic_stop` fired mid-handshake (and connection failed instead of silently dropping if `WORDS` overflows).
+  - `tls`: `hello` requires `pre_shared_key` (ext 41) when `early_data` (ext 42) is present; `flight` validates `ClientHello2` (`self.retried`, rejects `early_data`, checks transport/ALPN/session length); `identity` parses X.509 `SubjectPublicKeyInfo` instead of substring matching, validates trailing elements in SEC1/PKCS#8, rejects trailing non-whitespace in `chain()`, caps `CHAIN` at `16384 - FLIGHT - 8`; `server` adds alert-length checks and clears read/write keys on failure/end.
+  - `quic`: `conn` handles `idle == 0`, clamps `take()` and `streams_limit`, `stream::Recv::abandon` bounds, `ranges`/`packet`/`recovery`/`shake` guards.
+- **Performance changes kept:**
+  - P-256 specialized `FIELD.invert` (12 muls vs 159), `ORDER.invert` (`x32` + 4-bit fixed window), precomputed `B3`, complete mixed addition `add_mixed`, precomputed `Key::private_mont`, precomputed `DERIVED_EMPTY`, 64-byte stack fast path in `expand_label`.
+  - 8-way Poly1305 (`r^1..r^8`).
+  - `http3`: lazy `PACKETS = 512`, `WAKE_ROOM = 8192` ACK wakeup batching, accurate `conn.writable`, single `quic_wants` pass, branch-based `Sent::slot`, `stream::Send::peek` avoiding duplicate `next()` calls, 4-byte `last_stream` MRU cache in `h3_find`, O(1) idle exits in `quic_wait()` and `worker::sweep()`, direct `remote_text`, skipping duplicate `request::parse` on first `connect()`.
+- **Performance change reverted after measurement:**
+  - Stitched 512-byte `chacha20::wide` + `Poly1305` inside `aead::seal()` regressed `chacha20` (`2,976 -> 2,862 MiB/s`) and `seal` (`1,583 -> 1,565 MiB/s`) on `ubuntu-24.04` because 16 KiB already fits in L1D while 32 chunked `mac.update()` calls added overhead. Reverted while keeping 8-way Poly1305.
+
+### Measured on `ubuntu-24.04` AVX2 (`nginx 1.24.0`, `OpenSSL 3.0.13`, disposable runner)
+
+- **ECDSA P-256 `ecdsa::sign` (identical 1,000-round signature verified, run `50519953112`):** `453e408` **55.3 µs/sign** → `ee04e80` **47.5 µs/sign** (−14.1%; OpenSSL 3.0.13 asm: 18.8 µs/sign).
+- **TLS 1.3 full handshakes (`tools/tlsbench.py`, 3 rounds, 128 MiB, run `50519953112`):** `ratgnix` `453e408` `1,390 hs/s, 186 µs` → `ee04e80` **1,394 hs/s, 180 µs** proxy CPU/hs, vs `nginx` `1,344 hs/s, 237 µs` (same suite) / `1,322 hs/s, 242 µs` (its suite) (−24% to −26% CPU).
+- **TLS 1.3 128 MiB download (run `50519953112`):** `ratgnix` `803 MiB/s, 1.28 s/GiB` vs `nginx unbuffered, same suite` `519 MiB/s, 1.92 s/GiB` (−33% CPU) and `nginx unbuffered, its suite` `648 MiB/s, 1.52 s/GiB`; buffered `nginx` is faster (`1,056 / 1,406 MiB/s`, `0.96 / 0.72 s/GiB`).
+- **Crypto primitives, 16 KiB, unstitched `seal` + 8-way Poly1305 (run `50520636230`):**
+
+| Primitive | `453e408` MiB/s | `11c8a84` MiB/s |
+| --- | ---: | ---: |
+| `chacha20` | 2,941 | 2,952 |
+| `poly1305` | 3,471 | 3,693 (+6.4%) |
+| `seal` | 1,577 | 1,609 (+2.0%) |
+| `open` | 1,559 | 1,604 (+2.9%) |
+| `sha256` | 323 | 304 |
+
+- **HTTP/1.1 (`tools/bench.py`, 3 rounds × 3 s, run `50520636230`):**
+
+| Workload | Through | Requests/s | p50 ms | p99 ms | Proxy CPU µs/req | RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| W1 keep-alive, 1 KiB | ratgnix (`11c8a84`) | 110,047 | 0.57 | 0.75 | 9.1 | 43 |
+| W1 keep-alive, 1 KiB | nginx / unbuffered | 88,488 / 90,932 | 0.69 / 0.68 | 0.87 / 0.86 | 11.3 / 11.0 | 12 |
+| W2 one req/conn, 1 KiB | ratgnix (`11c8a84`) | 41,638 | 1.54 | 1.76 | 21.8 | 43 |
+| W2 one req/conn, 1 KiB | nginx / unbuffered | 41,564 / 42,607 | 1.57 / 1.52 | 1.75 / 1.74 | 21.7 / 21.4 | 12 |
+| W5 download, 1 MiB | ratgnix (`11c8a84`) | 2,402 | 26.11 | 38.49 | 416.9 | 43 |
+| W5 download, 1 MiB | nginx / unbuffered | 1,411 / 834 | 47.80 / 83.31 | 65.78 / 90.67 | 709.6 / 1,197.8 | 12 |
+
+### Open gaps
+
+- **Root crate `#![never_panics]` (`P2` on `main`):** enabling `#![never_panics]` on `src/main.rt` (run `50520604003`) surfaced unproved obligations across ~100+ functions in `main`, `config`, `balance`, `idle`, `worker`, `worker/http2`, `worker/http3`, and `worker/secure` (including `std::env::args().skip(1)` and unchecked `self.conns`/`self.sessions`/`self.quic.links` indexing). Reverted for now; `docs/properties.md` marks `P2` as partial.
+- **Full specification proofs (`P3–P15`):** counting-allocator proof (`P3`), AnTT protocol/crypto functional specs beyond existing contracts (`P4–P14`), and timeout liveness (`P15`) remain open.
+- **HTTP/3 re-benchmark:** `ubuntu-24.04`'s `curl 8.5.0` has no HTTP/3 support; Rattle's stdlib lacks `sendmmsg`, `recvmmsg`, and `quic_gso`, so buffered/GSO nginx remains faster on bulk HTTP/3 downloads.
+- **HTTP/1.1 W5 upload on CI:** packaged `nginx 1.24.0` failed with `open() "/var/lib/nginx/body/..." failed (13: Permission denied)` under the unprivileged runner.
+- **Other known limits:** pre-allocated startup pools hold higher RSS than nginx (43 vs 12 MiB on HTTP/1.1; 100–112 vs 18–59 MiB in prior HTTP/3 runs); buffered nginx leads TLS 1.3 downloads (1,056–1,406 vs 803 MiB/s); OpenSSL asm P-256 signing is faster (18.8 vs 47.5 µs); pre-ACK early HTTP/2 answers larger than `send_window` remain open; no constant-time/side-channel claim; preview Rattle compiler and machine model remain unaudited.
