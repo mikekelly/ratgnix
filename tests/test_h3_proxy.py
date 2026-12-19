@@ -593,6 +593,45 @@ class Errors(Live):
         self.assertEqual(client.response(client.get(b"/echo")).status, 502)
         self.usable(client)
 
+    def test_a_backend_that_fails_after_the_client_was_told_to_go_on(self):
+        self.start()
+        connection, client = self.connect()
+        for path in (b"/drop", b"/garbage"):
+            stream = client.request(fields(b"POST", path, [(b"expect", b"100-continue"), (b"content-length", b"4")]), fin=False)
+            connection.until(lambda: client.read(stream).sections)
+            self.assertEqual(client.read(stream).sections, [[(b":status", b"100")]])
+            client.send(stream, frame(DATA, b"body"), fin=True)
+            # What has gone stays as it went, and the error follows it.
+            found = client.response(stream)
+            self.assertEqual((len(found.sections), found.status), (2, 502), path)
+        self.assertEqual(connection.resets, {})
+        self.usable(client)
+
+    def test_a_client_that_gives_up_too_much(self):
+        self.start()
+        connection, client = self.connect()
+
+        def give_up():
+            # Less than it said it would send, so that it is not answered.
+            stream = client.request(fields(b"POST", b"/echo", [(b"content-length", b"10")]), fin=False)
+            client.send(stream, frame(DATA, b"abc"))
+            client.reset(stream)
+            return stream
+
+        # A hundred streams may be given up, and two more for each
+        # exchange that is completed.
+        for _ in range(100):
+            self.assertEqual(self.reset_of(connection, give_up()), REQUEST_CANCELLED)
+        self.usable(client)
+        for _ in range(2):
+            self.assertEqual(self.reset_of(connection, give_up()), REQUEST_CANCELLED)
+        self.usable(client)
+        for _ in range(2):
+            self.assertEqual(self.reset_of(connection, give_up()), REQUEST_CANCELLED)
+        # A malformed request counts as one given up.
+        client.request(fields() + [(b"connection", b"close")])
+        self.assertEqual(self.failed(connection), EXCESSIVE_LOAD)
+
     def test_a_backend_that_answers_early(self):
         self.start()
         connection, client = self.connect()
@@ -607,7 +646,8 @@ class Errors(Live):
         self.start()
         connection, client = self.connect(own={"MAX_STREAM_DATA_LOCAL": 1 << 24})
         # Before it is all there: the stream is given up the other way too.
-        stream = client.post(b"/echo", b"abc", fin=False)
+        stream = client.request(fields(b"POST", b"/echo", [(b"content-length", b"10")]), fin=False)
+        client.send(stream, frame(DATA, b"abc"))
         client.reset(stream)
         self.assertEqual(self.reset_of(connection, stream), REQUEST_CANCELLED)
         # A response that the client wants no more of, and ones that have
@@ -704,6 +744,25 @@ class Windows(Live):
         self.assertEqual(sorted(limits), limits)
         self.assertLessEqual(max(limits), client.sent[stream] + WINDOW)
         self.assertLess(len(limits), 60)
+
+    def test_content_of_no_known_length_waits_too(self):
+        self.start(server="send_timeout 2s;")
+        for path in (b"/chunked/200000/999", b"/close/200000"):
+            connection, client = self.connect(own={"MAX_STREAM_DATA_LOCAL": 20000})
+            stream = client.get(path)
+            self.quiet(connection, 0.5)
+            self.assertEqual(len(connection.streams[stream]), 20000, path)
+            self.usable(client)
+            connection.send(ONE, max_stream_data(stream, 1 << 20))
+            found = client.response(stream)
+            self.assertEqual((found.status, found.content), (200, pattern(200000)), path)
+            self.assertEqual(connection.resets, {})
+            # And one whose client never makes room is given up alone.
+            stalled = client.get(path)
+            self.assertEqual(self.reset_of(connection, stalled), INTERNAL_ERROR)
+            self.assertEqual(len(connection.streams[stalled]), 20000, path)
+            self.usable(client)
+            connection.close()
 
     def test_a_stalled_stream_times_out_alone(self):
         self.start(server="send_timeout 500ms;")
@@ -847,10 +906,39 @@ class Timers(Live):
         self.usable(client)
         connection.auto_ack = False
         time.sleep(1.5)
+        # A client that said nothing for that long knows without a word.
         stream = client.get(b"/hello")
         self.quiet(connection, 0.5)
         self.assertNotIn(stream, connection.streams)
         self.assertEqual(connection.closed, None)
+
+    def test_a_connection_with_no_request_is_closed(self):
+        self.start(server="keepalive_timeout 1s;")
+        # Whatever else the client says in that time. It is requests that
+        # keep a connection, as for HTTP/2.
+        connection, client = self.connect()
+        self.usable(client)
+        started = time.monotonic()
+        with self.assertRaises(Closed) as found:
+            while time.monotonic() - started < 3:
+                connection.send(ONE, quiclib.PING)
+                self.quiet(connection, 0.1)
+        self.assertEqual((found.exception.application, found.exception.error), (True, NO_ERROR))
+        self.assertGreater(time.monotonic() - started, 0.8)
+        # And one that never asked for anything.
+        connection, client = self.connect()
+        started = time.monotonic()
+        with self.assertRaises(Closed) as found:
+            while time.monotonic() - started < 3:
+                connection.send(ONE, quiclib.PING)
+                self.quiet(connection, 0.1)
+        self.assertEqual((found.exception.application, found.exception.error), (True, NO_ERROR))
+        self.assertGreater(time.monotonic() - started, 0.8)
+        # One that asks in time is kept, each time for as long again.
+        connection, client = self.connect()
+        for _ in range(6):
+            self.quiet(connection, 0.4)
+            self.usable(client)
 
     def test_a_deadline_far_off_is_kept_too(self):
         # Further off than the wheel of timers turns in one round.
@@ -866,6 +954,15 @@ class Timers(Live):
         self.quiet(gone, 0.3)
         self.assertNotIn(stream, gone.streams)
         self.usable(other)
+        # The one that pings is told when its time without a request is up.
+        started = time.monotonic()
+        with self.assertRaises(Closed) as found:
+            while time.monotonic() - started < 5:
+                kept.send(ONE, quiclib.PING)
+                self.quiet(kept, 0.2)
+        self.assertEqual((found.exception.application, found.exception.error), (True, NO_ERROR))
+        self.assertGreater(time.monotonic() - started, 2.5)
+        self.assertLess(time.monotonic() - started, 3.8)
 
     def test_requests_keep_a_connection(self):
         self.start(server="keepalive_timeout 1s;")

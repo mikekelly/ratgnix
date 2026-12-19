@@ -53,6 +53,9 @@ const HANDSHAKE_MS: u64 = 10_000;
 const TOKEN_MS: u64 = 5_000;
 /// How long a stream that was given up waits for its client to let go.
 const GONE_MS: u64 = 5_000;
+/// Streams that may end for a fault of the client's or at its word, before
+/// two more for each exchange that completes. As for HTTP/2.
+const FAULTS: u32 = 100;
 /// The buckets of the timer wheel, one for each millisecond. A time
 /// further off than the wheel reaches waits in one more list, which is
 /// looked through every `FAR_MS`.
@@ -152,6 +155,15 @@ pub struct Link {
     opened: u32,
     beyond: u64,
     closing: bool,
+    /// When a connection with no request in hand has had none for as long
+    /// as one may, whatever else its client says. `NEVER` while it has
+    /// one, and until its handshake is done.
+    quiet_at: u64,
+    idle: u64,
+    /// Streams that ended for a fault of the client's or at its word, and
+    /// exchanges that were completed.
+    faults: u32,
+    completed: u32,
 }
 
 impl Link {
@@ -184,6 +196,10 @@ impl Link {
             opened: 0,
             beyond: 0,
             closing: false,
+            quiet_at: NEVER,
+            idle: 0,
+            faults: 0,
+            completed: 0,
         })
     }
 
@@ -215,6 +231,10 @@ impl Link {
         self.opened = 0;
         self.beyond = 0;
         self.closing = false;
+        self.quiet_at = NEVER;
+        self.idle = 0;
+        self.faults = 0;
+        self.completed = 0;
     }
 }
 
@@ -612,6 +632,9 @@ impl Worker {
     fn quic_arm(&mut self, l: usize) {
         let shake = self.quic.links[l].shake as usize;
         let mut due = self.quic.links[l].conn.due(&self.quic.shakes[shake]);
+        if self.quic.links[l].quiet_at < due {
+            due = self.quic.links[l].quiet_at;
+        }
         if due <= self.now {
             // The time is told in whole milliseconds, and never twice.
             due = self.now.saturating_add(1);
@@ -957,6 +980,7 @@ impl Worker {
             link.conn.retry.copy_from_slice(&datagram[from..to]);
         }
         link.begin(p, shake, peer, &datagram[from..to]);
+        link.idle = idle;
         self.quic_list(l);
 
         let generation = self.conns[p].generation;
@@ -1044,6 +1068,7 @@ impl Worker {
         }
         let link = &mut self.quic.links[l];
         link.shake = 0;
+        link.quiet_at = self.now.saturating_add(link.idle);
         if link.conn.peer_one_ways > 0 {
             link.words[..SETTINGS.len()].copy_from_slice(&SETTINGS);
             link.words_len = SETTINGS.len();
@@ -1163,6 +1188,7 @@ impl Worker {
                     if self.quic.flows[s].reset_error == 0 {
                         self.quic.flows[s].reset_error = h3::frame::REQUEST_CANCELLED;
                     }
+                    self.h3_misuse(s);
                     self.release_backend(shared, s, false);
                     self.close(s);
                 }
@@ -1175,6 +1201,7 @@ impl Worker {
                     if self.conns[s].state == GONE {
                         flow.reset_owed = true;
                     } else {
+                        self.h3_misuse(s);
                         self.release_backend(shared, s, false);
                         self.close(s);
                     }
@@ -1354,6 +1381,7 @@ impl Worker {
         self.quic.flows[s] = Flow::new(id, link.conn.peer_stream);
         link.conn.open(id);
         link.streams += 1;
+        link.quiet_at = NEVER;
         link.opened = link.opened.saturating_add(1);
         if id >= link.beyond {
             link.beyond = id + 4;
@@ -1528,12 +1556,27 @@ impl Worker {
         }
     }
 
+    /// Counts one more stream that ended for a fault of the client's or at
+    /// its word. A client that does little else loses its connection: each
+    /// such stream may have cost a backend a request.
+    fn h3_misuse(&mut self, s: usize) {
+        if let Some(p) = self.quic_parent(s) {
+            let l = self.conns[p].session as usize;
+            let link = &mut self.quic.links[l];
+            link.faults = link.faults.saturating_add(1);
+            if link.faults > FAULTS.saturating_add(link.completed.saturating_mul(2)) {
+                link.conn.fail(h3::frame::EXCESSIVE_LOAD, true);
+            }
+        }
+    }
+
     /// Gives a stream up both ways, for what the request was.
     fn h3_reject(&mut self, shared: &Shared, s: usize, error: u64) {
         if self.conns[s].kind != STREAM || self.conns[s].state == GONE {
             return;
         }
         self.quic.flows[s].reset_error = error;
+        self.h3_misuse(s);
         self.release_backend(shared, s, false);
         self.close(s);
     }
@@ -1939,6 +1982,10 @@ impl Worker {
             return true;
         }
         let whole = flow.send.done();
+        if whole && state != GONE {
+            let link = &mut self.quic.links[l];
+            link.completed = link.completed.saturating_add(1);
+        }
         if !whole && !flow.reset_sent && !flow.reset_owed {
             // The response is not all there, and will not be.
             flow.reset_owed = true;
@@ -1986,6 +2033,9 @@ impl Worker {
             }
         }
         link.streams = link.streams.saturating_sub(1);
+        if link.streams == 0 {
+            link.quiet_at = self.now.saturating_add(link.idle);
+        }
         self.conns[s].next = NONE;
         self.conns[s].prev = NONE;
     }
@@ -2004,6 +2054,11 @@ impl Worker {
             // While requests are in hand the client may have nothing to
             // say, and is asked for a word before it is given up.
             link.conn.busy = link.streams > 0;
+            if link.streams == 0 && link.quiet_at <= self.now {
+                // No request for as long as a connection may be kept
+                // without one, whatever else its client has said.
+                link.closing = true;
+            }
             if link.closing && link.streams == 0 && !link.conn.over() {
                 // Every request it was promised is answered.
                 link.conn.fail(h3::frame::NO_ERROR, true);

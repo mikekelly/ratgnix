@@ -201,10 +201,11 @@ Not done: the client's `SETTINGS_MAX_FIELD_SECTION_SIZE` is read and not yet kep
 - **Responses.** A stream's output buffer holds its response's frames until the client acknowledges them, so a stream has at most 32 KiB on its way at once. Content of a length known ahead goes in one `DATA` frame, and other content in a frame for each piece read from the backend.
 - **No room.** When a stream would need a slot that the worker has not got, or comes after `GOAWAY`, the packet that opened it is not acknowledged. The client sends it again, as it would if it had been lost, and nothing is refused that might have been served a moment later.
 - **A stream given up.** A request that is cancelled, malformed, late or failed has its stream reset, or is answered and asked to send no more, and its buffers and backend are let go at once. The slot is kept until the client has acknowledged that and ended its own side, so that the stream's place in the connection's limits is not given away twice. A client that holds on for 5 seconds loses the connection with `H3_EXCESSIVE_LOAD`.
-- **Timers.** Each connection has one time at which it next wants to be woken: for a lost packet, an acknowledgment owed, a `PING`, or its end. They are kept in a wheel of 1,024 one-millisecond buckets and a list of those further off, which is looked through four times a second.
+- **What a client cannot keep doing.** A connection is kept for `keepalive_timeout` without a request and no longer, whatever else its client sends: a `PING` keeps a path open, and only requests keep a slot. A hundred streams may end for a fault of the client's or at its word, and two more for each exchange that completes, as for HTTP/2. Past that the connection is closed with `H3_EXCESSIVE_LOAD`, since each such stream may have cost a backend a request.
+- **Timers.** Each connection has one time at which it next wants to be woken: for a lost packet, an acknowledgment owed, a `PING`, its end, or the end of its time without a request. They are kept in a wheel of 1,024 one-millisecond buckets and a list of those further off, which is looked through four times a second.
 - **Ending.** At `keepalive_requests`, and when the proxy is told to stop, the client gets `GOAWAY` with the first stream that will not be taken. The streams before it finish, and then the connection is closed with `H3_NO_ERROR`.
 
-Not done: a client's address may not change, there is no stateless reset for a client whose connection the server has forgotten, a full worker says nothing where `H3_REQUEST_REJECTED` would say more, `Alt-Svc` is not added unless the configuration adds it, and nothing but curl has been tried against it. On a path with a long round trip one stream is slow, since 32 KiB at most is on its way at once and an upload's window is 16 KiB.
+Not done: a client's address may not change, a `listen` on every address answers from whichever address the route back picks, which on a host with several may not be the one the client wrote to, there is no stateless reset for a client whose connection the server has forgotten, a full worker says nothing where `H3_REQUEST_REJECTED` would say more, `Alt-Svc` is not added unless the configuration adds it, and nothing but curl has been tried against it. On a path with a long round trip one stream is slow, since 32 KiB at most is on its way at once and an upload's window is 16 KiB.
 
 ## State and resource limits
 
@@ -247,6 +248,8 @@ All slots, relay buffer capacity, and the states of HTTP/2, TLS and QUIC connect
 | HTTP/3 response bytes sent and not acknowledged | 32 KiB for each stream | Stop reading the backend |
 | HTTP/3 requests per connection | `keepalive_requests` | `GOAWAY`. Open streams finish, then `CONNECTION_CLOSE` with `H3_NO_ERROR`. |
 | HTTP/3 stream given up that the client does not let go of | 5 s | `H3_EXCESSIVE_LOAD` on the connection |
+| HTTP/3 streams reset or malformed | 100, plus two for each exchange that completes | `H3_EXCESSIVE_LOAD` on the connection |
+| HTTP/3 connection with no request in hand | `keepalive_timeout`, whatever else the client sends | `CONNECTION_CLOSE` with `H3_NO_ERROR`. Nothing, to a client that was silent that long. |
 | Attempts per request | `proxy_next_upstream_tries` | `502` or `504` |
 | Timers | Every connection has a deadline in every state | Close |
 
