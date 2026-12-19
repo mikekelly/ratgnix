@@ -236,7 +236,7 @@ fn room(out: &mut Buf, size: usize) -> bool {
 }
 
 /// Whether a header list asks for a head alone.
-fn asks_head(list: &List) -> bool {
+pub fn asks_head(list: &List) -> bool {
     let mut i = 0;
     while i < list.count {
         if list.name(i) == b":method" {
@@ -620,6 +620,9 @@ impl Worker {
     /// windows and the space allow. Returns 1 if anything moved, 0 if not
     /// and -1 if the connection is gone.
     pub fn stream_flush(&mut self, c: usize) -> i8 {
+        if let Some(p) = self.quic_parent(c) {
+            return self.h3_flush(p, c);
+        }
         let p = match self.parent_of(c) {
             Some(p) => p,
             None => return -1,
@@ -756,6 +759,10 @@ impl Worker {
     /// again to a second backend earns nothing until it is past where the
     /// first try got to.
     pub fn stream_consumed(&mut self, c: usize) {
+        if let Some(p) = self.quic_parent(c) {
+            self.h3_consumed(p, c);
+            return;
+        }
         let conn = &mut self.conns[c];
         let total = conn.request_body.total;
         if total <= conn.credited {
@@ -770,6 +777,9 @@ impl Worker {
     /// Stages the head that tells a client to send the body it is holding
     /// back. Returns its length.
     pub fn stream_proceed(&mut self, c: usize) -> u64 {
+        if self.quic_parent(c).is_some() {
+            return self.h3_proceed(c);
+        }
         self.attach(c);
         let mut block = [0u8; 8];
         let size = {
@@ -795,6 +805,10 @@ impl Worker {
     /// Stages a response of the proxy's own for a stream: a head, and a
     /// body unless the status or the method has none.
     pub fn stream_local(&mut self, shared: &Shared, c: usize, status: u16, location: usize) {
+        if self.quic_parent(c).is_some() {
+            self.h3_local(shared, c, status, location);
+            return;
+        }
         self.attach(c);
         self.stream_unblock(c);
         let server = &shared.config.servers[self.conns[c].server as usize];

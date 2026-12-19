@@ -1,0 +1,2269 @@
+//! HTTP/3 on the worker's slots. A QUIC connection is a slot of kind `QUIC`
+//! that has no socket of its own: its datagrams come and go by the UDP
+//! socket of its listener, and it is found by the connection ID in each.
+//! Each request stream is a slot of kind `STREAM`, as for HTTP/2: its input
+//! buffer is given the request as an HTTP/1.1 head and then the content as
+//! it comes, so the exchange with a backend runs as it does for any client.
+//!
+//! What the exchange writes to a stream stays in the stream's output buffer
+//! until the client has acknowledged it, because that buffer is also what is
+//! sent again. So a stream has no more in flight than a buffer holds, and
+//! its slot lives until the client has all of the response or has been told
+//! that there is no more to come.
+//!
+//! A stream that the proxy gives up is kept, with no buffers, until the
+//! client has let go of it too: the connection counts every byte a client
+//! sends, and can only forget a stream when it knows where the stream ends.
+#![dialect(Rust)]
+
+use super::http2::asks_head;
+use super::secure::named;
+use super::{reserved, select_server, Buf, Conn, Shared, Worker, EXCHANGE, FLUSH, GONE, HEAD, NEVER, NONE, QUIC, STREAM};
+use crate::config::{Config, Transport, BUFFER};
+use crate::sys::{self, Address};
+use http::emit::{self, Set, Writer};
+use http::response::{self, Response};
+use quic::conn::{self, Event};
+use quic::frame;
+use quic::packet;
+use quic::recovery;
+use quic::shake::Handshake;
+use quic::stream::{Recv, Send};
+use quic::token;
+
+/// Streams a client may have open at once on one connection.
+const STREAMS: u64 = 128;
+/// What a client may send on a request stream before the proxy has done
+/// with it: half a buffer, so that the largest head and a full window fit
+/// in one, as for HTTP/2.
+const WINDOW: u64 = 16384;
+/// The longest field section that is read, which is what the settings
+/// say. It is as long as a stream's window, and is waited for whole.
+const SECTION: usize = 16384;
+/// What a client may send on each of its three streams of one way before
+/// it is read, which is at once.
+const ONE_WAY_WINDOW: u64 = 1024;
+/// What a client may send on all its streams together. The streams' own
+/// windows are what holds it back.
+const CONNECTION_WINDOW: u64 = STREAMS * WINDOW;
+/// Packets sent and not yet heard of, for each connection.
+const PACKETS: usize = 256;
+const HANDSHAKE_MS: u64 = 10_000;
+/// How long the token of a Retry is good for.
+const TOKEN_MS: u64 = 5_000;
+/// How long a stream that was given up waits for its client to let go.
+const GONE_MS: u64 = 5_000;
+/// The buckets of the timer wheel, one for each millisecond. A time
+/// further off than the wheel reaches waits in one more list, which is
+/// looked through every `FAR_MS`.
+const WHEEL: usize = 1024;
+const FAR: usize = WHEEL;
+const FAR_MS: u64 = 256;
+/// Datagrams read from one socket, and written for one connection, before
+/// the others have their turn.
+const READS: usize = 64;
+const WRITES: usize = 32;
+/// Less free space than this in a stream's output, and its exchange is
+/// waiting for the client and not for the backend.
+const ROOMY: usize = 2048;
+
+/// The keys under which a connection is told what became of the frames it
+/// sent that belong to no request: its own control stream, and the windows
+/// of the client's streams of one way.
+const OURS: u64 = u64::MAX;
+const WAYS: u64 = u64::MAX - 8;
+
+/// The server's control stream says how long a field section may be:
+/// the stream's type, and a SETTINGS frame with MAX_FIELD_SECTION_SIZE.
+const SETTINGS: [u8; 8] = [0x00, 0x04, 0x05, 0x06, 0x80, 0x00, 0x40, 0x00];
+const WORDS: usize = 24;
+
+/// One of the client's streams of one way.
+struct Way {
+    open: bool,
+    recv: Recv,
+    number: h3::frame::Number,
+    typed: bool,
+    kind: u64,
+    window_owed: bool,
+    stop_owed: bool,
+    stop_error: u64,
+}
+
+impl Way {
+    fn new() -> Way {
+        Way {
+            open: false,
+            recv: Recv::new(ONE_WAY_WINDOW),
+            number: h3::frame::Number::new(),
+            typed: false,
+            kind: 0,
+            window_owed: false,
+            stop_owed: false,
+            stop_error: 0,
+        }
+    }
+}
+
+/// What one QUIC connection keeps beyond its slot.
+pub struct Link {
+    conn: conn::Conn,
+    slot: u32,
+    /// Its handshake's memory, or 0 once that is given back: the first
+    /// handshake is never begun, and stands in for one that is over.
+    shake: u32,
+    /// Where its datagrams come from and go to.
+    peer: Address,
+    /// The connection ID the client first wrote to, under which its first
+    /// packets are found while `listed`, and the next connection in the
+    /// same bucket of that table.
+    first: [u8; packet::MAX_ID],
+    first_len: usize,
+    listed: bool,
+    chain: u32,
+    /// When it wants to be told the time, while `timed`, which list of
+    /// the wheel it is in for that, and its neighbours there.
+    due: u64,
+    timed: bool,
+    bucket: u32,
+    before: u32,
+    after: u32,
+    /// The connection is over, and its streams are being closed.
+    dead: bool,
+
+    // HTTP/3.
+    control: h3::control::Control,
+    decoder: h3::control::Decoder,
+    /// Which of the client's streams of one way there has been: control,
+    /// push, encoder, decoder.
+    kinds: [bool; 4],
+    ways: [Way; 3],
+    /// The server's control stream, once the handshake is done: what it
+    /// says, and how far the client has it.
+    words: [u8; WORDS],
+    words_len: usize,
+    words_open: bool,
+    told: Send,
+    /// One of the open request streams, which form a ring, or `NONE`.
+    first_stream: u32,
+    streams: u32,
+    /// Requests there have been, and the first stream that is not taken
+    /// once `closing` says that no new one is.
+    opened: u32,
+    beyond: u64,
+    closing: bool,
+}
+
+impl Link {
+    fn reserved() -> Option<Link> {
+        Some(Link {
+            conn: conn::Conn::reserved(PACKETS)?,
+            slot: NONE,
+            shake: 0,
+            peer: Address::v4([0, 0, 0, 0], 0),
+            first: [0u8; packet::MAX_ID],
+            first_len: 0,
+            listed: false,
+            chain: NONE,
+            due: 0,
+            timed: false,
+            bucket: 0,
+            before: NONE,
+            after: NONE,
+            dead: true,
+            control: h3::control::Control::new(),
+            decoder: h3::control::Decoder::new(),
+            kinds: [false; 4],
+            ways: [Way::new(), Way::new(), Way::new()],
+            words: [0u8; WORDS],
+            words_len: 0,
+            words_open: false,
+            told: Send::new(0),
+            first_stream: NONE,
+            streams: 0,
+            opened: 0,
+            beyond: 0,
+            closing: false,
+        })
+    }
+
+    fn begin(&mut self, slot: usize, shake: usize, peer: &Address, first: &[u8]) {
+        self.slot = slot as u32;
+        self.shake = shake as u32;
+        self.peer = *peer;
+        self.first = [0u8; packet::MAX_ID];
+        self.first_len = first.len().min(packet::MAX_ID);
+        self.first[..self.first_len].copy_from_slice(&first[..self.first_len]);
+        self.listed = false;
+        self.chain = NONE;
+        self.due = 0;
+        self.timed = false;
+        self.bucket = 0;
+        self.before = NONE;
+        self.after = NONE;
+        self.dead = false;
+        self.control = h3::control::Control::new();
+        self.decoder = h3::control::Decoder::new();
+        self.kinds = [false; 4];
+        self.ways = [Way::new(), Way::new(), Way::new()];
+        self.words = [0u8; WORDS];
+        self.words_len = 0;
+        self.words_open = false;
+        self.told = Send::new(0);
+        self.first_stream = NONE;
+        self.streams = 0;
+        self.opened = 0;
+        self.beyond = 0;
+        self.closing = false;
+    }
+}
+
+/// What a request stream keeps beyond its slot. A slot's flow has the
+/// slot's own number.
+pub struct Flow {
+    id: u64,
+    recv: Recv,
+    send: Send,
+    frames: h3::frame::Frames,
+    /// The request's field section has been read.
+    begun: bool,
+    /// How far into the stream the first byte of the slot's output is.
+    kept: u64,
+    /// How many bytes of the stream are done with, which is what the
+    /// client's window follows.
+    consumed: u64,
+    /// A field section that is being gathered: how much of it is there.
+    /// The request's is in the memory of the output buffer, which has no
+    /// other use before there is a response. A trailer section is in the
+    /// input's, from `tail` on, after the content.
+    gathered: usize,
+    tail: usize,
+    tailing: bool,
+    window_owed: bool,
+    reset_owed: bool,
+    reset_error: u64,
+    reset_sent: bool,
+    reset_acked: bool,
+    stop_owed: bool,
+    stop_error: u64,
+    stop_sent: bool,
+    /// No more of the request is read: it is answered already, or refused.
+    deaf: bool,
+    /// The response's content has no length known ahead, so each part of
+    /// it that the exchange writes gets a frame of its own.
+    wraps: bool,
+    /// The client has acknowledged more since the exchange last looked.
+    moved: bool,
+}
+
+impl Flow {
+    fn new(id: u64, limit: u64) -> Flow {
+        Flow {
+            id,
+            recv: Recv::new(WINDOW),
+            send: Send::new(limit),
+            frames: h3::frame::Frames::new(),
+            begun: false,
+            kept: 0,
+            consumed: 0,
+            gathered: 0,
+            tail: 0,
+            tailing: false,
+            window_owed: false,
+            reset_owed: false,
+            reset_error: 0,
+            reset_sent: false,
+            reset_acked: false,
+            stop_owed: false,
+            stop_error: 0,
+            stop_sent: false,
+            deaf: false,
+            wraps: false,
+            moved: false,
+        }
+    }
+
+    /// Whether the stream is over both ways, so that it can be forgotten.
+    fn over(&self) -> bool {
+        self.recv.done() && (self.send.done() || self.reset_acked)
+    }
+}
+
+/// Everything a worker keeps for QUIC. All of it is empty unless a
+/// listener is one.
+pub struct State {
+    links: Vec<Link>,
+    link_free: Vec<u32>,
+    shakes: Vec<Handshake>,
+    shake_free: Vec<u32>,
+    flows: Vec<Flow>,
+    /// The UDP socket of each listener that has one, by listener.
+    sockets: Vec<u32>,
+    /// The connections that want to be told the time, by its last bits,
+    /// with those that want it later than the wheel reaches in a last
+    /// list. The last millisecond that has been told, and when the last
+    /// list is next looked through.
+    wheel: Vec<u32>,
+    tick: u64,
+    far_at: u64,
+    /// The connections whose handshakes are not done, by a hash of the
+    /// connection ID their clients first wrote to.
+    buckets: Vec<u32>,
+    /// What tokens are signed with, and what hashes and this worker's own
+    /// connection IDs are mixed with.
+    secret: [u8; 32],
+    seed: u64,
+    mask: u32,
+    /// A datagram that came, one being written, and room for a field
+    /// section written as HTTP/2 has them.
+    datagram: Vec<u8>,
+    out: Vec<u8>,
+    scratch: Vec<u8>,
+    table: h2::hpack::Table,
+}
+
+/// Half the slots are for clients, and every QUIC connection is one.
+fn link_count(config: &Config) -> usize {
+    for listener in &config.listeners {
+        if listener.transport == Transport::Quic {
+            return config.connections / 2;
+        }
+    }
+    0
+}
+
+/// Handshakes that can be in progress at once: a quarter of the clients
+/// there can be, and the one that stands in.
+fn shake_count(config: &Config) -> usize {
+    let links = link_count(config);
+    if links == 0 {
+        0
+    } else {
+        links / 4 + 2
+    }
+}
+
+/// How many QUIC connections and handshakes a worker reserves, and their
+/// bytes. `chain` is the length of the longest certificate chain.
+pub fn storage(config: &Config, chain: usize) -> (usize, usize, usize) {
+    let links = link_count(config);
+    if links == 0 {
+        return (0, 0, 0);
+    }
+    let shakes = shake_count(config);
+    let packet = std::mem::size_of::<recovery::Item>() * recovery::ITEMS + 16;
+    let bytes = links * (std::mem::size_of::<Link>() + PACKETS * packet + 8)
+        + shakes * (std::mem::size_of::<Handshake>() + quic::shake::HELLO + 2 * quic::shake::PACKETS * packet + chain + 512 + 4)
+        + config.connections * std::mem::size_of::<Flow>()
+        + 4 * (WHEEL + 1) + 4 * shakes.next_power_of_two()
+        + 2048 + conn::DATAGRAM + h3::request::scratch(SECTION);
+    (links, shakes - 1, bytes)
+}
+
+impl State {
+    pub fn reserved(shared: &Shared, listeners: &[u32]) -> Option<State> {
+        // A request's head and a window of its content are to fit in one
+        // relay buffer. Nothing is served if they ever do not.
+        if http::head::MAX_HEAD + WINDOW as usize > BUFFER {
+            return None;
+        }
+        let config = &shared.config;
+        let links = link_count(config);
+        let any = links != 0;
+        let mut chain = 0;
+        for identity in &shared.identities {
+            if let Some(identity) = identity {
+                if identity.chain.len() > chain {
+                    chain = identity.chain.len();
+                }
+            }
+        }
+        let mut state = State {
+            links: reserved(links)?,
+            link_free: reserved(links)?,
+            shakes: reserved(shake_count(config))?,
+            shake_free: reserved(shake_count(config))?,
+            flows: reserved(if any { config.connections } else { 0 })?,
+            sockets: reserved(listeners.len())?,
+            wheel: reserved(if any { WHEEL + 1 } else { 0 })?,
+            tick: 0,
+            far_at: 0,
+            buckets: reserved(shake_count(config).next_power_of_two())?,
+            secret: [0u8; 32],
+            seed: 0,
+            mask: 0,
+            datagram: reserved(if any { 2048 } else { 0 })?,
+            out: reserved(if any { conn::DATAGRAM } else { 0 })?,
+            scratch: reserved(if any { h3::request::scratch(SECTION) } else { 0 })?,
+            table: h2::hpack::Table::new(),
+        };
+        let mut i = 0;
+        while i < listeners.len() {
+            let quic = i < config.listeners.len() && config.listeners[i].transport == Transport::Quic;
+            state.sockets.push(if quic { listeners[i] } else { NONE });
+            i += 1;
+        }
+        if !any {
+            return Some(state);
+        }
+        i = 0;
+        while i < links {
+            state.links.push(Link::reserved()?);
+            state.link_free.push((links - 1 - i) as u32);
+            i += 1;
+        }
+        let shakes = shake_count(config);
+        i = 0;
+        while i < shakes {
+            state.shakes.push(Handshake::reserved(chain)?);
+            // The first is never begun.
+            if i + 1 < shakes {
+                state.shake_free.push((shakes - 1 - i) as u32);
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < config.connections {
+            state.flows.push(Flow::new(0, 0));
+            i += 1;
+        }
+        state.wheel.resize(WHEEL + 1, NONE);
+        let buckets = shakes.next_power_of_two();
+        state.buckets.resize(buckets, NONE);
+        state.datagram.resize(2048, 0u8);
+        state.out.resize(conn::DATAGRAM, 0u8);
+        state.scratch.resize(h3::request::scratch(SECTION), 0u8);
+        let mut random = [0u8; 64];
+        if !sys::random(&mut random) {
+            return None;
+        }
+        state.secret.copy_from_slice(&random[..32]);
+        let mut seed = [0u8; 8];
+        seed.copy_from_slice(&random[32..40]);
+        state.seed = u64::from_le_bytes(seed);
+        let mut mask = [0u8; 4];
+        mask.copy_from_slice(&random[40..44]);
+        state.mask = u32::from_le_bytes(mask);
+        Some(state)
+    }
+}
+
+/// A client's address as the bytes a token is signed over.
+fn place(peer: &Address) -> &[u8] {
+    if peer.is_v6 {
+        &peer.v6
+    } else {
+        &peer.v4
+    }
+}
+
+/// A hash of a connection ID and of where it came from, which a client
+/// that does not know `seed` cannot aim.
+fn mix(seed: u64, id: &[u8], peer: &Address) -> u64 {
+    let mut hash = seed;
+    for &byte in id {
+        hash = (hash ^ byte as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hash ^= hash >> 29;
+    }
+    for &byte in place(peer) {
+        hash = (hash ^ byte as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hash ^= hash >> 29;
+    }
+    hash ^ (hash >> 32)
+}
+
+/// Starts a DATA frame in a stream's output for a body whose length is not
+/// known, and returns where, for `frame_close`.
+pub fn frame_open(out: &mut Buf) -> usize {
+    // What is written after this must not move what is written here.
+    out.compact();
+    let start = out.end;
+    if out.space() < h3::frame::OPENING + super::ROOM {
+        return usize::MAX;
+    }
+    let mut writer = Writer::new(&mut out.mem, start);
+    let _ = h3::frame::open(&mut writer, h3::frame::DATA as u8);
+    let (length, full) = (writer.length, writer.full);
+    if full {
+        return usize::MAX;
+    }
+    out.end = length;
+    start
+}
+
+/// Ends the frame that `frame_open` started at `start`, or takes it back
+/// if nothing came to be in it.
+pub fn frame_close(out: &mut Buf, start: usize) {
+    if start == usize::MAX || out.end < start + h3::frame::OPENING {
+        return;
+    }
+    if out.end == start + h3::frame::OPENING {
+        out.end = start;
+        return;
+    }
+    let end = out.end;
+    let mut writer = Writer::new(&mut out.mem, end);
+    h3::frame::close(&mut writer, start + h3::frame::OPENING);
+}
+
+/// Writes a backend's response head as a stream's first frame, and the
+/// start of the frame its body is in if the body's length is known.
+/// Returns false if they don't fit.
+pub fn response_frames(out: &mut Writer, head: &[u8], response: &Response, added: &[Set], known: bool) -> bool {
+    h3::respond::head(out, head, response, added);
+    if known {
+        h3::frame::put_header(out, h3::frame::DATA, response.length);
+    }
+    !out.full
+}
+
+impl Worker {
+    /// The QUIC connection a slot is a stream of, if it is one's.
+    pub fn quic_parent(&self, s: usize) -> Option<usize> {
+        let conn = &self.conns[s];
+        if conn.kind != STREAM {
+            return None;
+        }
+        let p = conn.parent as usize;
+        if p < self.conns.len()
+            && self.conns[p].kind == QUIC
+            && self.conns[p].generation == conn.parent_generation
+            && (self.conns[p].session as usize) < self.quic.links.len()
+            && s < self.quic.flows.len()
+        {
+            Some(p)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a listener's socket is one for datagrams.
+    pub fn quic_listens(&self, listener: usize) -> bool {
+        listener < self.quic.sockets.len() && self.quic.sockets[listener] != NONE
+    }
+
+    /// Watches the sockets that datagrams come by, which stay watched
+    /// while the worker is full and while it stops.
+    pub fn quic_watch(&mut self) -> bool {
+        let mut i = 0;
+        while i < self.quic.sockets.len() {
+            let fd = self.quic.sockets[i];
+            if fd != NONE && sys::watch_level(self.poller, fd, super::LISTENER_TOKEN | i as u64) < 0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Closes the sockets for datagrams that `begin_stop` left open.
+    pub fn quic_shut(&mut self) {
+        let mut i = 0;
+        while i < self.quic.sockets.len() {
+            if self.quic.sockets[i] != NONE {
+                sys::close(self.quic.sockets[i]);
+                self.quic.sockets[i] = NONE;
+            }
+            i += 1;
+        }
+    }
+
+    // Timers.
+
+    /// How long the worker may sleep before a connection may want the
+    /// time, in milliseconds, and at most 100.
+    pub fn quic_wait(&self) -> u64 {
+        if self.quic.wheel.len() != WHEEL + 1 {
+            return 100;
+        }
+        let mut ahead = 1u64;
+        while ahead < 100 {
+            let bucket = (self.now.wrapping_add(ahead) as usize) & (WHEEL - 1);
+            if self.quic.wheel[bucket] != NONE {
+                return ahead;
+            }
+            ahead += 1;
+        }
+        100
+    }
+
+    fn quic_disarm(&mut self, l: usize) {
+        let link = &self.quic.links[l];
+        if !link.timed {
+            return;
+        }
+        let bucket = link.bucket as usize;
+        let (before, after) = (link.before, link.after);
+        if before != NONE && (before as usize) < self.quic.links.len() {
+            self.quic.links[before as usize].after = after;
+        } else if bucket < self.quic.wheel.len() {
+            self.quic.wheel[bucket] = after;
+        }
+        if after != NONE && (after as usize) < self.quic.links.len() {
+            self.quic.links[after as usize].before = before;
+        }
+        let link = &mut self.quic.links[l];
+        link.timed = false;
+        link.before = NONE;
+        link.after = NONE;
+    }
+
+    /// Asks to be woken when a connection next wants the time.
+    fn quic_arm(&mut self, l: usize) {
+        let shake = self.quic.links[l].shake as usize;
+        let mut due = self.quic.links[l].conn.due(&self.quic.shakes[shake]);
+        if due <= self.now {
+            // The time is told in whole milliseconds, and never twice.
+            due = self.now.saturating_add(1);
+        }
+        // What the wheel has passed in this turn waits a turn of it.
+        let near = due - self.now < WHEEL as u64 - 1;
+        let bucket = if near { (due as usize) & (WHEEL - 1) } else { FAR };
+        if self.quic.links[l].timed && self.quic.links[l].due == due && self.quic.links[l].bucket as usize == bucket {
+            return;
+        }
+        self.quic_disarm(l);
+        if bucket >= self.quic.wheel.len() {
+            return;
+        }
+        let after = self.quic.wheel[bucket];
+        if after != NONE && (after as usize) < self.quic.links.len() {
+            self.quic.links[after as usize].before = l as u32;
+        }
+        let link = &mut self.quic.links[l];
+        link.due = due;
+        link.timed = true;
+        link.bucket = bucket as u32;
+        link.before = NONE;
+        link.after = after;
+        self.quic.wheel[bucket] = l as u32;
+    }
+
+    /// Tells the time to every connection in one list of the wheel that
+    /// asked for it by now. In the last list, those whose time has come
+    /// within the wheel's reach are moved to where it will find them.
+    fn quic_turn(&mut self, shared: &Shared, bucket: usize) {
+        let now = self.now;
+        let mut next = self.quic.wheel[bucket];
+        let mut count = 0;
+        while next != NONE && (next as usize) < self.quic.links.len() && count <= self.quic.links.len() {
+            let l = next as usize;
+            next = self.quic.links[l].after;
+            count += 1;
+            if self.quic.links[l].dead {
+                continue;
+            }
+            if self.quic.links[l].due <= now {
+                self.quic_disarm(l);
+                self.quic_expired(shared, l);
+            } else if bucket == FAR && self.quic.links[l].due - now < WHEEL as u64 - 1 {
+                self.quic_arm(l);
+            }
+        }
+    }
+
+    /// Tells the time to every connection that asked for it by now.
+    pub fn quic_tick(&mut self, shared: &Shared) {
+        if self.quic.wheel.len() != WHEEL + 1 {
+            return;
+        }
+        let now = self.now;
+        if now <= self.quic.tick {
+            return;
+        }
+        let mut at = self.quic.tick + 1;
+        if now - at >= WHEEL as u64 {
+            // Once around is every bucket.
+            at = now - (WHEEL as u64 - 1);
+        }
+        while at <= now {
+            self.quic_turn(shared, (at as usize) & (WHEEL - 1));
+            at += 1;
+        }
+        self.quic.tick = now;
+        if now >= self.quic.far_at {
+            self.quic.far_at = now.saturating_add(FAR_MS);
+            self.quic_turn(shared, FAR);
+        }
+    }
+
+    fn quic_expired(&mut self, shared: &Shared, l: usize) {
+        let p = self.quic.links[l].slot as usize;
+        if p >= self.conns.len() || self.conns[p].kind != QUIC || self.conns[p].session as usize != l {
+            return;
+        }
+        let shake = self.quic.links[l].shake as usize;
+        self.quic.links[l].conn.expire(&mut self.quic.shakes[shake], self.now);
+        self.quic.links[l].conn.take(&mut self.quic.shakes[shake], 0);
+        let mut nothing = [0u8; 0];
+        self.quic_events(shared, p, &mut nothing);
+        self.enqueue(p);
+    }
+
+    // Datagrams that come.
+
+    /// Reads what has come by a listener's socket.
+    pub fn quic_receive(&mut self, shared: &Shared, listener: usize) {
+        if !self.quic_listens(listener) {
+            return;
+        }
+        let fd = self.quic.sockets[listener];
+        let mut datagram = std::mem::take(&mut self.quic.datagram);
+        let mut count = 0;
+        while count < READS {
+            count += 1;
+            let mut peer = Address::v4([0, 0, 0, 0], 0);
+            let got = sys::receive(fd, &mut datagram, &mut peer);
+            if got == sys::EINTR {
+                continue;
+            }
+            if got <= 0 {
+                // Nothing more, or an error that is as good as nothing.
+                break;
+            }
+            let length = got as usize;
+            if length > conn::LARGEST || length > datagram.len() {
+                // Longer than this server said it takes.
+                continue;
+            }
+            self.quic_datagram(shared, listener, fd, &peer, &mut datagram[..length]);
+        }
+        self.quic.datagram = datagram;
+    }
+
+    /// The connection one of this worker's own connection IDs names.
+    fn quic_find(&self, id: &[u8]) -> Option<usize> {
+        if id.len() != conn::ID {
+            return None;
+        }
+        let p = (u32::from_le_bytes([id[0], id[1], id[2], id[3]]) ^ self.quic.mask) as usize;
+        if p >= self.conns.len() || self.conns[p].kind != QUIC {
+            return None;
+        }
+        let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() || self.quic.links[l].dead || self.quic.links[l].conn.local != id {
+            return None;
+        }
+        Some(p)
+    }
+
+    /// The connection whose handshake is not done and whose client first
+    /// wrote to `id` from `peer`.
+    fn quic_first(&self, id: &[u8], peer: &Address) -> Option<usize> {
+        if self.quic.buckets.is_empty() {
+            return None;
+        }
+        let bucket = (mix(self.quic.seed, id, peer) as usize) & (self.quic.buckets.len() - 1);
+        let mut at = self.quic.buckets[bucket];
+        let mut count = 0;
+        while at != NONE && (at as usize) < self.quic.links.len() && count <= self.quic.links.len() {
+            let link = &self.quic.links[at as usize];
+            if link.listed && link.first[..link.first_len] == *id && link.peer.same(peer) {
+                return Some(link.slot as usize);
+            }
+            at = link.chain;
+            count += 1;
+        }
+        None
+    }
+
+    fn quic_list(&mut self, l: usize) {
+        if self.quic.buckets.is_empty() {
+            return;
+        }
+        let link = &self.quic.links[l];
+        let bucket = (mix(self.quic.seed, &link.first[..link.first_len], &link.peer) as usize) & (self.quic.buckets.len() - 1);
+        let head = self.quic.buckets[bucket];
+        let link = &mut self.quic.links[l];
+        link.chain = head;
+        link.listed = true;
+        self.quic.buckets[bucket] = l as u32;
+    }
+
+    fn quic_unlist(&mut self, l: usize) {
+        if !self.quic.links[l].listed || self.quic.buckets.is_empty() {
+            return;
+        }
+        let link = &self.quic.links[l];
+        let bucket = (mix(self.quic.seed, &link.first[..link.first_len], &link.peer) as usize) & (self.quic.buckets.len() - 1);
+        let chain = link.chain;
+        let mut at = self.quic.buckets[bucket];
+        if at == l as u32 {
+            self.quic.buckets[bucket] = chain;
+        } else {
+            let mut count = 0;
+            while at != NONE && (at as usize) < self.quic.links.len() && count <= self.quic.links.len() {
+                let next = self.quic.links[at as usize].chain;
+                if next == l as u32 {
+                    self.quic.links[at as usize].chain = chain;
+                    break;
+                }
+                at = next;
+                count += 1;
+            }
+        }
+        let link = &mut self.quic.links[l];
+        link.listed = false;
+        link.chain = NONE;
+    }
+
+    /// One datagram: whose it is, and what it says.
+    fn quic_datagram(&mut self, shared: &Shared, listener: usize, fd: u32, peer: &Address, datagram: &mut [u8]) {
+        let header = match packet::parse(datagram, 0, conn::ID) {
+            Some(header) => header,
+            None => return,
+        };
+        let (from, to) = (header.destination, header.destination_end);
+        if from > to || to > datagram.len() || header.source > header.source_end || header.source_end > datagram.len() {
+            return;
+        }
+        if header.kind == packet::OTHER {
+            // A version this server does not speak: it says which it does,
+            // to a datagram long enough to have been a client's first.
+            if header.version != 0 && datagram.len() >= packet::SMALLEST {
+                let mut out = [0u8; 600];
+                let (length, full) = {
+                    let mut writer = quic::wire::Writer::new(&mut out, 0);
+                    packet::negotiate(&mut writer, &datagram[from..to], &datagram[header.source..header.source_end], self.now as u8);
+                    (writer.length, writer.full)
+                };
+                if !full {
+                    let _ = sys::send_to(fd, &out[..length], peer);
+                }
+            }
+            return;
+        }
+        if let Some(p) = self.quic_find(&datagram[from..to]) {
+            let l = self.conns[p].session as usize;
+            // A connection stays where its handshake found it. What claims
+            // to be its client from elsewhere is not listened to, so that
+            // no one can turn its answers towards another address.
+            if self.quic.links[l].peer.same(peer) {
+                self.quic_take(shared, p, datagram);
+            }
+            return;
+        }
+        if header.kind == packet::SHORT {
+            return;
+        }
+        if let Some(p) = self.quic_first(&datagram[from..to], peer) {
+            self.quic_take(shared, p, datagram);
+            return;
+        }
+        if header.kind == packet::INITIAL {
+            self.quic_accept(shared, listener, fd, peer, datagram, &header);
+        }
+    }
+
+    /// A client's first datagram: a new connection, if there is room.
+    fn quic_accept(&mut self, shared: &Shared, listener: usize, fd: u32, peer: &Address, datagram: &mut [u8], header: &packet::Header) {
+        let (from, to) = (header.destination, header.destination_end);
+        if datagram.len() < packet::SMALLEST || to - from < 8 || self.stopping {
+            return;
+        }
+        if header.token > header.token_end || header.token_end > datagram.len() {
+            return;
+        }
+        let mut random = [0u8; 64];
+        if !sys::random(&mut random) {
+            return;
+        }
+        // A token is this server's own, from a Retry, or it is nothing: it
+        // may be another server's, which a client is free to try.
+        let mut original = [0u8; packet::MAX_ID];
+        let mut original_len = to - from;
+        original[..original_len].copy_from_slice(&datagram[from..to]);
+        let mut retried = false;
+        if header.token_end > header.token && to - from == conn::ID {
+            let sent = &datagram[header.token..header.token_end];
+            if let Some((first, length)) = token::read(&self.quic.secret, place(peer), &datagram[from..to], self.now, TOKEN_MS, sent) {
+                original = first;
+                original_len = length.min(packet::MAX_ID);
+                retried = true;
+            }
+        }
+        // Half the handshakes there is memory for are kept for clients
+        // that have shown where they are. The others are sent away for a
+        // token, which costs this server nothing to keep.
+        let spare = self.quic.shake_free.len();
+        if !retried && 2 * spare <= self.quic.shakes.len() {
+            let mut made = [0u8; token::MOST];
+            let mut local = [0u8; conn::ID];
+            local.copy_from_slice(&random[..conn::ID]);
+            let length = token::write(&self.quic.secret, place(peer), &datagram[from..to], &local, self.now, &mut made);
+            let mut out = [0u8; 160];
+            let (end, full) = {
+                let mut writer = quic::wire::Writer::new(&mut out, 0);
+                packet::retry(&mut writer, &datagram[header.source..header.source_end], &local, &made[..length], random[8]);
+                (writer.length, writer.full)
+            };
+            if length == 0 || full || end + 16 > out.len() {
+                return;
+            }
+            if let Some(tag) = quic::keys::Retry::new().tag(&datagram[from..to], &out[..end]) {
+                out[end..end + 16].copy_from_slice(&tag);
+                let _ = sys::send_to(fd, &out[..end + 16], peer);
+            }
+            return;
+        }
+        if spare == 0 || self.quic.link_free.is_empty() || !self.has_room() {
+            // Full. The client will ask again.
+            return;
+        }
+        if self.free.is_empty() {
+            self.evict_idle();
+        }
+        let p = match self.free.pop() {
+            Some(p) => p as usize,
+            None => return,
+        };
+        let (l, shake) = match (self.quic.link_free.pop(), self.quic.shake_free.pop()) {
+            (Some(l), Some(shake)) => (l as usize, shake as usize),
+            (Some(l), None) => {
+                self.quic.link_free.push(l);
+                self.free.push(p as u32);
+                return;
+            }
+            (None, Some(shake)) => {
+                self.quic.shake_free.push(shake);
+                self.free.push(p as u32);
+                return;
+            }
+            (None, None) => {
+                self.free.push(p as u32);
+                return;
+            }
+        };
+        // This worker's connection IDs say which slot they are for, and
+        // the rest of each is what no one else can guess.
+        let mut local = [0u8; conn::ID];
+        local[..4].copy_from_slice(&((p as u32) ^ self.quic.mask).to_le_bytes());
+        local[4..].copy_from_slice(&random[16..20]);
+        let server = shared.config.listeners[listener].servers[0];
+        let idle = shared.config.servers[server].keepalive_timeout_ms.max(1000);
+        let config = conn::Config {
+            idle,
+            // A handshake has no more time than a request's head has.
+            handshake: shared.config.servers[server].header_timeout_ms.min(HANDSHAKE_MS),
+            window: CONNECTION_WINDOW,
+            stream_window: WINDOW,
+            one_way_window: ONE_WAY_WINDOW,
+            streams: STREAMS,
+        };
+        self.quic.shakes[shake].begin(&original[..original_len], &datagram[from..to], retried);
+        let link = &mut self.quic.links[l];
+        link.conn.accept(self.now, &config, &local, &datagram[header.source..header.source_end], PACKETS);
+        if retried {
+            link.conn.retry.copy_from_slice(&datagram[from..to]);
+        }
+        link.begin(p, shake, peer, &datagram[from..to]);
+        self.quic_list(l);
+
+        let generation = self.conns[p].generation;
+        let mut slot = Conn::new();
+        // A slot may be reused while its last turn is still queued.
+        slot.queued = self.conns[p].queued;
+        slot.kind = QUIC;
+        slot.generation = generation;
+        slot.fd = fd;
+        slot.listener = listener as u16;
+        slot.remote_len = super::remote_text(peer, &mut slot.remote);
+        slot.server = server as u16;
+        slot.session = l as u32;
+        slot.deadline = NEVER;
+        self.conns[p] = slot;
+        self.clients += 1;
+        self.quic_take(shared, p, datagram);
+    }
+
+    /// Gives a connection a datagram that is its own.
+    fn quic_take(&mut self, shared: &Shared, p: usize, datagram: &mut [u8]) {
+        let l = self.conns[p].session as usize;
+        let shake = self.quic.links[l].shake as usize;
+        self.quic.links[l].conn.take(&mut self.quic.shakes[shake], datagram.len());
+        self.quic_events(shared, p, datagram);
+        self.enqueue(p);
+    }
+
+    /// Reads what a connection has to tell of, until that is nothing.
+    fn quic_events(&mut self, shared: &Shared, p: usize, datagram: &mut [u8]) {
+        let l = self.conns[p].session as usize;
+        loop {
+            let shake = self.quic.links[l].shake as usize;
+            let found = self.quic.links[l].conn.next(&mut self.quic.shakes[shake], self.now, datagram);
+            match found.kind {
+                conn::NONE => break,
+                conn::HELLO => self.quic_hello(shared, p),
+                conn::OPENED => self.quic_opened(p),
+                conn::STREAM => self.h3_frame(shared, p, &found, datagram),
+                conn::ACKED | conn::LOST => self.h3_item(p, &found),
+                // More may be sent, which the step that follows does, or
+                // the connection has ended, which that step finds.
+                _ => {}
+            }
+        }
+    }
+
+    /// The client's hello is whole. The name it asks for picks the server
+    /// whose certificate answers it.
+    fn quic_hello(&mut self, shared: &Shared, p: usize) {
+        let l = self.conns[p].session as usize;
+        let shake = self.quic.links[l].shake as usize;
+        let listener = self.conns[p].listener as usize;
+        let mut server = shared.config.listeners[listener].servers[0];
+        let mut matched = false;
+        {
+            let name = self.quic.shakes[shake].name();
+            if !name.is_empty() {
+                server = select_server(&shared.config, listener, name);
+                matched = named(shared, server, name);
+            }
+        }
+        let mut random = [0u8; 64];
+        let identity = match (&shared.identities[server], &shared.curve) {
+            (Some(identity), Some(curve)) if sys::random(&mut random) => Some((identity, curve)),
+            _ => None,
+        };
+        match identity {
+            Some((identity, curve)) => {
+                let _ = self.quic.links[l].conn.answer(&mut self.quic.shakes[shake], identity, curve, matched, &random);
+            }
+            None => self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false),
+        }
+    }
+
+    /// The handshake is done: its memory goes back, and the server's
+    /// control stream begins.
+    fn quic_opened(&mut self, p: usize) {
+        let l = self.conns[p].session as usize;
+        self.quic_unlist(l);
+        let shake = self.quic.links[l].shake as usize;
+        if shake != 0 && shake < self.quic.shakes.len() {
+            self.quic.shakes[shake].end();
+            self.quic.shake_free.push(shake as u32);
+        }
+        let link = &mut self.quic.links[l];
+        link.shake = 0;
+        if link.conn.peer_one_ways > 0 {
+            link.words[..SETTINGS.len()].copy_from_slice(&SETTINGS);
+            link.words_len = SETTINGS.len();
+            link.words_open = true;
+            link.told = Send::new(link.conn.peer_one_way);
+            link.conn.one_ways = 1;
+        }
+    }
+
+    // What a connection's packets say about its streams.
+
+    /// The slot of a request stream, if it has one.
+    fn h3_find(&self, l: usize, id: u64) -> Option<usize> {
+        let first = self.quic.links[l].first_stream;
+        let mut at = first;
+        let mut count = 0u64;
+        while at != NONE && (at as usize) < self.conns.len() && (at as usize) < self.quic.flows.len() && count <= STREAMS {
+            if self.quic.flows[at as usize].id == id {
+                return Some(at as usize);
+            }
+            at = self.conns[at as usize].next;
+            count += 1;
+            if at == first {
+                break;
+            }
+        }
+        None
+    }
+
+    /// A frame about a stream.
+    fn h3_frame(&mut self, shared: &Shared, p: usize, event: &Event, datagram: &[u8]) {
+        let l = self.conns[p].session as usize;
+        let found = &event.frame;
+        let id = found.id;
+        if !conn::by_client(id) {
+            // The server's control stream is the one stream it opens.
+            let link = &mut self.quic.links[l];
+            if id == 3 && link.words_open {
+                if found.kind == frame::MAX_STREAM_DATA {
+                    if found.value > link.told.limit {
+                        link.told.limit = found.value;
+                    }
+                } else if found.kind == frame::STOP_SENDING {
+                    link.conn.fail(h3::frame::CLOSED_CRITICAL_STREAM, true);
+                }
+            }
+            return;
+        }
+        if conn::one_way(id) {
+            self.h3_way(p, event, datagram);
+            return;
+        }
+        let s = match self.h3_find(l, id) {
+            Some(s) => s,
+            None => {
+                if !event.fresh {
+                    // A stream that is over and forgotten.
+                    return;
+                }
+                if found.kind != frame::STREAM && found.kind != frame::RESET_STREAM {
+                    // About a stream whose first bytes are still to come.
+                    self.quic.links[l].conn.refuse();
+                    return;
+                }
+                match self.h3_open(shared, p, id) {
+                    Some(s) => s,
+                    None => {
+                        // No room for it now. The client sends it again.
+                        self.quic.links[l].conn.refuse();
+                        return;
+                    }
+                }
+            }
+        };
+        match found.kind {
+            frame::STREAM => {
+                if found.start > found.end || found.end > datagram.len() {
+                    return;
+                }
+                let length = found.end - found.start;
+                let take = match self.quic.flows[s].recv.check(found.offset, length, found.flag, &mut self.quic.links[l].conn.flow) {
+                    Ok(take) => take,
+                    Err(error) => {
+                        self.quic.links[l].conn.fail(error, false);
+                        return;
+                    }
+                };
+                if take.old {
+                    return;
+                }
+                if !take.ready || take.skip > length {
+                    // Not what follows: it will have to come again.
+                    self.quic.links[l].conn.refuse();
+                    return;
+                }
+                let count = length - take.skip;
+                if !self.h3_fits(s, count) {
+                    self.quic.links[l].conn.refuse();
+                    return;
+                }
+                self.quic.flows[s].recv.took(count);
+                self.quic.links[l].conn.consumed(count as u64);
+                let ends = self.quic.flows[s].recv.done();
+                self.h3_bytes(shared, p, s, &datagram[found.start + take.skip..found.end], ends);
+            }
+            frame::RESET_STREAM => {
+                if let Err(error) = self.quic.flows[s].recv.abandon(found.offset, &mut self.quic.links[l].conn.flow) {
+                    self.quic.links[l].conn.fail(error, false);
+                    return;
+                }
+                self.quic.links[l].conn.consumed(0);
+                self.quic.flows[s].stop_owed = false;
+                // A request that was whole is answered all the same. One
+                // that was not is given up the other way too.
+                let conn = &self.conns[s];
+                if conn.state != GONE && !conn.ended && !conn.response_done {
+                    if self.quic.flows[s].reset_error == 0 {
+                        self.quic.flows[s].reset_error = h3::frame::REQUEST_CANCELLED;
+                    }
+                    self.release_backend(shared, s, false);
+                    self.close(s);
+                }
+            }
+            frame::STOP_SENDING => {
+                // The client wants no more of the response.
+                let flow = &mut self.quic.flows[s];
+                if !flow.send.done() && !flow.reset_sent && !flow.reset_owed {
+                    flow.reset_error = found.value;
+                    if self.conns[s].state == GONE {
+                        flow.reset_owed = true;
+                    } else {
+                        self.release_backend(shared, s, false);
+                        self.close(s);
+                    }
+                }
+            }
+            _ => {
+                let flow = &mut self.quic.flows[s];
+                if found.value > flow.send.limit {
+                    flow.send.limit = found.value;
+                }
+            }
+        }
+        self.h3_after(s);
+    }
+
+    /// Forgets a stream that was given up, once it is over both ways.
+    fn h3_after(&mut self, s: usize) {
+        if s < self.conns.len() && self.conns[s].kind == STREAM && self.conns[s].state == GONE && self.quic.flows[s].over() {
+            self.close(s);
+        }
+    }
+
+    /// A frame about one of the client's streams of one way.
+    fn h3_way(&mut self, p: usize, event: &Event, datagram: &[u8]) {
+        let l = self.conns[p].session as usize;
+        let found = &event.frame;
+        let index = (found.id >> 2) as usize;
+        let link = &mut self.quic.links[l];
+        if index >= link.ways.len() {
+            return;
+        }
+        if !link.ways[index].open {
+            link.ways[index] = Way::new();
+            link.ways[index].open = true;
+        }
+        match found.kind {
+            frame::STREAM => {
+                if found.start > found.end || found.end > datagram.len() {
+                    return;
+                }
+                let length = found.end - found.start;
+                let take = match link.ways[index].recv.check(found.offset, length, found.flag, &mut link.conn.flow) {
+                    Ok(take) => take,
+                    Err(error) => {
+                        link.conn.fail(error, false);
+                        return;
+                    }
+                };
+                if take.old {
+                    return;
+                }
+                if !take.ready || take.skip > length {
+                    link.conn.refuse();
+                    return;
+                }
+                let data = &datagram[found.start + take.skip..found.end];
+                link.ways[index].recv.took(data.len());
+                link.conn.consumed(data.len() as u64);
+                let ends = link.ways[index].recv.done();
+                // The kind it says it is, and then what that kind says.
+                let mut from = 0;
+                while !link.ways[index].typed && from < data.len() {
+                    let pushed = link.ways[index].number.push(data[from]);
+                    from += 1;
+                    if let Some(kind) = pushed {
+                        let way = &mut link.ways[index];
+                        way.typed = true;
+                        way.kind = kind;
+                        if kind == h3::frame::PUSH_STREAM || (kind < 4 && link.kinds[kind as usize]) {
+                            // A client pushes nothing, and has one stream
+                            // of each kind.
+                            link.conn.fail(h3::frame::STREAM_CREATION_ERROR, true);
+                            return;
+                        }
+                        if kind < 4 {
+                            link.kinds[kind as usize] = true;
+                        } else {
+                            // A kind unknown: no more of it is wanted.
+                            way.stop_owed = true;
+                            way.stop_error = h3::frame::STREAM_CREATION_ERROR;
+                        }
+                    }
+                }
+                if !link.ways[index].typed {
+                    return;
+                }
+                let rest = &data[from..];
+                let kind = link.ways[index].kind;
+                let error = if kind == h3::frame::CONTROL_STREAM {
+                    link.control.take(rest)
+                } else if kind == h3::frame::ENCODER_STREAM {
+                    h3::control::encoder(rest)
+                } else if kind == h3::frame::DECODER_STREAM {
+                    link.decoder.take(rest)
+                } else {
+                    0
+                };
+                if error != 0 {
+                    link.conn.fail(error, true);
+                    return;
+                }
+                if ends && kind < 4 {
+                    link.conn.fail(h3::frame::CLOSED_CRITICAL_STREAM, true);
+                    return;
+                }
+                let way = &mut link.ways[index];
+                if kind < 4 && !way.recv.ended && way.recv.limit - way.recv.next < ONE_WAY_WINDOW / 2 {
+                    way.recv.limit = way.recv.next + ONE_WAY_WINDOW;
+                    way.window_owed = true;
+                }
+            }
+            frame::RESET_STREAM => {
+                if let Err(error) = link.ways[index].recv.abandon(found.offset, &mut link.conn.flow) {
+                    link.conn.fail(error, false);
+                    return;
+                }
+                link.conn.consumed(0);
+                link.ways[index].stop_owed = false;
+                if link.ways[index].typed && link.ways[index].kind < 4 {
+                    link.conn.fail(h3::frame::CLOSED_CRITICAL_STREAM, true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A slot for a request stream that the client has just opened.
+    fn h3_open(&mut self, shared: &Shared, p: usize, id: u64) -> Option<usize> {
+        let l = self.conns[p].session as usize;
+        if self.quic.links[l].closing && id >= self.quic.links[l].beyond {
+            // The client was told that this one is not taken, and what is
+            // not answered here may be asked again elsewhere.
+            return None;
+        }
+        if self.quic.links[l].streams as u64 >= STREAMS || !self.has_room() {
+            return None;
+        }
+        if self.free.is_empty() {
+            self.evict_idle();
+        }
+        let s = self.free.pop()? as usize;
+        if s >= self.quic.flows.len() {
+            self.free.push(s as u32);
+            return None;
+        }
+        let generation = self.conns[s].generation;
+        let mut conn = Conn::new();
+        // A slot may be reused while its last turn is still queued.
+        conn.queued = self.conns[s].queued;
+        conn.kind = STREAM;
+        conn.state = HEAD;
+        conn.generation = generation;
+        conn.fd = u32::MAX;
+        conn.writable = true;
+        conn.listener = self.conns[p].listener;
+        conn.remote = self.conns[p].remote;
+        conn.remote_len = self.conns[p].remote_len;
+        conn.server = shared.config.listeners[conn.listener as usize].servers[0] as u16;
+        conn.parent = p as u32;
+        conn.parent_generation = self.conns[p].generation;
+        conn.deadline = self.now.saturating_add(shared.config.servers[conn.server as usize].header_timeout_ms);
+        let first = self.quic.links[l].first_stream;
+        if first == NONE || (first as usize) >= self.conns.len() {
+            conn.next = s as u32;
+            conn.prev = s as u32;
+            self.quic.links[l].first_stream = s as u32;
+        } else {
+            let last = self.conns[first as usize].prev;
+            conn.next = first;
+            conn.prev = last;
+            self.conns[last as usize].next = s as u32;
+            self.conns[first as usize].prev = s as u32;
+        }
+        self.conns[s] = conn;
+        self.clients += 1;
+        let link = &mut self.quic.links[l];
+        self.quic.flows[s] = Flow::new(id, link.conn.peer_stream);
+        link.conn.open(id);
+        link.streams += 1;
+        link.opened = link.opened.saturating_add(1);
+        if id >= link.beyond {
+            link.beyond = id + 4;
+        }
+        let limit = shared.config.servers[self.conns[s].server as usize].keepalive_requests;
+        let last_one = link.opened >= limit;
+        self.attach(s);
+        if last_one {
+            // As many requests as one connection may carry.
+            self.quic_stop(p);
+        }
+        Some(s)
+    }
+
+    /// Whether a stream has room for `count` more bytes of its request,
+    /// making it if that can be done by giving up the copy of the request
+    /// that is kept for a second try.
+    fn h3_fits(&mut self, s: usize, count: usize) -> bool {
+        let conn = &mut self.conns[s];
+        let flow = &mut self.quic.flows[s];
+        if conn.state != EXCHANGE || flow.deaf {
+            // A head is gathered where there is room for the longest, and
+            // what is not wanted is not kept.
+            return true;
+        }
+        let size = conn.input.mem.len();
+        let section = if flow.tailing { flow.gathered } else { 0 };
+        let used = if flow.tailing { flow.tail.saturating_add(section) } else { conn.input.end };
+        if used <= size && size - used >= count {
+            return true;
+        }
+        if conn.cursor > conn.input.end || conn.input.end > size {
+            return false;
+        }
+        if conn.retained && conn.cursor <= conn.head_len {
+            // Nothing has been sent on yet, and the first try may fail.
+            return false;
+        }
+        let keep = conn.input.end - conn.cursor;
+        if keep + section + count > size || (flow.tailing && used > size) {
+            return false;
+        }
+        conn.input.mem.copy_within(conn.cursor..conn.input.end, 0);
+        if flow.tailing {
+            // What there is of a trailer section follows the content.
+            conn.input.mem.copy_within(flow.tail..flow.tail + section, keep);
+            flow.tail = keep;
+        }
+        conn.input.start = 0;
+        conn.input.end = keep;
+        conn.cursor = 0;
+        conn.retained = false;
+        conn.head_len = 0;
+        true
+    }
+
+    /// Bytes of a request stream that came in order, and whether they end
+    /// it.
+    fn h3_bytes(&mut self, shared: &Shared, p: usize, s: usize, data: &[u8], ends: bool) {
+        let l = self.conns[p].session as usize;
+        let generation = self.conns[s].generation;
+        let mut from = 0;
+        while from < data.len() {
+            if self.conns[s].kind != STREAM || self.conns[s].generation != generation {
+                return;
+            }
+            if self.conns[s].state == GONE || self.quic.flows[s].deaf {
+                // No more of it is read. What comes is done with at once.
+                self.quic.flows[s].consumed += (data.len() - from) as u64;
+                break;
+            }
+            let step = self.quic.flows[s].frames.next(&data[from..], SECTION);
+            if step.from > step.used || step.used > data.len() - from {
+                self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
+                return;
+            }
+            let part = &data[from + step.from..from + step.used];
+            from += step.used;
+            // The start of a frame is done with as it is read.
+            self.quic.flows[s].consumed += step.from as u64;
+            match step.kind {
+                h3::frame::HEAD => {
+                    let conn = &mut self.conns[s];
+                    let flow = &mut self.quic.flows[s];
+                    let at = flow.gathered;
+                    if at + part.len() > conn.output.mem.len() || conn.output.len() != 0 {
+                        self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
+                        return;
+                    }
+                    conn.output.mem[at..at + part.len()].copy_from_slice(part);
+                    flow.gathered = at + part.len();
+                    if step.last {
+                        self.h3_head(shared, p, s, ends && from == data.len());
+                    }
+                }
+                h3::frame::BODY => self.h3_body(shared, s, part),
+                h3::frame::TRAILERS => {
+                    let conn = &mut self.conns[s];
+                    let flow = &mut self.quic.flows[s];
+                    if conn.state != EXCHANGE {
+                        // The request is answered already.
+                        flow.consumed += part.len() as u64;
+                        continue;
+                    }
+                    if !flow.tailing {
+                        flow.tailing = true;
+                        flow.tail = conn.input.end;
+                        flow.gathered = 0;
+                    }
+                    let at = flow.tail + flow.gathered;
+                    if at + part.len() > conn.input.mem.len() {
+                        self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
+                        return;
+                    }
+                    conn.input.mem[at..at + part.len()].copy_from_slice(part);
+                    flow.gathered += part.len();
+                    if step.last {
+                        self.h3_trailers(shared, p, s);
+                    }
+                }
+                h3::frame::LONG => {
+                    if self.quic.flows[s].begun {
+                        self.h3_reject(shared, s, h3::frame::EXCESSIVE_LOAD);
+                    } else {
+                        self.refuse(shared, s, 431);
+                        self.h3_deafen(s, h3::frame::EXCESSIVE_LOAD);
+                    }
+                }
+                h3::frame::FAILED => {
+                    self.quic.links[l].conn.fail(step.error, true);
+                    return;
+                }
+                _ => {
+                    // A frame of a kind unknown, which is passed over.
+                    self.quic.flows[s].consumed += part.len() as u64;
+                }
+            }
+        }
+        if self.conns[s].kind != STREAM || self.conns[s].generation != generation {
+            return;
+        }
+        if ends && self.conns[s].state != GONE && !self.quic.flows[s].deaf {
+            let error = self.quic.flows[s].frames.finish();
+            if error == 0 {
+                self.h3_ended(shared, s);
+            } else if error == h3::frame::FRAME_ERROR {
+                self.quic.links[l].conn.fail(error, true);
+                return;
+            } else {
+                self.h3_reject(shared, s, error);
+            }
+        }
+        if self.conns[s].kind == STREAM && self.conns[s].generation == generation {
+            self.h3_credit(p, s);
+        }
+    }
+
+    /// Reads no more of a request, and says so to a client that is still
+    /// sending it.
+    fn h3_deafen(&mut self, s: usize, error: u64) {
+        if self.conns[s].kind != STREAM || self.conns[s].state == GONE {
+            return;
+        }
+        let flow = &mut self.quic.flows[s];
+        if flow.deaf {
+            return;
+        }
+        flow.deaf = true;
+        if !flow.recv.done() && !flow.stop_sent {
+            flow.stop_owed = true;
+            flow.stop_error = error;
+        }
+    }
+
+    /// Gives a stream up both ways, for what the request was.
+    fn h3_reject(&mut self, shared: &Shared, s: usize, error: u64) {
+        if self.conns[s].kind != STREAM || self.conns[s].state == GONE {
+            return;
+        }
+        self.quic.flows[s].reset_error = error;
+        self.release_backend(shared, s, false);
+        self.close(s);
+    }
+
+    /// A request's field section is all there. `alone` says that the
+    /// stream ended with it.
+    fn h3_head(&mut self, shared: &Shared, p: usize, s: usize, alone: bool) {
+        let l = self.conns[p].session as usize;
+        let size = self.quic.flows[s].gathered;
+        {
+            let flow = &mut self.quic.flows[s];
+            flow.gathered = 0;
+            flow.begun = true;
+            flow.consumed += size as u64;
+        }
+        let mut scratch = std::mem::take(&mut self.quic.scratch);
+        let (built, length) = {
+            let conn = &mut self.conns[s];
+            let mut writer = Writer::new(&mut conn.input.mem, 0);
+            let built = h3::request::head(&conn.output.mem[..size], alone, &mut scratch, &mut self.quic.table, &mut self.list, &mut writer);
+            (built, writer.length)
+        };
+        self.quic.scratch = scratch;
+        let conn = &mut self.conns[s];
+        conn.has_declared = built.has_length;
+        conn.declared = built.length;
+        conn.ended = alone;
+        conn.to_head = asks_head(&self.list);
+        if built.status == h3::request::BROKEN {
+            self.quic.links[l].conn.fail(h3::frame::DECOMPRESSION_FAILED, true);
+            return;
+        }
+        if built.status == h3::request::MALFORMED {
+            self.h3_reject(shared, s, h3::frame::MESSAGE_ERROR);
+            return;
+        }
+        if built.status != h3::request::READY {
+            self.refuse(shared, s, built.status);
+        } else {
+            conn.input.end = length;
+            self.begin(shared, s, length);
+        }
+        // A request that is answered here has no use for what follows it.
+        if self.conns[s].kind == STREAM && self.conns[s].state != EXCHANGE && !alone {
+            self.h3_deafen(s, h3::frame::NO_ERROR);
+        }
+    }
+
+    /// Some of a request's content.
+    fn h3_body(&mut self, shared: &Shared, s: usize, part: &[u8]) {
+        let conn = &mut self.conns[s];
+        conn.received = conn.received.saturating_add(part.len() as u64);
+        if conn.has_declared && conn.received > conn.declared {
+            self.h3_reject(shared, s, h3::frame::MESSAGE_ERROR);
+            return;
+        }
+        if conn.state != EXCHANGE {
+            // The proxy itself is answering, or the backend has.
+            self.quic.flows[s].consumed += part.len() as u64;
+            self.h3_deafen(s, h3::frame::NO_ERROR);
+            return;
+        }
+        if part.is_empty() {
+            return;
+        }
+        if conn.input.space() < part.len() {
+            self.h3_reject(shared, s, h3::frame::INTERNAL_ERROR);
+            return;
+        }
+        conn.input.put(part);
+        conn.fed = true;
+        self.enqueue(s);
+    }
+
+    /// A trailer section is all there. It is checked and dropped.
+    fn h3_trailers(&mut self, shared: &Shared, p: usize, s: usize) {
+        let l = self.conns[p].session as usize;
+        let (at, size) = {
+            let flow = &mut self.quic.flows[s];
+            let found = (flow.tail, flow.gathered);
+            flow.tailing = false;
+            flow.gathered = 0;
+            flow.consumed += found.1 as u64;
+            found
+        };
+        let mut scratch = std::mem::take(&mut self.quic.scratch);
+        let status = {
+            let conn = &self.conns[s];
+            if at + size > conn.input.mem.len() {
+                h3::request::BROKEN
+            } else {
+                h3::request::trailers(&conn.input.mem[at..at + size], &mut scratch, &mut self.quic.table, &mut self.list)
+            }
+        };
+        self.quic.scratch = scratch;
+        if status == h3::request::BROKEN {
+            self.quic.links[l].conn.fail(h3::frame::DECOMPRESSION_FAILED, true);
+        } else if status != h3::request::READY {
+            self.h3_reject(shared, s, h3::frame::MESSAGE_ERROR);
+        }
+    }
+
+    /// The request on a stream has ended.
+    fn h3_ended(&mut self, shared: &Shared, s: usize) {
+        let conn = &mut self.conns[s];
+        if conn.has_declared && conn.received != conn.declared {
+            // Shorter than it said. The backend must not take it for whole.
+            self.h3_reject(shared, s, h3::frame::MESSAGE_ERROR);
+            return;
+        }
+        conn.ended = true;
+        conn.fed = true;
+        self.enqueue(s);
+    }
+
+    /// Lets the client send more on a stream: when half a window of what
+    /// it sent is done with, or when it is close to its limit and nothing
+    /// it sent is waiting to be moved on, so that only more from it can
+    /// move anything. A field section is waited for whole, and may be as
+    /// long as the window.
+    fn h3_credit(&mut self, p: usize, s: usize) {
+        let flow = &mut self.quic.flows[s];
+        if flow.deaf || flow.recv.ended || flow.recv.reset || self.conns[s].state == GONE {
+            return;
+        }
+        let limit = flow.consumed.saturating_add(WINDOW);
+        if limit <= flow.recv.limit {
+            return;
+        }
+        let left = flow.recv.limit.saturating_sub(flow.recv.highest);
+        let idle = flow.consumed.saturating_add(flow.gathered as u64) >= flow.recv.next;
+        if limit - flow.recv.limit >= WINDOW / 2 || (idle && left < WINDOW / 4) {
+            flow.recv.limit = limit;
+            flow.window_owed = true;
+            self.enqueue(p);
+        }
+    }
+
+    /// What became of something that was sent.
+    fn h3_item(&mut self, p: usize, event: &Event) {
+        let l = self.conns[p].session as usize;
+        let item = event.item;
+        let acked = event.kind == conn::ACKED;
+        let length = item.length as usize;
+        if item.key == OURS {
+            let link = &mut self.quic.links[l];
+            if item.kind == recovery::STREAM {
+                if acked {
+                    let _ = link.told.acknowledged(item.offset, length, item.ends);
+                } else {
+                    link.told.lose(item.offset, length, item.ends);
+                }
+            }
+            return;
+        }
+        if item.key >= WAYS {
+            let index = (item.key - WAYS) as usize;
+            let link = &mut self.quic.links[l];
+            if index < link.ways.len() && !acked {
+                let way = &mut link.ways[index];
+                if item.kind == recovery::WINDOW && item.offset == way.recv.limit {
+                    way.window_owed = true;
+                } else if item.kind == recovery::STOP && !way.recv.done() {
+                    way.stop_owed = true;
+                }
+            }
+            return;
+        }
+        let s = (item.key & 0xffff_ffff) as usize;
+        if s >= self.conns.len() || s >= self.quic.flows.len() {
+            return;
+        }
+        let conn = &mut self.conns[s];
+        if conn.kind != STREAM || conn.generation as u64 != item.key >> 32 || conn.parent != p as u32 {
+            // A stream that is over and forgotten.
+            return;
+        }
+        let flow = &mut self.quic.flows[s];
+        match item.kind {
+            recovery::STREAM => {
+                if acked {
+                    let base = flow.send.acknowledged(item.offset, length, item.ends);
+                    if base > flow.kept && conn.state != GONE {
+                        let gone = ((base - flow.kept) as usize).min(conn.output.len());
+                        conn.output.consume(gone);
+                        flow.kept += gone as u64;
+                        flow.moved = true;
+                    }
+                    if flow.send.done() {
+                        flow.moved = true;
+                    }
+                    if flow.moved && conn.state != GONE {
+                        // Its exchange has room to write in, or is done.
+                        self.enqueue(s);
+                    }
+                } else if !flow.reset_sent && !flow.reset_owed {
+                    flow.send.lose(item.offset, length, item.ends);
+                }
+            }
+            recovery::RESET => {
+                if acked {
+                    flow.reset_acked = true;
+                } else {
+                    flow.reset_owed = true;
+                    flow.reset_sent = false;
+                }
+            }
+            recovery::WINDOW => {
+                if !acked && item.offset == flow.recv.limit {
+                    flow.window_owed = true;
+                }
+            }
+            recovery::STOP => {
+                if !acked && !flow.recv.done() {
+                    flow.stop_owed = true;
+                }
+            }
+            _ => {}
+        }
+        self.h3_after(s);
+    }
+
+    // What the exchange asks of a stream.
+
+    /// `flush` for a stream: what is in its output goes when its
+    /// connection next writes. Returns 1 if the client has acknowledged
+    /// more since the last time, 0 if not and -1 if the connection is
+    /// gone.
+    pub fn h3_flush(&mut self, p: usize, c: usize) -> i8 {
+        let l = self.conns[p].session as usize;
+        if self.quic.links[l].dead || self.quic.links[l].conn.over() {
+            return -1;
+        }
+        let flow = &mut self.quic.flows[c];
+        let conn = &mut self.conns[c];
+        if flow.reset_sent || flow.reset_owed {
+            return -1;
+        }
+        let moved = flow.moved;
+        flow.moved = false;
+        conn.sent = flow.send.sent;
+        conn.end_queued = flow.send.done();
+        conn.writable = conn.output.space() >= ROOMY;
+        let end = flow.kept + conn.output.len() as u64;
+        if flow.send.next(end, conn.response_done, usize::MAX, u64::MAX).is_some() {
+            self.enqueue(p);
+        }
+        if moved {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Notes how much of a stream's request body has been sent on, which
+    /// is what its window follows.
+    pub fn h3_consumed(&mut self, p: usize, c: usize) {
+        let conn = &mut self.conns[c];
+        let total = conn.request_body.total;
+        if total <= conn.credited {
+            return;
+        }
+        let more = total - conn.credited;
+        conn.credited = total;
+        self.quic.flows[c].consumed = self.quic.flows[c].consumed.saturating_add(more);
+        self.h3_credit(p, c);
+    }
+
+    /// Stages the head that tells a client to send the body it is holding
+    /// back. Returns its length.
+    pub fn h3_proceed(&mut self, c: usize) -> u64 {
+        self.attach(c);
+        let conn = &mut self.conns[c];
+        let end = conn.output.end;
+        let (length, full) = {
+            let mut writer = Writer::new(&mut conn.output.mem, end);
+            h3::respond::proceed(&mut writer);
+            (writer.length, writer.full)
+        };
+        if full || length < end {
+            return 0;
+        }
+        conn.output.end = length;
+        (length - end) as u64
+    }
+
+    /// Takes back what an exchange has written of a response that it will
+    /// not give after all. An interim head that the client may have some
+    /// of is kept whole, and nothing else can have gone.
+    pub fn h3_rewind(&mut self, c: usize) {
+        let flow = &mut self.quic.flows[c];
+        let conn = &mut self.conns[c];
+        let sent = flow.send.sent;
+        let upto = if sent == 0 { 0 } else { sent.max(conn.interim_len) };
+        let keep = (upto.saturating_sub(flow.kept) as usize).min(conn.output.len());
+        conn.output.end = conn.output.start + keep;
+        if keep == 0 {
+            conn.output.start = 0;
+            conn.output.end = 0;
+        }
+        flow.wraps = false;
+    }
+
+    /// Whether what the exchange writes of a stream's response is to be
+    /// put in frames as it is written.
+    pub fn h3_wraps(&self, c: usize) -> bool {
+        self.conns[c].kind == STREAM && c < self.quic.flows.len() && self.quic.flows[c].wraps && self.quic_parent(c).is_some()
+    }
+
+    /// Notes whether the response a stream has begun has content of a
+    /// length not known ahead.
+    pub fn h3_responds(&mut self, c: usize, wraps: bool) {
+        if c < self.quic.flows.len() {
+            self.quic.flows[c].wraps = wraps;
+        }
+    }
+
+    /// A stream's request has not come in the time there is for one.
+    pub fn h3_late(&mut self, shared: &Shared, s: usize) {
+        if self.quic_parent(s).is_none() {
+            self.close(s);
+            return;
+        }
+        let generation = self.conns[s].generation;
+        self.refuse(shared, s, 408);
+        if self.conns[s].kind == STREAM && self.conns[s].generation == generation {
+            self.h3_deafen(s, h3::frame::NO_ERROR);
+        }
+    }
+
+    /// Stages a response of the proxy's own for a stream: a head, and a
+    /// body unless the status or the method has none.
+    pub fn h3_local(&mut self, shared: &Shared, c: usize, status: u16, location: usize) {
+        self.attach(c);
+        let server = &shared.config.servers[self.conns[c].server as usize];
+        let none: &[Set] = &[];
+        let (text, added) = if location != usize::MAX {
+            let found = &server.locations[location];
+            let text = match &found.text {
+                Some(text) => Some(text.as_slice()),
+                None => None,
+            };
+            (text, found.added.as_slice())
+        } else {
+            (None, none)
+        };
+        let phrase = emit::reason(status);
+        let length = match text {
+            Some(body) => body.len(),
+            None => phrase.len() + 1,
+        };
+        let conn = &mut self.conns[c];
+        let with_body = !conn.to_head && status != 204 && status != 205 && status != 304 && length > 0;
+        let end = conn.output.end;
+        let (length, full) = {
+            let mut writer = Writer::new(&mut conn.output.mem, end);
+            h3::respond::local(&mut writer, status, length, &self.date, added);
+            // What answers HEAD says how long the content would be, and
+            // has no frame for it.
+            if with_body {
+                h3::frame::put_header(&mut writer, h3::frame::DATA, length as u64);
+                match text {
+                    Some(body) => writer.put(body),
+                    None => {
+                        writer.put(phrase);
+                        writer.byte(b'\n');
+                    }
+                }
+            }
+            (writer.length, writer.full)
+        };
+        if full || length < end {
+            self.close(c);
+            return;
+        }
+        conn.output.end = length;
+        conn.response_done = true;
+        conn.state = FLUSH;
+        conn.deadline = self.now.saturating_add(server.send_timeout_ms);
+        self.flush_client(shared, c);
+    }
+
+    /// What a stream owes its connection as its slot closes. True if the
+    /// slot is kept after all, with nothing in it, because the client has
+    /// yet to let go of the stream.
+    pub fn h3_lingers(&mut self, s: usize) -> bool {
+        let p = match self.quic_parent(s) {
+            Some(p) => p,
+            None => return false,
+        };
+        let l = self.conns[p].session as usize;
+        if self.quic.links[l].dead {
+            self.h3_unlink(l, s);
+            return false;
+        }
+        let state = self.conns[s].state;
+        self.enqueue(p);
+        let flow = &mut self.quic.flows[s];
+        if state == GONE && !flow.over() {
+            // Its time is up, and the client has not let go of it.
+            self.conns[s].deadline = NEVER;
+            self.quic.links[l].conn.fail(h3::frame::EXCESSIVE_LOAD, true);
+            return true;
+        }
+        let whole = flow.send.done();
+        if !whole && !flow.reset_sent && !flow.reset_owed {
+            // The response is not all there, and will not be.
+            flow.reset_owed = true;
+            if flow.reset_error == 0 {
+                flow.reset_error = if state == HEAD { h3::frame::REQUEST_INCOMPLETE } else { h3::frame::INTERNAL_ERROR };
+            }
+        }
+        if !flow.recv.done() && !flow.stop_sent && !flow.stop_owed {
+            // The rest of the request isn't wanted.
+            flow.stop_owed = true;
+            flow.stop_error = if whole { h3::frame::NO_ERROR } else { flow.reset_error };
+        }
+        if flow.over() {
+            self.quic.links[l].conn.stream_over();
+            self.h3_unlink(l, s);
+            return false;
+        }
+        flow.deaf = true;
+        self.detach(s);
+        let conn = &mut self.conns[s];
+        conn.state = GONE;
+        conn.peer = NONE;
+        conn.fed = false;
+        conn.cursor = 0;
+        conn.deadline = self.now.saturating_add(GONE_MS);
+        true
+    }
+
+    /// Takes a stream out of its connection's ring.
+    fn h3_unlink(&mut self, l: usize, s: usize) {
+        let (next, prev) = (self.conns[s].next, self.conns[s].prev);
+        let alone = next == s as u32
+            || next == NONE
+            || prev == NONE
+            || (next as usize) >= self.conns.len()
+            || (prev as usize) >= self.conns.len();
+        let link = &mut self.quic.links[l];
+        if alone {
+            link.first_stream = NONE;
+        } else {
+            self.conns[prev as usize].next = next;
+            self.conns[next as usize].prev = prev;
+            if link.first_stream == s as u32 {
+                link.first_stream = next;
+            }
+        }
+        link.streams = link.streams.saturating_sub(1);
+        self.conns[s].next = NONE;
+        self.conns[s].prev = NONE;
+    }
+
+    // What a connection sends.
+
+    /// One turn for a QUIC connection: write what there is to write, end
+    /// it if it is over, and ask for the time it next wants.
+    pub fn quic_step(&mut self, shared: &Shared, p: usize) {
+        let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() || self.quic.links[l].dead {
+            return;
+        }
+        {
+            let link = &mut self.quic.links[l];
+            // While requests are in hand the client may have nothing to
+            // say, and is asked for a word before it is given up.
+            link.conn.busy = link.streams > 0;
+            if link.closing && link.streams == 0 && !link.conn.over() {
+                // Every request it was promised is answered.
+                link.conn.fail(h3::frame::NO_ERROR, true);
+            }
+        }
+        if !self.quic.links[l].conn.over() {
+            self.quic_send(p);
+        }
+        if self.quic.links[l].conn.over() {
+            let fd = self.conns[p].fd;
+            let shake = self.quic.links[l].shake as usize;
+            let mut out = std::mem::take(&mut self.quic.out);
+            let length = self.quic.links[l].conn.farewell(&mut self.quic.shakes[shake], &mut out);
+            if length > 0 && length <= out.len() {
+                let _ = sys::send_to(fd, &out[..length], &self.quic.links[l].peer);
+            }
+            self.quic.out = out;
+            self.quic_end(shared, p);
+            return;
+        }
+        self.quic_arm(l);
+    }
+
+    /// Whether a connection has frames of its streams to write.
+    fn quic_wants(&self, l: usize) -> bool {
+        let link = &self.quic.links[l];
+        let credit = link.conn.credit();
+        if link.words_open && link.told.next(link.words_len as u64, false, usize::MAX, credit).is_some() {
+            return true;
+        }
+        for way in &link.ways {
+            if way.open && (way.window_owed || way.stop_owed) {
+                return true;
+            }
+        }
+        let first = link.first_stream;
+        let mut at = first;
+        let mut count = 0u64;
+        while at != NONE && (at as usize) < self.conns.len() && (at as usize) < self.quic.flows.len() && count <= STREAMS {
+            let s = at as usize;
+            let flow = &self.quic.flows[s];
+            let conn = &self.conns[s];
+            if flow.window_owed || flow.reset_owed || flow.stop_owed {
+                return true;
+            }
+            if !flow.reset_sent && conn.state != GONE {
+                let end = flow.kept + conn.output.len() as u64;
+                if flow.send.next(end, conn.response_done, usize::MAX, credit).is_some() {
+                    return true;
+                }
+            }
+            at = conn.next;
+            count += 1;
+            if at == first {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Writes datagrams for a connection: as many as it may send now, or
+    /// as one turn allows.
+    fn quic_send(&mut self, p: usize) {
+        let l = self.conns[p].session as usize;
+        let fd = self.conns[p].fd;
+        let mut out = std::mem::take(&mut self.quic.out);
+        let mut rounds = 0;
+        loop {
+            if rounds == WRITES {
+                // Let other connections have their turn.
+                self.enqueue(p);
+                break;
+            }
+            rounds += 1;
+            let wanted = self.quic_wants(l);
+            let shake = self.quic.links[l].shake as usize;
+            let link = &mut self.quic.links[l];
+            let mut made = match link.conn.begin(&mut self.quic.shakes[shake], self.now, &mut out, wanted) {
+                Some(made) => made,
+                None => break,
+            };
+            // The control stream, which is a few bytes once.
+            while link.words_open {
+                let total = link.words_len as u64;
+                let offset = match link.told.next(total, false, usize::MAX, link.conn.credit()) {
+                    Some((offset, _, _)) => offset,
+                    None => break,
+                };
+                let room = link.conn.fits(&made, 3, offset);
+                let (offset, length) = match link.told.next(total, false, room, link.conn.credit()) {
+                    Some((offset, length, _)) => (offset, length),
+                    None => break,
+                };
+                let from = offset as usize;
+                if from + length > link.words_len || !link.conn.stream(&mut made, &mut out, OURS, 3, offset, &link.words[from..from + length], false) {
+                    break;
+                }
+                let fresh = link.told.wrote(offset, length, false);
+                link.conn.charge(fresh);
+            }
+            let mut index = 0;
+            while index < link.ways.len() {
+                let id = (index as u64) * 4 + 2;
+                let way = &mut link.ways[index];
+                if way.open && way.window_owed && link.conn.control(&mut made, &mut out, recovery::WINDOW, WAYS + index as u64, id, way.recv.limit, 0) {
+                    way.window_owed = false;
+                }
+                if way.open && way.stop_owed && link.conn.control(&mut made, &mut out, recovery::STOP, WAYS + index as u64, id, way.stop_error, 0) {
+                    way.stop_owed = false;
+                }
+                index += 1;
+            }
+            // The request streams, each in its turn.
+            let first = link.first_stream;
+            let mut at = first;
+            let mut count = 0u64;
+            while at != NONE && (at as usize) < self.conns.len() && (at as usize) < self.quic.flows.len() && count <= STREAMS {
+                let s = at as usize;
+                let conn = &mut self.conns[s];
+                let flow = &mut self.quic.flows[s];
+                at = conn.next;
+                count += 1;
+                let id = flow.id;
+                let key = ((conn.generation as u64) << 32) | s as u64;
+                if flow.window_owed && link.conn.control(&mut made, &mut out, recovery::WINDOW, key, id, flow.recv.limit, 0) {
+                    flow.window_owed = false;
+                }
+                if flow.stop_owed && link.conn.control(&mut made, &mut out, recovery::STOP, key, id, flow.stop_error, 0) {
+                    flow.stop_owed = false;
+                    flow.stop_sent = true;
+                }
+                if flow.reset_owed && link.conn.control(&mut made, &mut out, recovery::RESET, key, id, flow.reset_error, flow.send.sent) {
+                    flow.reset_owed = false;
+                    flow.reset_sent = true;
+                }
+                if !(flow.reset_sent || flow.reset_owed || conn.state == GONE) {
+                    loop {
+                        let end = flow.kept + conn.output.len() as u64;
+                        let ends = conn.response_done;
+                        let offset = match flow.send.next(end, ends, usize::MAX, link.conn.credit()) {
+                            Some((offset, _, _)) => offset,
+                            None => break,
+                        };
+                        let room = link.conn.fits(&made, id, offset);
+                        let (offset, length, last) = match flow.send.next(end, ends, room, link.conn.credit()) {
+                            Some(next) => next,
+                            None => break,
+                        };
+                        if offset < flow.kept {
+                            break;
+                        }
+                        let from = conn.output.start + (offset - flow.kept) as usize;
+                        if from + length > conn.output.end {
+                            break;
+                        }
+                        if !link.conn.stream(&mut made, &mut out, key, id, offset, &conn.output.mem[from..from + length], last) {
+                            break;
+                        }
+                        let fresh = flow.send.wrote(offset, length, last);
+                        link.conn.charge(fresh);
+                        conn.sent = flow.send.sent;
+                    }
+                }
+                if at == first {
+                    break;
+                }
+            }
+            // The stream that was first has had its turn.
+            if first != NONE && (first as usize) < self.conns.len() {
+                let next = self.conns[first as usize].next;
+                if next != NONE {
+                    link.first_stream = next;
+                }
+            }
+            let length = link.conn.end(made, self.now, &mut out);
+            if length == 0 || length > out.len() {
+                break;
+            }
+            if sys::send_to(fd, &out[..length], &link.peer) < 0 {
+                // It is as good as lost, and so would the next be.
+                break;
+            }
+        }
+        self.quic.out = out;
+    }
+
+    /// Tells the client that no new request is taken, and which was the
+    /// last that may be. The connection ends with its last stream.
+    pub fn quic_stop(&mut self, p: usize) {
+        let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() {
+            return;
+        }
+        let link = &mut self.quic.links[l];
+        if link.closing || link.dead {
+            return;
+        }
+        link.closing = true;
+        if link.words_open {
+            let mut frame = [0u8; 12];
+            let size = {
+                let mut number = [0u8; 8];
+                let digits = {
+                    let mut writer = Writer::new(&mut number, 0);
+                    h3::frame::put_number(&mut writer, link.beyond);
+                    writer.length
+                };
+                let mut writer = Writer::new(&mut frame, 0);
+                h3::frame::put_header(&mut writer, h3::frame::GOAWAY, digits as u64);
+                writer.put(&number[..digits]);
+                if writer.full { 0 } else { writer.length }
+            };
+            if size != 0 && link.words_len + size <= WORDS {
+                let at = link.words_len;
+                link.words[at..at + size].copy_from_slice(&frame[..size]);
+                link.words_len = at + size;
+            }
+        }
+        self.enqueue(p);
+    }
+
+    /// A connection is over: its streams end, and it is forgotten.
+    fn quic_end(&mut self, shared: &Shared, p: usize) {
+        let l = self.conns[p].session as usize;
+        self.quic.links[l].dead = true;
+        let mut count = 0u64;
+        loop {
+            let first = self.quic.links[l].first_stream;
+            if first == NONE || (first as usize) >= self.conns.len() || count > STREAMS {
+                break;
+            }
+            let s = first as usize;
+            self.release_backend(shared, s, false);
+            self.close(s);
+            count += 1;
+        }
+        self.quic.links[l].first_stream = NONE;
+        self.quic.links[l].streams = 0;
+        self.close(p);
+    }
+
+    /// Gives back what a connection's slot held, as the slot closes.
+    pub fn quic_release(&mut self, p: usize) {
+        let l = self.conns[p].session as usize;
+        self.conns[p].session = NONE;
+        if l >= self.quic.links.len() {
+            return;
+        }
+        self.quic_disarm(l);
+        self.quic_unlist(l);
+        let shake = self.quic.links[l].shake as usize;
+        if shake != 0 && shake < self.quic.shakes.len() {
+            self.quic.shakes[shake].end();
+            self.quic.shake_free.push(shake as u32);
+        }
+        let link = &mut self.quic.links[l];
+        link.shake = 0;
+        link.dead = true;
+        link.slot = NONE;
+        link.conn.forget();
+        self.quic.link_free.push(l as u32);
+    }
+}

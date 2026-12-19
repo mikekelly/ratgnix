@@ -43,7 +43,7 @@ class Verdict(unittest.TestCase):
 
     def test_checks_actual_bytes(self):
         report = self.verify()
-        self.assertEqual(set(report["theorem_actions"]), verifier.LIBRARY | {"ratgnix", "http", "h2", "tls"})
+        self.assertEqual(set(report["theorem_actions"]), verifier.LIBRARY | {"ratgnix", "http", "h2", "h3", "tls", "quic"})
         self.assertIn("h2", report["test_programs"]["h2check"]["theorem_actions"])
         self.program.write_bytes(b"substituted")
         with self.assertRaisesRegex(ValueError, "differs"):

@@ -29,7 +29,7 @@ class Startup(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn(b"listen", result.stderr)
 
-    def test_preflight_rejects_unimplemented_transport(self):
+    def test_preflight_reads_what_a_quic_listener_needs(self):
         text = """http { server {
             listen 127.0.0.1:8443 quic;
             ssl_certificate missing.pem;
@@ -37,7 +37,7 @@ class Startup(unittest.TestCase):
         } }"""
         result = self.run_config(text, options=("-t",))
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn(b"quic listeners are not implemented", result.stderr)
+        self.assertIn(b"cannot read", result.stderr)
         self.assertNotIn(b"configuration is valid", result.stderr)
 
     def test_preflight_shows_process_wide_resources(self):

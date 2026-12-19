@@ -5,7 +5,9 @@ rattle_binary(
     name = "ratgnix",
     deps = [
         "//crates/h2",
+        "//crates/h3",
         "//crates/http",
+        "//crates/quic",
         "//crates/tls",
         "@rattle//library/std",
     ],

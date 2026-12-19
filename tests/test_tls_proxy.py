@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import socket
 import struct
@@ -776,16 +777,24 @@ class Preflight(Secure):
                     self.assertIn(said, done.stderr)
                     self.assertNotIn(b"configuration is valid", done.stderr)
 
-    def test_quic_is_refused_and_plain_listeners_reserve_nothing(self):
+    def test_quic_listeners_reserve_their_own_and_plain_ones_nothing(self):
         certificate, key, _ = self.identity()
         done = self.check(certificate, key, listen="quic")
-        self.assertEqual(done.returncode, 1, done.stderr)
-        self.assertIn(b"quic listeners are not implemented", done.stderr)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(b"configuration is valid", done.stderr)
+        # Half of sixteen slots for each of two workers, and three
+        # handshakes at once for each.
+        self.assertRegex(done.stderr, rb"quic_connections=16 quic_handshakes=6 quic_bytes=[1-9][0-9]{5}\n")
+        self.assertIn(b"tls_states=0 tls_bytes=0\n", done.stderr)
+        # The longer the chain that is sent, the more each handshake keeps.
+        first = int(re.search(rb"quic_bytes=([0-9]+)", done.stderr).group(1))
         path = os.path.join(self.directory, "plain.conf")
         with open(path, "w") as out:
             out.write("http { server { listen 127.0.0.1:%d; } }" % free_port())
         done = subprocess.run([BINARY, "-t", "-c", path], capture_output=True, timeout=20)
         self.assertIn(b"tls_states=0 tls_bytes=0\n", done.stderr)
+        self.assertIn(b"quic_connections=0 quic_handshakes=0 quic_bytes=0\n", done.stderr)
+        self.assertGreater(first, 16 * 20000)
 
 
 class Noise(Secure):

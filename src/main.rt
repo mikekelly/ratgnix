@@ -68,12 +68,6 @@ fn main() -> ExitCode {
         }
     };
     // Preflight must reject the same unsupported features as a real start.
-    for listener in &parsed.listeners {
-        if listener.transport == config::Transport::Quic {
-            say("ratgnix: quic listeners are not implemented yet\n");
-            return ExitCode::FAILURE;
-        }
-    }
     let (curve, identities) = match identities(&parsed, &config) {
         Ok(found) => found,
         Err(message) => {
@@ -99,7 +93,7 @@ fn main() -> ExitCode {
     };
     if check_only {
         say("ratgnix: configuration is valid\n");
-        resources(&parsed, workers);
+        resources(&parsed, workers, &identities);
         return ExitCode::SUCCESS;
     }
     serve(parsed, workers, curve, identities)
@@ -151,7 +145,7 @@ fn identities(parsed: &config::Config, config: &str) -> Result<(Option<Table>, V
 
 /// These are the configured payload sizes, not the resident set. The
 /// runtime, stacks, allocator, configuration and kernel use more memory.
-fn resources(parsed: &config::Config, workers: usize) {
+fn resources(parsed: &config::Config, workers: usize, identities: &[Option<Identity>]) {
     let buffers = workers * parsed.connections * (2 * config::BUFFER);
     let mut history = 0usize;
     let idle = idle::bytes(parsed) * workers;
@@ -170,6 +164,15 @@ fn resources(parsed: &config::Config, workers: usize) {
         workers * slots, workers * sessions, workers * http2));
     let (states, bytes) = worker::secure_storage(parsed);
     say(&format!("ratgnix: tls_states={} tls_bytes={}\n", workers * states, workers * bytes));
+    let mut chain = 0;
+    for identity in identities {
+        if let Some(identity) = identity {
+            chain = chain.max(identity.chain.len());
+        }
+    }
+    let (connections, handshakes, bytes) = worker::quic_storage(parsed, chain);
+    say(&format!("ratgnix: quic_connections={} quic_handshakes={} quic_bytes={}\n",
+        workers * connections, workers * handshakes, workers * bytes));
 }
 
 /// Open and register every listener and allocate every worker before
@@ -181,7 +184,13 @@ fn serve(parsed: config::Config, workers: usize, curve: Option<Table>, identitie
     for _ in 0..workers {
         let mut mine = Vec::with_capacity(parsed.listeners.len());
         for listener in &parsed.listeners {
-            let made = sys::listen(&listener.address, 4096);
+            // QUIC's listeners are sockets for datagrams. Each worker has
+            // its own, and the kernel gives all of one client's to one.
+            let made = if listener.transport == config::Transport::Quic {
+                sys::datagrams(&listener.address)
+            } else {
+                sys::listen(&listener.address, 4096)
+            };
             if made < 0 {
                 failed = true;
                 break;

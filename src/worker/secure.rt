@@ -84,7 +84,7 @@ impl Secure {
 }
 
 /// Whether a server has this name, by the rules that match a Host.
-fn named(shared: &Shared, server: usize, name: &[u8]) -> bool {
+pub fn named(shared: &Shared, server: usize, name: &[u8]) -> bool {
     for own in &shared.config.servers[server].names {
         if own.len() > 2 && own[0] == b'*' {
             let suffix = &own[1..];

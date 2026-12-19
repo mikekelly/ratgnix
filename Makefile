@@ -30,7 +30,8 @@ dev fast:
 	mkdir -p $(OUT)
 	$(RATTLE)/build/rattle build --unproved $(flags) --crate-name ratgnix \
 		--library-crates core,os,access,heap,global,alloc,std \
-		--output $(OUT)/ratgnix-$@ $(inputs) $(crates) $(secure) ratgnix=src/main.rt,core,std,http,h2,tls
+		--output $(OUT)/ratgnix-$@ $(inputs) $(crates) $(h3) $(secure) $(quic) \
+		ratgnix=src/main.rt,core,std,http,h2,h3,tls,quic
 
 # The harnesses that tests drive: see each one's first lines under tools.
 h1check:

@@ -20,6 +20,7 @@ use http::response::{self, Response};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod http2;
+mod http3;
 mod secure;
 
 /// The least free space worth moving payload into.
@@ -35,6 +36,9 @@ const BACKEND: u8 = 2;
 /// it reads and writes through its connection. See `http2`.
 const H2: u8 = 3;
 const STREAM: u8 = 4;
+/// A QUIC connection, which has no socket of its own: its datagrams come
+/// by its listener's. Its request streams are `STREAM` slots too.
+const QUIC: u8 = 5;
 
 // A client's states.
 const HEAD: u8 = 0;
@@ -47,6 +51,9 @@ const ACTIVE: u8 = 5;
 const IDLE: u8 = 6;
 // A client whose response is sent and whose request body is still coming.
 const DRAIN: u8 = 7;
+/// A stream of a QUIC connection that is given up, and has nothing left
+/// but its place until the client has let go of it too.
+const GONE: u8 = 8;
 
 // What an exchange is waiting for, which decides what a timeout means.
 const ON_BACKEND: u8 = 0;
@@ -467,6 +474,9 @@ pub struct Worker {
     /// them, and the ones not in use.
     secures: Vec<secure::Secure>,
     secure_free: Vec<u32>,
+    /// What QUIC connections and their streams keep, if any listener
+    /// takes them.
+    quic: http3::State,
 }
 
 /// The framing of a request's body as it lies in the client's input. A
@@ -678,6 +688,12 @@ pub fn secure_storage(config: &Config) -> (usize, usize) {
     (count, count * (std::mem::size_of::<secure::Secure>() + std::mem::size_of::<u32>() + 2 * secure::RAW))
 }
 
+/// How many QUIC connections and handshakes a worker reserves, and their
+/// bytes. `chain` is the length of the longest certificate chain.
+pub fn quic_storage(config: &Config, chain: usize) -> (usize, usize, usize) {
+    http3::storage(config, chain)
+}
+
 /// Per-worker fixed array payloads. Account separately for slot records,
 /// free and ready lists, and the detached buffer handles. Session records
 /// include the HPACK entry ring but own two additional byte allocations.
@@ -759,6 +775,7 @@ impl Worker {
             secure_free.push((secure_count - 1 - i) as u32);
             i += 1;
         }
+        let quic = http3::State::reserved(shared, &listeners)?;
         let now = sys::now_ms()?;
         let mut worker = Worker {
             poller: poller as u32,
@@ -789,22 +806,29 @@ impl Worker {
             block: vec![0u8; if session_count != 0 { http2::HEAD_BLOCK } else { 0 }],
             secures,
             secure_free,
+            quic,
         };
         worker.accept_more(true);
-        if worker.poll_failed {
+        if worker.poll_failed || !worker.quic_watch() {
             return None;
         }
         Some(worker)
     }
 
     /// Starts or stops watching the listeners. A full worker stops, so that
-    /// new connections wait in the kernel's backlog.
+    /// new connections wait in the kernel's backlog. A socket that
+    /// datagrams come by is always watched: they are for connections
+    /// there are already, too.
     fn accept_more(&mut self, on: bool) {
         if on == self.accepting {
             return;
         }
         let mut i = 0;
         while i < self.listeners.len() {
+            if self.quic_listens(i) {
+                i += 1;
+                continue;
+            }
             let changed = if on {
                 sys::watch_level(self.poller, self.listeners[i], LISTENER_TOKEN | i as u64)
             } else {
@@ -823,15 +847,20 @@ impl Worker {
         let ok = self.run_loop(shared);
         // File descriptors belong to the process, not the worker thread.
         // A failed worker or a forced stop can leave live slots behind.
-        for &fd in &self.listeners {
-            sys::close(fd);
+        let mut i = 0;
+        while i < self.listeners.len() {
+            if !self.quic_listens(i) {
+                sys::close(self.listeners[i]);
+            }
+            i += 1;
         }
+        self.quic_shut();
         for conn in self.conns.iter_mut() {
             if conn.kind != FREE {
                 if let Some(held) = conn.held.take() {
                     shared.health[conn.group as usize].finish(held, None);
                 }
-                if conn.kind != STREAM {
+                if conn.kind != STREAM && conn.kind != QUIC {
                     sys::close(conn.fd);
                 }
             }
@@ -850,7 +879,7 @@ impl Worker {
                 return false;
             }
             let due = self.next_sweep.min(self.stop_deadline);
-            let timeout = if self.ready.is_empty() { due.saturating_sub(self.now).min(100) as u32 } else { 0 };
+            let timeout = if self.ready.is_empty() { due.saturating_sub(self.now).min(self.quic_wait()) as u32 } else { 0 };
             let count = sys::wait(self.poller, &mut events, timeout);
             if count < 0 && count != sys::EINTR {
                 return false;
@@ -859,6 +888,7 @@ impl Worker {
                 Some(now) if now >= self.now => now,
                 _ => return false,
             };
+            self.quic_tick(shared);
             let mut listeners = 0u32;
             let mut i = 0;
             while (i as isize) < count {
@@ -908,10 +938,16 @@ impl Worker {
                 self.sweep(shared);
                 self.next_sweep = self.now.saturating_add(SWEEP_MS);
             }
-            while listeners != 0 && self.accepting && !self.stopping {
+            while listeners != 0 {
                 let index = listeners.trailing_zeros() as usize;
                 listeners &= listeners - 1;
-                self.accept(shared, index);
+                if self.quic_listens(index) {
+                    // Datagrams are read while the worker is full and
+                    // while it stops: its connections live by them.
+                    self.quic_receive(shared, index);
+                } else if self.accepting && !self.stopping {
+                    self.accept(shared, index);
+                }
             }
             // Each queued slot gets one bounded step, in turn. A slot that
             // wants another goes on the other queue, for the next pass.
@@ -952,7 +988,11 @@ impl Worker {
         self.accept_more(false);
         let mut i = 0;
         while i < self.listeners.len() {
-            sys::close(self.listeners[i]);
+            // A socket for datagrams stays until the worker ends: the
+            // connections it has are still to be finished.
+            if !self.quic_listens(i) {
+                sys::close(self.listeners[i]);
+            }
             i += 1;
         }
         self.listeners.clear();
@@ -968,6 +1008,8 @@ impl Worker {
             } else if conn.kind == H2 {
                 // Its streams run to their ends, and no more are taken.
                 self.h2_goaway(i, h2::frame::NO_ERROR);
+            } else if conn.kind == QUIC {
+                self.quic_stop(i);
             }
             i += 1;
         }
@@ -1073,9 +1115,15 @@ impl Worker {
             return;
         }
         if kind == STREAM {
+            if self.h3_lingers(index) {
+                // Its client has yet to let go of it.
+                return;
+            }
             self.stream_closing(index);
         } else if kind == H2 {
             self.session_release(index);
+        } else if kind == QUIC {
+            self.quic_release(index);
         }
         if kind != BACKEND {
             self.clients -= 1;
@@ -1085,7 +1133,7 @@ impl Worker {
             let state = self.conns[index].state;
             self.tls_end(index, kind == H2 || state == HEAD);
         }
-        if kind != STREAM {
+        if kind != STREAM && kind != QUIC {
             sys::close(self.conns[index].fd);
         }
         self.detach(index);
@@ -1185,6 +1233,7 @@ impl Worker {
         match self.conns[index].kind {
             CLIENT | STREAM => self.client_step(shared, index),
             H2 => self.h2_step(shared, index),
+            QUIC => self.quic_step(shared, index),
             BACKEND => {
                 if self.conns[index].state == IDLE {
                     // Its client may have completed the exchange earlier in
@@ -1614,7 +1663,7 @@ impl Worker {
                 let client = &self.conns[c];
                 let head = &client.input.mem[..head_len];
                 let over = if client.kind == STREAM { &self.conns[client.parent as usize] } else { client };
-                let secure = over.secure != NONE;
+                let secure = over.secure != NONE || over.kind == QUIC;
                 let values = Values {
                     proxy_host: &location.upstream,
                     remote_addr: &client.remote[..client.remote_len as usize],
@@ -1758,17 +1807,24 @@ impl Worker {
     /// byte of it is on the wire, the only safe failure signal is a close.
     fn fail_exchange(&mut self, shared: &Shared, c: usize, status: u16) {
         self.release_backend(shared, c, false);
+        let quic = self.quic_parent(c).is_some();
         let conn = &mut self.conns[c];
         if conn.sent > conn.interim_len {
             self.close(c);
             return;
         }
-        conn.output.start = 0;
-        conn.output.end = 0;
-        conn.framed = 0;
-        if conn.kind == CLIENT && conn.sent != 0 && conn.sent < conn.interim_len {
-            // An interrupted interim head must finish before the error.
-            conn.output.put(&CONTINUE[conn.sent as usize..]);
+        if quic {
+            // Its output is also what is sent again, so what has gone
+            // stays in it.
+            self.h3_rewind(c);
+        } else {
+            conn.output.start = 0;
+            conn.output.end = 0;
+            conn.framed = 0;
+            if conn.kind == CLIENT && conn.sent != 0 && conn.sent < conn.interim_len {
+                // An interrupted interim head must finish before the error.
+                conn.output.put(&CONTINUE[conn.sent as usize..]);
+            }
         }
         self.local(shared, c, status, usize::MAX, true);
     }
@@ -1926,13 +1982,24 @@ impl Worker {
                 }
             }
             if self.conns[c].response_head && !self.conns[c].response_done {
+                // On an HTTP/3 stream, content of a length not known ahead
+                // goes in a frame for each part that is moved.
+                let wraps = self.h3_wraps(c);
                 let mut out = std::mem::replace(&mut self.conns[c].output, Buf::empty());
+                let opened = if wraps { http3::frame_open(&mut out) } else { 0 };
                 let chunked = self.conns[c].chunk_out;
                 let mut decoder = self.conns[c].response_body;
                 let backend = &mut self.conns[b];
                 let mut cursor = backend.input.start;
                 let end = backend.input.end;
-                let mut state = transfer(&backend.input.mem[..end], &mut cursor, &mut out, &mut decoder, chunked);
+                let mut state = if opened == usize::MAX {
+                    body::MORE
+                } else {
+                    transfer(&backend.input.mem[..end], &mut cursor, &mut out, &mut decoder, chunked)
+                };
+                if wraps {
+                    http3::frame_close(&mut out, opened);
+                }
                 if cursor != backend.input.start {
                     progress = true;
                     let count = cursor - backend.input.start;
@@ -2025,6 +2092,7 @@ impl Worker {
 
         let framing = response::response_body(self.conns[c].to_head, self.response.status, self.response.has_length, self.response.chunked);
         let unknown_length = framing == response::BY_CHUNKS || framing == response::BY_CLOSE;
+        let quic = self.quic_parent(c).is_some();
         let conn = &mut self.conns[c];
         let stream = conn.kind == STREAM;
         // A stream's frames say where its body ends.
@@ -2064,7 +2132,13 @@ impl Worker {
             let head = &backend.input.mem[start..start + end];
             let length = out.end;
             let mut writer = Writer::new(&mut out.mem, length);
-            if stream {
+            if quic {
+                // Content of a known length is one frame, begun here.
+                let known = framing == response::BY_LENGTH && self.response.length > 0;
+                if !http3::response_frames(&mut writer, head, &self.response, &location.added, known) {
+                    writer.full = true;
+                }
+            } else if stream {
                 if !http2::response_frames(&mut writer, &mut self.block, id, head, &self.response, &location.added, ends) {
                     writer.full = true;
                 }
@@ -2077,7 +2151,9 @@ impl Worker {
             }
             full
         };
-        if stream && !full {
+        if quic {
+            self.h3_responds(c, unknown_length && !full);
+        } else if stream && !full {
             self.conns[c].framed += out.end - before;
             self.conns[c].end_queued = ends;
         }
@@ -2350,9 +2426,16 @@ impl Worker {
             self.h2_expire(shared, index);
             return;
         }
+        if conn.kind == QUIC {
+            // Its own timers end it.
+            return;
+        }
         match conn.state {
             HEAD => {
-                if conn.input.len() > 0 && conn.kind == CLIENT {
+                if conn.kind == STREAM {
+                    // Only a stream of HTTP/3 waits for its head.
+                    self.h3_late(shared, index);
+                } else if conn.input.len() > 0 && conn.kind == CLIENT {
                     // A head that never finished.
                     self.refuse(shared, index, 408);
                 } else {

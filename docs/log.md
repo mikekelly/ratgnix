@@ -367,3 +367,44 @@ The new paths are tested against the Python reference at the lengths around eigh
 - The client's `SETTINGS_MAX_FIELD_SECTION_SIZE` is read and not kept to.
 - Each request field is copied once more than HTTP/2's is.
 - curl is the only client that was not written here, and only on the unproved build. No browser has been tried.
+
+
+## 2026-12-19 · HTTP/3 behind a UDP listener
+
+### What was built
+
+`listen ... quic` is served. [`src/worker/http3.rt`](../src/worker/http3.rt), about 2,250 lines, is the UDP sockets, the tables that find a datagram's connection, the timers, and what joins [`crates/quic`](../crates/quic) and [`crates/h3`](../crates/h3) to the code that already carries an exchange for HTTP/1.1 and HTTP/2. The exchange code learned nothing new but where a stream's bytes go: `flush`, `respond`, `pump`, `close` and the timeout each ask whether the stream's parent is a QUIC connection. [The design](design.md#http3-in-the-worker) says what it does.
+
+### Decisions
+
+- **A stream is a slot, as for HTTP/2.** A QUIC connection is a client slot with no buffers and no socket of its own, and each request stream is another slot with the two buffers of any exchange. Routing, backends, retries, `100 Continue`, timeouts and local responses are then the same code for three transports, and `worker_connections` bounds all three at once.
+- **The buffer is the retransmit store.** A response's frames stay in the stream's output buffer until they are acknowledged, so nothing is copied to be kept and nothing is allocated. The cost is 32 KiB on its way for each stream.
+- **A connection ID names its slot.** Finding a connection is an index and a comparison, with no table to fill. The slot number is combined with a number made up at startup, and half the ID is random, so IDs are not in any order. Nothing rests on their being secret: a packet must also come from the connection's address and open under its keys.
+- **A connection stays at its address.** What names a connection and comes from elsewhere is dropped. That is no migration, which was not planned, and it also means that no one can turn a connection's answers towards a victim by learning its ID.
+- **No room is not an error.** A packet that opens a stream the worker has no slot for is not acknowledged, and the client sends it again. HTTP/2 must refuse such a stream, because TCP has already taken its bytes. QUIC can simply not have heard it.
+- **A stream given up keeps its slot until the client lets go.** The buffers and the backend go at once. The slot waits for the client to acknowledge the reset and to end its side, for 5 seconds. Without that wait a client could open streams, have each given up, and so hold many more than 128 places in the connection's state.
+- **Half the handshake memory is for clients with a token.** A worker has memory for `worker_connections` / 8 + 1 handshakes. From half of them in use, a first packet without a token gets `Retry` and costs nothing more. Clients that only say hello can then hold half the memory at most, and for `client_header_timeout` at most.
+
+### What the tests found
+
+- **A client back from `Retry` was not heard.** After a `Retry` a client writes to the ID that the `Retry` named until it has the server's own. The connection read first packets addressed to its own ID or to the client's first one, and so dropped these. The harness for `crates/quic` had hidden it by taking the `Retry`'s ID as the connection's own, which the worker cannot do, since its IDs name slots. curl failed with a protocol error, and the test client timed out. The connection now knows the ID that sent its client away, and the harness uses an ID apart from it like the worker.
+- **A field section as long as the settings allow could not arrive.** The longest section and the start of its frame are three bytes more than a stream's window, and the window only moved as content was passed on. The window now also moves when everything that came has been read and the client is near its limit. Found while writing the test for the longest section.
+- **The rest were the tests' faults**: a client written here that sends past its window when the proxy's does not let it, a clock that the test pipe moved on while a test read from it, and two counts of what a worker of 16 slots has room for.
+
+### Evidence
+
+- 47 tests in [`tests/test_h3_proxy.py`](../tests/test_h3_proxy.py), against the proxy on a real UDP socket with a backend behind it. Requests and bodies of every framing in both directions up to 300 KB. 120 streams at once, and 300 requests on a connection whose first limit is 128. Every refusal, reset and connection error of the earlier stages again, now with backends that fail in each way. Both windows in both directions. A full worker, `keepalive_requests`, `Retry` under pressure with each wrong token, a handshake pool that fills and comes back. Idle and keep-alive, late heads and bodies, a silent backend, `SIGTERM`. Version negotiation, packets from another address, 300 datagrams of noise, two workers, and loss, repetition and reordering of a tenth of the datagrams each way.
+- A connection of streams at random, 60 times, after which the worker must have room for exactly as many requests as before. Six more seeds of 150 connections each, and twelve seeds of loss, passed.
+- curl 8.14 with `--http3-only`, on the builder only: 3 MB down, 900 KB up three ways, `HEAD`, several requests on one connection, and a request that is sent away with `Retry` first.
+- `tests/test_quic.py` has the keep-alive and the `Retry` ID. The whole suite is 500 tests and passes on the unproved build in 265 s.
+
+### Known gaps
+
+- Nothing has measured it properly. The benchmark has no HTTP/3 client yet. A first reading with curl, which does half the work on the builder's same two cores: one stream over loopback moves 50 MB/s down and 41 MB/s up, where cleartext HTTP/1.1 through the same proxy to the same origin moves 900 MB/s down and 146 MB/s up.
+- Only curl has been tried, and the hosted job's curl has no HTTP/3, so there only the clients written here run.
+- One stream is slow over a long path: 32 KiB on its way at once, a 16 KiB window for uploads, and bytes that come out of order are not kept.
+- A client whose address changes loses its connection, and a NAT that forgets a quiet client does that to it. There is no stateless reset to tell it so.
+- A full worker lets a client wait where `H3_REQUEST_REJECTED` would let it try elsewhere.
+- Each worker has a socket of its own and the kernel shares datagrams out by the client's address. Nothing steers by connection ID.
+- Finding a stream walks its connection's streams, 128 at most.
+
