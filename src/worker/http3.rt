@@ -1090,7 +1090,9 @@ impl Worker {
         link.begin(p, shake, peer, &datagram[from..to]);
         link.idle = idle;
         self.quic_list(l);
-
+        if p >= self.conns.len() {
+            return;
+        }
         let generation = self.conns[p].generation;
         let mut slot = Conn::new();
         // A slot may be reused while its last turn is still queued.
@@ -2334,6 +2336,9 @@ impl Worker {
         }
         let state = self.conns[s].state;
         self.enqueue(p);
+        if s >= self.conns.len() || s >= self.quic.flows.len() || l >= self.quic.links.len() {
+            return false;
+        }
         let flow = &mut self.quic.flows[s];
         if state == GONE && !flow.over() {
             // Its time is up, and the client has not let go of it.
@@ -2516,7 +2521,7 @@ impl Worker {
                 self.enqueue(p);
                 break;
             }
-            rounds += 1;
+            rounds = rounds.saturating_add(1);
             if l >= self.quic.links.len() {
                 break;
             }

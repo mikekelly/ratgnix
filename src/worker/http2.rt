@@ -848,11 +848,16 @@ impl Worker {
                     break;
                 }
             };
-            if !room(&mut out, need) || out.space() < STREAM_RESERVE + frame::HEADER {
+            if !room(&mut out, need) {
                 reason = FOR_SPACE;
                 break;
             }
-            let mut size = out.space() - STREAM_RESERVE - frame::HEADER;
+            let space = out.space();
+            if space < STREAM_RESERVE + frame::HEADER {
+                reason = FOR_SPACE;
+                break;
+            }
+            let mut size = space - STREAM_RESERVE - frame::HEADER;
             if size > left {
                 size = left;
             }
@@ -1089,7 +1094,7 @@ impl Worker {
         let mut wrote_any = false;
         let mut rounds = 0;
         loop {
-            rounds += 1;
+            rounds = rounds.saturating_add(1);
             let mut progress = false;
             let wrote = self.flush(p);
             if p >= self.conns.len() || session >= self.sessions.len() {
@@ -1327,7 +1332,7 @@ impl Worker {
             }
             self.conns[p].input.consume(size);
             progress = true;
-            count += 1;
+            count = count.saturating_add(1);
             let state = &mut self.sessions[session];
             let gained = state.useful.saturating_sub(before_useful);
             state.noise = state.noise.saturating_add(size as u64).saturating_sub(gained.saturating_mul(8));
@@ -1509,16 +1514,18 @@ impl Worker {
         // Padding is used up as it comes.
         conn.credit = conn.credit.saturating_add((length - count) as i64);
         if wanted {
-            if from <= to && to <= self.conns[p].input.mem.len() && self.conns[s].input.space() >= to - from {
-                let mut input = std::mem::replace(&mut self.conns[s].input, Buf::empty());
+            let mut input = std::mem::replace(&mut self.conns[s].input, Buf::empty());
+            let ok = p < self.conns.len() && from <= to && to <= self.conns[p].input.mem.len() && input.space() >= to - from;
+            if ok {
                 input.put(&self.conns[p].input.mem[from..to]);
-                self.conns[s].input = input;
-                self.conns[s].fed = true;
-                let state = &mut self.sessions[session];
-                state.useful = state.useful.saturating_add(count as u64);
-            } else {
+            }
+            self.conns[s].input = input;
+            if !ok {
                 return self.stream_error(shared, p, s, frame::INTERNAL_ERROR);
             }
+            self.conns[s].fed = true;
+            let state = &mut self.sessions[session];
+            state.useful = state.useful.saturating_add(count as u64);
         }
         if ends {
             return self.stream_ended(shared, p, s);

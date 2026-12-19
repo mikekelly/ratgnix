@@ -941,7 +941,7 @@ impl Worker {
                     Some(event) => event,
                     None => return false,
                 };
-                i += 1;
+                i = i.saturating_add(1);
                 if token == STOP_TOKEN {
                     shared.stopping.store(true, Ordering::Relaxed);
                     continue;
@@ -1889,6 +1889,12 @@ impl Worker {
             let full = {
                 let mut out = std::mem::replace(&mut self.conns[b].output, Buf::empty());
                 let client = &self.conns[c];
+                if head_len > client.input.mem.len() {
+                    self.conns[b].output = out;
+                    self.release_backend(shared, c, false);
+                    self.fail_exchange(shared, c, 500);
+                    return;
+                }
                 let head = &client.input.mem[..head_len];
                 let parent = client.parent as usize;
                 let over = if client.kind == STREAM && parent < self.conns.len() { &self.conns[parent] } else { client };
@@ -2687,6 +2693,9 @@ impl Worker {
                 self.enqueue(c);
                 break;
             }
+        }
+        if c >= self.conns.len() {
+            return;
         }
         let conn = &mut self.conns[c];
         conn.client_timers(server, self.now, true, client_read, client_wrote);
