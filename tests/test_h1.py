@@ -67,6 +67,13 @@ def strict_head(head):
 
 
 class Requests(unittest.TestCase):
+    def test_authority_forms(self):
+        hosts = ["[::]", "[::1]:65535", "[2001:db8:1:2:3:4:5:6]:80",
+                 "[::ffff:192.0.2.1]", "example.test:00080", "ex%41mple.test", "example.test:0"]
+        for host, found in zip(hosts, check_requests([request(host=h) for h in hosts])):
+            self.assertEqual(found["status"], b"0", host)
+            self.assertEqual(found["authority"], host.encode(), host)
+
     def test_accepted(self):
         found = check("request", b"POST /a/b?c=d HTTP/1.1\r\nhOsT: Example.test:8080\r\nContent-Length: 0012\r\nX-A:  padded \t\r\n\r\nrest")
         self.assertEqual(found["status"], b"0")
@@ -145,7 +152,8 @@ class Requests(unittest.TestCase):
             self.assertEqual((lengths, codings), ([found["length"]], []), data)
         else:
             self.assertEqual((lengths, codings), ([], []), data)
-        for gone in (b"connection", b"keep-alive", b"proxy-connection", b"te", b"upgrade", b"trailer", b"expect"):
+        for gone in (b"connection", b"keep-alive", b"proxy-connection", b"proxy-authorization",
+                     b"te", b"upgrade", b"trailer", b"expect"):
             self.assertNotIn(gone, names, data)
         # Every field that was passed on was in the request, byte for byte.
         kept = [(name.lower(), value) for kind, name, value in found["fields"] if kind in (0, 3)]

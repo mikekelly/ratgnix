@@ -84,6 +84,11 @@ pub fn known(name: &[u8]) -> u8 {
         15 if chars::same(name, b"x-forwarded-for") => F_FORWARDED_FOR,
         16 if chars::same(name, b"proxy-connection") => F_HOP,
         17 if chars::same(name, b"transfer-encoding") => F_TRANSFER_ENCODING,
+        // The upstream is an origin. We do not participate in chained
+        // proxy authentication (RFC 9110 sections 11.7.1 through 11.7.3).
+        18 if chars::same(name, b"proxy-authenticate") => F_HOP,
+        19 if chars::same(name, b"proxy-authorization") => F_HOP,
+        25 if chars::same(name, b"proxy-authentication-info") => F_HOP,
         _ => OTHER,
     }
 }
@@ -274,8 +279,8 @@ pub fn same_name(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-/// A host with an optional port: a name or an IPv4 address, or an IPv6
-/// literal in brackets, then optionally a colon and up to five digits.
+/// Accept a nonempty reg-name or a bracketed IPv6 literal. A colon
+/// introduces a numeric port of one to five digits in the TCP range.
 pub fn valid_host(host: &[u8]) -> bool {
     let length = host.len();
     if length == 0 || length > 255 {
@@ -287,13 +292,24 @@ pub fn valid_host(host: &[u8]) -> bool {
         while i < length && (chars::is(host[i], chars::HEX) || host[i] == b':' || host[i] == b'.') {
             i += 1;
         }
-        if i == 1 || i >= length || host[i] != b']' {
+        if i <= 1 || i >= length || host[i] != b']' {
             return false;
+        }
+        match std::str::from_utf8(&host[1..i]) {
+            Ok(ip) if ip.parse::<std::net::Ipv6Addr>().is_ok() => {}
+            _ => return false,
         }
         i += 1;
     } else {
         while i < length && chars::is(host[i], chars::HOST) {
-            i += 1;
+            if host[i] == b'%' {
+                if length - i < 3 || !chars::is(host[i + 1], chars::HEX) || !chars::is(host[i + 2], chars::HEX) {
+                    return false;
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
         }
         if i == 0 {
             return false;
@@ -302,10 +318,13 @@ pub fn valid_host(host: &[u8]) -> bool {
     if i == length {
         return true;
     }
-    if host[i] != b':' || length - i > 6 {
+    if host[i] != b':' || length - i < 2 || length - i > 6 {
         return false;
     }
     i += 1;
+    if length - i == 5 && host[i..] > b"65535"[..] {
+        return false;
+    }
     while i < length {
         if !chars::is(host[i], DIGIT) {
             return false;

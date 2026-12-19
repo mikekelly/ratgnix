@@ -337,7 +337,9 @@ class Origin:
             self._reply(
                 conn,
                 200,
-                [("Connection", "X-Hop"), ("X-Hop", "1"), ("Keep-Alive", "timeout=5"), ("X-Keep", "yes"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")],
+                [("Connection", "X-Hop"), ("X-Hop", "1"), ("Keep-Alive", "timeout=5"),
+                 ("Proxy-Authenticate", "Basic"), ("Proxy-Authentication-Info", "test=value"),
+                 ("WWW-Authenticate", "Basic"), ("X-Keep", "yes"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")],
                 b"fields\n",
             )
             return True

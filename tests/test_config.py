@@ -50,6 +50,8 @@ class Config(unittest.TestCase):
             "proxy_set_header Content-Length 1",
             "proxy_set_header TRANSFER-ENCODING chunked",
             "proxy_set_header Upgrade x",
+            "proxy_set_header Host [abc]",
+            "proxy_set_header Host example.test:65536",
             "proxy_set_header Host a; proxy_set_header hOsT b",
             'proxy_set_header Host "two words"',
             "proxy_set_header Host $proxy_add_x_forwarded_for",

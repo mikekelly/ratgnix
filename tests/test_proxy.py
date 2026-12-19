@@ -146,7 +146,8 @@ class Forwarding(ProxyCase):
                     ("X-Secret", "1"),
                     ("Keep-Alive", "timeout=5"),
                     ("Proxy-Connection", "keep-alive"),
-                    ("Proxy-Authorization", "Basic eA=="),
+                    ("pRoXy-AuThOrIzAtIoN", "Basic eA=="),
+                    ("Authorization", "Bearer application-token"),
                     ("TE", "trailers"),
                     ("Upgrade", "websocket"),
                     ("X-Kept", "yes"),
@@ -154,8 +155,9 @@ class Forwarding(ProxyCase):
             )
         )
         names = [name.lower() for name, _ in seen["headers"]]
-        for gone in ("x-secret", "keep-alive", "proxy-connection", "te", "upgrade"):
+        for gone in ("x-secret", "keep-alive", "proxy-connection", "proxy-authorization", "te", "upgrade"):
             self.assertNotIn(gone, names)
+        self.assertIn(["Authorization", "Bearer application-token"], seen["headers"])
         self.assertIn("x-kept", names)
 
     def test_response_hop_fields_stay_behind(self):
@@ -163,6 +165,9 @@ class Forwarding(ProxyCase):
         self.assertEqual(found.status, 200)
         self.assertEqual(found.all("X-Hop"), [])
         self.assertEqual(found.all("Keep-Alive"), [])
+        self.assertEqual(found.all("Proxy-Authenticate"), [])
+        self.assertEqual(found.all("Proxy-Authentication-Info"), [])
+        self.assertEqual(found.all("WWW-Authenticate"), ["Basic"])
         self.assertEqual(found.all("X-Keep"), ["yes"])
         self.assertEqual(found.all("Set-Cookie"), ["a=1", "b=2"])
 
