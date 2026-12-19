@@ -1511,20 +1511,29 @@ impl Worker {
                 return self.stream_error(shared, p, s, frame::FLOW_CONTROL_ERROR);
             }
         }
-        // A stream that the proxy itself is answering has no use for a body.
-        let wanted = self.conns[s].state == EXCHANGE && count > 0;
+        // A stream that the proxy itself is answering, or whose backend has
+        // already sent a response head while this connection holds a frame
+        // back, has no use for more body bytes.
+        let mut wanted = self.conns[s].state == EXCHANGE && !self.conns[s].drop_body && count > 0;
         if wanted && !self.stream_fits(s, count) {
             if session >= self.sessions.len() || s >= self.conns.len() {
                 return STOP;
             }
-            // The frame waits here until the stream has moved its body on.
-            self.sessions[session].blocked = s as u32;
-            if self.conns[s].response_done {
-                // Its backend has answered and is not taking the rest:
-                // the stream decides whether to go on waiting for it.
-                self.enqueue(s);
+            if self.conns[s].response_head {
+                self.conns[s].drop_body = true;
+                self.conns[s].reusable = false;
+                self.conns[s].request_done = true;
+                wanted = false;
+            } else {
+                // The frame waits here until the stream has moved its body on.
+                self.sessions[session].blocked = s as u32;
+                if self.conns[s].response_done {
+                    // Its backend has answered and is not taking the rest:
+                    // the stream decides whether to go on waiting for it.
+                    self.enqueue(s);
+                }
+                return WAIT;
             }
-            return WAIT;
         }
         if !self.h2_counted(shared, p, length) {
             return STOP;

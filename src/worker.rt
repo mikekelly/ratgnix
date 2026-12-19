@@ -254,6 +254,7 @@ struct Conn {
     idempotent: bool,
     request_body: Decoder,
     request_done: bool,
+    drop_body: bool,
     response_head: bool,
     response_body: Decoder,
     response_done: bool,
@@ -358,6 +359,7 @@ impl Conn {
             idempotent: false,
             request_body: Decoder::new(response::NO_BODY, 0),
             request_done: false,
+            drop_body: false,
             response_head: false,
             response_body: Decoder::new(response::NO_BODY, 0),
             response_done: false,
@@ -1706,6 +1708,7 @@ impl Worker {
         conn.retained = true;
         conn.request_body = Decoder::new(framing, request.length);
         conn.request_done = conn.request_body.ended();
+        conn.drop_body = false;
         conn.response_head = false;
         conn.response_done = false;
         conn.chunk_out = false;
@@ -2241,7 +2244,7 @@ impl Worker {
                     self.conns[c].request_done = true;
                 }
             }
-            if self.conns[b].state == ACTIVE && !self.conns[b].failed {
+            if !self.conns[c].drop_body && self.conns[b].state == ACTIVE && !self.conns[b].failed {
                 let wrote = self.flush(b);
                 if c >= self.conns.len() || b >= self.conns.len() {
                     return;
@@ -2402,6 +2405,23 @@ impl Worker {
                 progress = true;
             }
 
+            if self.conns[c].response_head && !self.conns[c].drop_body && self.stream_holds(c) {
+                // The backend started answering early while an HTTP/2
+                // connection stopped reading for want of room in this
+                // stream. Drop the rest of the body so a window update
+                // behind the held frame and other streams can proceed.
+                self.conns[c].drop_body = true;
+                self.conns[c].reusable = false;
+                self.conns[c].request_done = true;
+                self.conns[c].input.start = 0;
+                self.conns[c].input.end = 0;
+                self.conns[c].cursor = 0;
+                self.stream_unblock(c);
+                if c >= self.conns.len() || b >= self.conns.len() {
+                    return;
+                }
+            }
+
             if self.conns[c].response_done {
                 if self.conns[c].drained() && self.conns[c].request_done && self.conns[b].output.len() == 0 {
                     self.finish(shared, c);
@@ -2445,7 +2465,7 @@ impl Worker {
         }
         let active = self.conns[b].state == ACTIVE;
         let failed = self.conns[b].failed;
-        let send = active && !failed && self.conns[b].output.len() > 0;
+        let send = active && !failed && !self.conns[c].drop_body && self.conns[b].output.len() > 0;
         let conn = &mut self.conns[c];
         let read = active && !conn.response_done && (failed || conn.response_head || (conn.request_done && !send))
             && (!conn.unsent() || conn.writable);
@@ -2454,7 +2474,7 @@ impl Worker {
         }
         conn.timers.backend_send = gap(conn.timers.backend_send, self.now, location.send_timeout_ms, send, backend_wrote);
         conn.timers.backend_read = gap(conn.timers.backend_read, self.now, location.read_timeout_ms, read, backend_read);
-        conn.client_timers(server, self.now, active && !failed && !send, client_read, client_wrote);
+        conn.client_timers(server, self.now, active && !failed && !send && !conn.drop_body, client_read, client_wrote);
         conn.earliest();
     }
 

@@ -592,7 +592,13 @@ class Faults(Live):
         # rest of the body, but not at the price of its client's connection.
         self.early_answer(b"")
 
-    def early_answer(self, fields):
+    def test_a_large_early_answer_while_the_body_is_held_back(self):
+        self.early_answer(b"Connection: close\r\n", size=200000)
+
+    def test_a_large_early_answer_from_a_backend_that_keeps_its_connection(self):
+        self.early_answer(b"", size=200000)
+
+    def early_answer(self, fields, size=5000):
         # A backend that takes the head, leaves the body, and then answers
         # with more than the client's window for the stream. The client
         # has sent all that the window it began with allows, which is more
@@ -618,7 +624,7 @@ class Faults(Live):
                         return
                     head += byte
                 answer.wait(30)
-                backend.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 5000\r\n" + fields + b"\r\n" + pattern(5000))
+                backend.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: %d\r\n" % size + fields + b"\r\n" + pattern(size))
                 over.wait(30)
 
         thread = threading.Thread(target=serve, daemon=True)
@@ -639,11 +645,11 @@ class Faults(Live):
             return 65535 + given - sent
 
         while True:
-            size = min(allowed(), connection.window, 16384)
-            if size > 0:
-                connection.send(frame(DATA, 0, stream, bytes(size)))
-                connection.window -= size
-                sent += size
+            chunk = min(allowed(), connection.window, 16384)
+            if chunk > 0:
+                connection.send(frame(DATA, 0, stream, bytes(chunk)))
+                connection.window -= chunk
+                sent += chunk
             elif not connection.read_some(0.5):
                 break
         # It is the stream's window that ran out, with more of the body
@@ -656,9 +662,10 @@ class Faults(Live):
             pass
         response = connection.response(stream)
         self.assertEqual((len(response.body), response.ended), (1000, False))
-        connection.send(h2lib.window_update(stream, 100000))
+        connection.send(h2lib.window_update(0, size + 100000))
+        connection.send(h2lib.window_update(stream, size + 100000))
         response = connection.wait(stream, timeout=5)
-        self.assertEqual((response.status, response.body, response.ended), (403, pattern(5000), True))
+        self.assertEqual((response.status, response.body, response.ended), (403, pattern(size), True))
         self.usable(connection)
 
     def test_a_reset_gives_up_the_backend(self):
