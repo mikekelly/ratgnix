@@ -625,7 +625,7 @@ def control_meant(data):
                             return FRAME_ERROR
                         if numbers[0] in (0, 2, 3, 4, 5) or numbers[0] in seen:
                             return SETTINGS_ERROR
-                        if len(seen) >= 16:
+                        if len(seen) >= 64:
                             return EXCESSIVE_LOAD
                         seen.append(numbers[0])
                 if numbers[0] == h3lib.MAX_FIELD_SECTION_SIZE:

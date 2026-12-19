@@ -1782,7 +1782,7 @@ impl Worker {
         // Even an already-consumed informational response distinguishes an
         // origin failure from a connection which died while idle.
         let sent = self.conns[b].sent;
-        let stale = sent == 0 && self.conns[b].reused && !self.conns[c].response_head
+        let stale = self.conns[b].reused && !self.conns[c].response_head
             && self.conns[c].interims == 0 && self.conns[b].input.len() == 0 && !timed_out;
         if !stale && !self.conns[c].response_head {
             if let Some(held) = self.conns[b].held.take() {
