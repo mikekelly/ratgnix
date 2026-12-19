@@ -306,14 +306,9 @@ fn mix(data: &mut [u8; 32], stream: u32x8) {
     *data = mixed.to_array();
 }
 
-/// Initial ChaCha20 state for `(key, counter, nonce)`.
-pub fn prepare(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16] {
-    initial(key, counter, nonce)
-}
-
-/// One block of key stream from a prepared state.
-pub fn block_from(start: &[u32; 16], out: &mut [u8; 64]) {
-    let words = permute(start);
+/// One block of key stream.
+pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], out: &mut [u8; 64]) {
+    let words = permute(&initial(key, counter, nonce));
     let mut i = 0;
     while i < 16 {
         out[i * 4..i * 4 + 4].copy_from_slice(&words[i].to_le_bytes());
@@ -321,23 +316,20 @@ pub fn block_from(start: &[u32; 16], out: &mut [u8; 64]) {
     }
 }
 
-/// Encrypts or decrypts one 512-byte chunk in place and advances the block counter.
-pub fn step_wide(start: &mut [u32; 16], data: &mut [u8; WIDE]) {
-    wide(start, data);
-    start[12] = start[12].wrapping_add(LANES as u32);
-}
-
-/// Encrypts or decrypts `data` from a prepared state, advancing its counter.
-pub fn apply_from(start: &mut [u32; 16], data: &mut [u8]) {
+/// Encrypts or decrypts `data` where it is, with the key stream that
+/// starts at block `counter`.
+pub fn apply(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+    let mut start = initial(key, counter, nonce);
     let (wides, data) = data.as_chunks_mut::<WIDE>();
     let mut number = 0;
     while number < wides.len() {
-        step_wide(start, &mut wides[number]);
+        wide(&start, &mut wides[number]);
+        start[12] = start[12].wrapping_add(LANES as u32);
         number += 1;
     }
     let mut at = 0;
     while at < data.len() && data.len() - at >= 64 {
-        let words = permute(start);
+        let words = permute(&start);
         start[12] = start[12].wrapping_add(1);
         let chunk = &mut data[at..at + 64];
         let mut i = 0;
@@ -349,7 +341,7 @@ pub fn apply_from(start: &mut [u32; 16], data: &mut [u8]) {
         at += 64;
     }
     if at < data.len() {
-        let words = permute(start);
+        let words = permute(&start);
         let rest = data.len() - at;
         let mut i = 0;
         while i < rest && i < 64 {
@@ -357,17 +349,4 @@ pub fn apply_from(start: &mut [u32; 16], data: &mut [u8]) {
             i += 1;
         }
     }
-}
-
-/// One block of key stream.
-pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], out: &mut [u8; 64]) {
-    let start = initial(key, counter, nonce);
-    block_from(&start, out);
-}
-
-/// Encrypts or decrypts `data` where it is, with the key stream that
-/// starts at block `counter`.
-pub fn apply(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
-    let mut start = initial(key, counter, nonce);
-    apply_from(&mut start, data);
 }

@@ -39,8 +39,16 @@ jobs:
           key: rattle-3237c1496-f33002fb-linux-v1
       - name: Verify and optimize ratgnix
         working-directory: ratgnix
-        run: bazel build --jobs=2 --keep_going --disk_cache="$RUNNER_TEMP/rattle-cache" //:ratgnix //tools/h1check //tools/h2check //tools/h3check //tools/tlscheck //tools/quiccheck 2>&1 | tee "$RUNNER_TEMP/proof.log"
+        run: bazel build --jobs=2 --keep_going --experimental_ui_max_stdouterr_bytes=33554432 --disk_cache="$RUNNER_TEMP/rattle-cache" //:ratgnix //tools/h1check //tools/h2check //tools/h3check //tools/tlscheck //tools/quiccheck > "$RUNNER_TEMP/proof.log" 2>&1
         shell: bash
+      - name: Summarize proof failures
+        if: failure()
+        shell: bash
+        run: |
+          if [ -f "$RUNNER_TEMP/proof.log" ]; then
+            grep -E "^(ERROR:|error:|found [0-9]+|   -->|    goal |INFO: Build|INFO: Elapsed)" "$RUNNER_TEMP/proof.log" | head -n 500
+            grep -c "^    goal " "$RUNNER_TEMP/proof.log" || true
+          fi
       - name: Match each executable to its Rattle verdict
         working-directory: ratgnix
         shell: bash
