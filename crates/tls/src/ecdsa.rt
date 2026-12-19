@@ -64,6 +64,15 @@ fn integer(out: &mut [u8; LONGEST], at: usize, value: &[u8; 32]) -> usize {
     at + 2 + length
 }
 
+/// Advances RFC 6979's `(k, v)` state when a candidate nonce is rejected.
+fn retry(k: &mut [u8; 32], v: &mut [u8; 32]) {
+    let mut state = Hmac::new(k);
+    state.update(v);
+    state.update(&[0]);
+    *k = state.finish();
+    *v = keyed(k, v, None);
+}
+
 /// Signs a SHA-256 digest. Writes the signature as certificates and TLS
 /// carry it, a DER sequence of r and s, and returns its length. Zero if
 /// no nonce could be found, which no input is known to cause.
@@ -82,21 +91,20 @@ pub fn sign(table: &Table, key: &Key, digest: &[u8; 32], out: &mut [u8; LONGEST]
         tries += 1;
         v = keyed(&k, &v, None);
         let nonce = p256::from_bytes(&v);
-        // For the next candidate, should this one not do.
-        let mut state = Hmac::new(&k);
-        state.update(&v);
-        state.update(&[0]);
-        k = state.finish();
-        v = keyed(&k, &v, None);
         if p256::is_zero(&nonce) == 1 || ORDER.holds(&nonce) == 0 {
+            retry(&mut k, &mut v);
             continue;
         }
         let x = match table.multiply(&nonce) {
             Some((x, _)) => x,
-            None => continue,
+            None => {
+                retry(&mut k, &mut v);
+                continue;
+            }
         };
         let r = ORDER.reduce(&x);
         if p256::is_zero(&r) == 1 {
+            retry(&mut k, &mut v);
             continue;
         }
         // s = (z + r * private) / nonce, worked in Montgomery form.
@@ -105,12 +113,14 @@ pub fn sign(table: &Table, key: &Key, digest: &[u8; 32], out: &mut [u8; LONGEST]
         let inverse = ORDER.invert(&ORDER.enter(&nonce));
         let s = ORDER.leave(&ORDER.mul(&inverse, &total));
         if p256::is_zero(&s) == 1 {
+            retry(&mut k, &mut v);
             continue;
         }
         let mut body = [0u8; LONGEST];
         let middle = integer(&mut body, 2, &p256::to_bytes(&r));
         let end = integer(&mut body, middle, &p256::to_bytes(&s));
         if end < 2 || end > LONGEST {
+            retry(&mut k, &mut v);
             continue;
         }
         body[0] = 0x30;

@@ -338,12 +338,12 @@ fn affine(p: &Point) -> (Limbs, Limbs) {
     (FIELD.mul(&p.x, &inverse), FIELD.mul(&p.y, &inverse))
 }
 
-const WINDOWS: usize = 64;
-const EACH: usize = 15;
+const WINDOWS: usize = 52;
+const EACH: usize = 16;
 
-/// The multiples 1 to 15 of the base point times 16^i, for each i under
-/// 64, so that a multiple of the base point is a sum of at most 64 of
-/// them. Eight words each: about 60 KiB, made once when the process starts.
+/// The multiples 1 to 16 of the base point times 32^i, for each i under
+/// 52, so that a multiple of the base point is a signed sum of at most 52
+/// of them. Eight words each: 52 KiB, made once when the process starts.
 pub struct Table {
     words: Vec<u64>,
 }
@@ -356,17 +356,25 @@ impl Table {
         let mut window = 0;
         while window < WINDOWS {
             let mut multiple = Point { x: start.x, y: start.y, z: start.z };
+            let mut s16 = Point { x: [0u64; 4], y: FIELD.one, z: [0u64; 4] };
             let mut entry = 0;
             while entry < EACH {
                 let (x, y) = affine(&multiple);
                 words.extend_from_slice(&x);
                 words.extend_from_slice(&y);
-                multiple = add(&multiple, &start);
+                if entry + 1 == EACH {
+                    s16 = Point { x, y, z: FIELD.one };
+                } else {
+                    multiple = add(&multiple, &start);
+                }
                 entry += 1;
             }
-            // Sixteen times the start of this window.
-            let (x, y) = affine(&multiple);
-            start = Point { x, y, z: FIELD.one };
+            if window + 1 < WINDOWS {
+                // Thirty-two times the start of this window.
+                let next = add(&s16, &s16);
+                let (x, y) = affine(&next);
+                start = Point { x, y, z: FIELD.one };
+            }
             window += 1;
         }
         Some(Table { words })
@@ -380,15 +388,28 @@ impl Table {
             return None;
         }
         let mut sum = Point { x: [0u64; 4], y: FIELD.one, z: [0u64; 4] };
+        let mut carry = 0u64;
         let mut window = 0;
         while window < WINDOWS {
-            let digit = (k[window / 16] >> ((window % 16) as u32 * 4)) & 15;
+            let bit = window * 5;
+            let limb = bit / 64;
+            let shift = (bit % 64) as u32;
+            let mut raw = if limb < 4 && shift < 64 { k[limb] >> shift } else { 0 };
+            if shift > 59 && shift < 64 && limb + 1 < 4 {
+                raw |= k[limb + 1] << (64 - shift);
+            }
+            let d = (raw & 31).wrapping_add(carry);
+            // Signed 5-bit recoding into -15..=16.
+            let neg = 16u64.wrapping_sub(d) >> 63;
+            let neg_mask = 0u64.wrapping_sub(neg);
+            let mag = (d & !neg_mask) | (32u64.wrapping_sub(d) & neg_mask);
+            carry = neg;
             let mut x = [0u64; 4];
             let mut y = [0u64; 4];
             let mut entry = 0;
             while entry < EACH {
                 let at = (window * EACH + entry) * 8;
-                let other = (entry as u64 + 1) ^ digit;
+                let other = (entry as u64 + 1) ^ mag;
                 // All ones if this is the entry wanted.
                 let mask = ((other | 0u64.wrapping_sub(other)) >> 63).wrapping_sub(1);
                 let mut i = 0;
@@ -399,9 +420,11 @@ impl Table {
                 }
                 entry += 1;
             }
+            let ny = FIELD.sub(&[0u64; 4], &y);
+            let y = choose(&y, &ny, neg);
             let next = add_mixed(&sum, &x, &y);
             // A digit of zero adds nothing: keep the sum as it was.
-            let keep = is_zero(&[digit, 0, 0, 0]) ^ 1;
+            let keep = is_zero(&[mag, 0, 0, 0]) ^ 1;
             sum = Point { x: choose(&sum.x, &next.x, keep), y: choose(&sum.y, &next.y, keep), z: choose(&sum.z, &next.z, keep) };
             window += 1;
         }
