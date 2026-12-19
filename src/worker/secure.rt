@@ -30,8 +30,9 @@ pub struct Secure {
     plain: usize,
     plain_end: usize,
     next: usize,
-    /// `sealed[sent..]` is still to be written to the socket.
+    /// `sealed[sent..sealed_len]` is still to be written to the socket.
     sealed: Vec<u8>,
+    sealed_len: usize,
     sent: usize,
     /// A ClientHello is read and waits for `tls_answer`.
     chosen: bool,
@@ -59,6 +60,7 @@ impl Secure {
             plain_end: 0,
             next: 0,
             sealed,
+            sealed_len: 0,
             sent: 0,
             chosen: false,
             blocked: false,
@@ -72,12 +74,15 @@ impl Secure {
         if self.raw.is_empty() {
             self.raw.resize(RAW, 0u8);
         }
+        if self.sealed.len() < RAW {
+            self.sealed.resize(RAW, 0u8);
+        }
         self.start = 0;
         self.end = 0;
         self.plain = 0;
         self.plain_end = 0;
         self.next = 0;
-        self.sealed.clear();
+        self.sealed_len = 0;
         self.sent = 0;
         self.chosen = false;
         self.blocked = false;
@@ -173,23 +178,22 @@ impl Worker {
         let conn = &self.conns[index];
         let secure = &mut self.secures[found as usize];
         if secure.said || conn.failed || !conn.writable || !secure.session.is_open()
-            || conn.output.len() != 0 || secure.sent != secure.sealed.len()
+            || conn.output.len() != 0 || secure.sent != secure.sealed_len
         {
             return;
         }
-        secure.sealed.clear();
-        secure.sent = 0;
-        if secure.session.alert(record::CLOSE_NOTIFY, &mut secure.sealed) {
+        let mut alert = [0u8; server::REPLY];
+        let n = secure.session.alert_into(record::CLOSE_NOTIFY, &mut alert);
+        if n > 0 && n <= alert.len() {
             let mut tries = 0;
             while tries < 4 {
-                let wrote = sys::write(conn.fd, &secure.sealed);
+                let wrote = sys::write(conn.fd, &alert[..n]);
                 if wrote != sys::EINTR {
                     break;
                 }
                 tries += 1;
             }
         }
-        secure.sealed.clear();
         secure.said = true;
     }
 
@@ -218,22 +222,26 @@ impl Worker {
         }
         let conn = &mut self.conns[index];
         let secure = &mut self.secures[found];
-        if secure.sent >= secure.sealed.len() {
-            secure.sealed.clear();
+        if secure.sent >= secure.sealed_len {
+            secure.sealed_len = 0;
             secure.sent = 0;
             conn.sealed = false;
             return 0;
+        }
+        if secure.sealed_len > secure.sealed.len() {
+            conn.failed = true;
+            return -1;
         }
         conn.sealed = true;
         if !conn.writable {
             return 0;
         }
-        let wrote = sys::write(conn.fd, &secure.sealed[secure.sent..]);
+        let wrote = sys::write(conn.fd, &secure.sealed[secure.sent..secure.sealed_len]);
         if wrote > 0 {
-            let room = secure.sealed.len() - secure.sent;
+            let room = secure.sealed_len - secure.sent;
             secure.sent += (wrote as usize).min(room);
-            if secure.sent >= secure.sealed.len() {
-                secure.sealed.clear();
+            if secure.sent >= secure.sealed_len {
+                secure.sealed_len = 0;
                 secure.sent = 0;
                 conn.sealed = false;
                 if secure.blocked {
@@ -271,7 +279,22 @@ impl Worker {
             return -1;
         }
         let secure = &mut self.secures[found];
-        if alert != 0 && secure.session.alert(alert, &mut secure.sealed) {
+        let mut pushed = false;
+        if alert != 0 {
+            let mut buf = [0u8; server::REPLY];
+            let n = secure.session.alert_into(alert, &mut buf);
+            if n > 0 && n <= buf.len() {
+                if secure.sealed.len() < RAW {
+                    secure.sealed.resize(RAW, 0u8);
+                }
+                if secure.sealed_len <= secure.sealed.len() && n <= secure.sealed.len() - secure.sealed_len {
+                    secure.sealed[secure.sealed_len..secure.sealed_len + n].copy_from_slice(&buf[..n]);
+                    secure.sealed_len += n;
+                    pushed = true;
+                }
+            }
+        }
+        if pushed {
             let _ = self.tls_push(index);
         }
         if index >= self.conns.len() || found >= self.secures.len() {
@@ -345,7 +368,7 @@ impl Worker {
                 break;
             }
             if !conn.handshaking {
-                if record::room(&secure.sealed) < server::REPLY {
+                if secure.sealed_len > RAW || RAW - secure.sealed_len < server::REPLY {
                     // A record may have to be answered, and there is no
                     // room to. Nothing is read until the client has taken
                     // what it is owed: `tls_push` starts reading again.
@@ -362,7 +385,28 @@ impl Worker {
                 return self.tls_refuse(index, record::INTERNAL_ERROR);
             }
             let avail = secure.end - secure.start;
-            let step = secure.session.receive(&mut secure.raw[secure.start..secure.end], &mut conn.input.mem, &mut secure.sealed);
+            let step = if !conn.handshaking {
+                let mut reply = [0u8; server::REPLY];
+                let (found_step, wrote) = secure.session.receive_open(&mut secure.raw[secure.start..secure.end], &mut reply);
+                if wrote > 0 {
+                    if secure.sealed.len() < RAW {
+                        secure.sealed.resize(RAW, 0u8);
+                    }
+                    if wrote > reply.len() || secure.sealed_len > secure.sealed.len() || wrote > secure.sealed.len() - secure.sealed_len {
+                        return self.tls_refuse(index, record::INTERNAL_ERROR);
+                    }
+                    secure.sealed[secure.sealed_len..secure.sealed_len + wrote].copy_from_slice(&reply[..wrote]);
+                    secure.sealed_len += wrote;
+                }
+                found_step
+            } else {
+                if secure.sealed.len() > secure.sealed_len {
+                    secure.sealed.truncate(secure.sealed_len);
+                }
+                let found_step = secure.session.receive(&mut secure.raw[secure.start..secure.end], &mut conn.input.mem, &mut secure.sealed);
+                secure.sealed_len = secure.sealed.len();
+                found_step
+            };
             if step.kind != server::MORE && step.used > avail {
                 return self.tls_refuse(index, record::INTERNAL_ERROR);
             }
@@ -468,7 +512,7 @@ impl Worker {
         if !self.secures[found].chosen {
             return true;
         }
-        if self.secures[found].sent != self.secures[found].sealed.len() {
+        if self.secures[found].sent != self.secures[found].sealed_len {
             // Let a pending HelloRetryRequest finish writing first.
             return self.tls_push(index) >= 0;
         }
@@ -500,11 +544,13 @@ impl Worker {
         let mut alert = record::INTERNAL_ERROR;
         if let Some((identity, curve)) = identity {
             // Nothing else is waiting to be written during a handshake.
-            if secure.sent == secure.sealed.len() && sys::random(&mut random) {
-                secure.sealed.clear();
+            if secure.sent == secure.sealed_len && sys::random(&mut random) {
+                secure.sealed.truncate(0);
+                secure.sealed_len = 0;
                 secure.sent = 0;
                 let h2 = shared.config.servers[server].http2;
                 alert = secure.session.answer(&conn.input.mem, identity, curve, h2, matched, &random, &mut secure.sealed);
+                secure.sealed_len = secure.sealed.len();
             }
         }
         if alert != 0 {
@@ -541,7 +587,7 @@ impl Worker {
             }
             let conn = &mut self.conns[index];
             let secure = &mut self.secures[found];
-            if secure.sent != secure.sealed.len() || conn.output.len() == 0 {
+            if secure.sent != secure.sealed_len || conn.output.len() == 0 {
                 break;
             }
             if !secure.session.is_open() {
@@ -558,10 +604,16 @@ impl Worker {
                 conn.failed = true;
                 return -1;
             }
-            if !secure.session.send(&conn.output.mem[start..start + count], &mut secure.sealed) {
+            if secure.sealed.len() < RAW {
+                secure.sealed.resize(RAW, 0u8);
+            }
+            let n = secure.session.send_into(&conn.output.mem[start..start + count], &mut secure.sealed);
+            if n == 0 || n > secure.sealed.len() {
                 conn.failed = true;
                 return -1;
             }
+            secure.sent = 0;
+            secure.sealed_len = n;
             conn.output.consume(count);
             conn.sent = conn.sent.saturating_add(count as u64);
             conn.sealed = true;

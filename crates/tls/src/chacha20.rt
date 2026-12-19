@@ -153,9 +153,9 @@ fn left(x: u32x8, count: u32) -> u32x8 {
 }
 
 /// What `permute` does, for eight blocks at once: the one that `start`
-/// numbers and the seven after it, each in a lane of its own. Their key
-/// stream is mixed into `data`.
-fn wide(start: &[u32; 16], data: &mut [u8; WIDE]) {
+/// numbers and the seven after it, each in a lane of its own, returned
+/// turned about so each vector holds eight words of one block.
+fn blocks(start: &[u32; 16]) -> ([u32x8; 8], [u32x8; 8]) {
     let s0 = u32x8::splat(start[0]);
     let s1 = u32x8::splat(start[1]);
     let s2 = u32x8::splat(start[2]);
@@ -260,11 +260,30 @@ fn wide(start: &[u32; 16], data: &mut [u8; WIDE]) {
     // holds eight words of one block, which is how the data lies.
     let low = turned([x0 + s0, x1 + s1, x2 + s2, x3 + s3, x4 + s4, x5 + s5, x6 + s6, x7 + s7]);
     let high = turned([x8 + s8, x9 + s9, x10 + s10, x11 + s11, x12 + s12, x13 + s13, x14 + s14, x15 + s15]);
+    (low, high)
+}
+
+/// Mixes eight blocks of key stream into `data` where it is.
+fn wide(start: &[u32; 16], data: &mut [u8; WIDE]) {
+    let (low, high) = blocks(start);
     let (halves, _) = data.as_chunks_mut::<32>();
     let mut lane = 0;
     while lane < LANES {
         mix(&mut halves[2 * lane], low[lane]);
         mix(&mut halves[2 * lane + 1], high[lane]);
+        lane += 1;
+    }
+}
+
+/// Mixes eight blocks of key stream with `src` and writes them to `dst`.
+fn wide_to(start: &[u32; 16], src: &[u8; WIDE], dst: &mut [u8; WIDE]) {
+    let (low, high) = blocks(start);
+    let (in_halves, _) = src.as_chunks::<32>();
+    let (out_halves, _) = dst.as_chunks_mut::<32>();
+    let mut lane = 0;
+    while lane < LANES {
+        mix_to(&in_halves[2 * lane], &mut out_halves[2 * lane], low[lane]);
+        mix_to(&in_halves[2 * lane + 1], &mut out_halves[2 * lane + 1], high[lane]);
         lane += 1;
     }
 }
@@ -304,6 +323,12 @@ fn turned(v: [u32x8; 8]) -> [u32x8; 8] {
 fn mix(data: &mut [u8; 32], stream: u32x8) {
     let mixed = u8x32::from_array(*data) ^ stream.to_le_bytes();
     *data = mixed.to_array();
+}
+
+/// Mixes eight words of key stream with `src` and writes the 32 bytes to `dst`.
+fn mix_to(src: &[u8; 32], dst: &mut [u8; 32], stream: u32x8) {
+    let mixed = u8x32::from_array(*src) ^ stream.to_le_bytes();
+    *dst = mixed.to_array();
 }
 
 /// One block of key stream.
@@ -349,4 +374,54 @@ pub fn apply(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
             i += 1;
         }
     }
+}
+
+/// Encrypts `src` followed by `tail` into `dst`, with the key stream that
+/// starts at block `counter`. `dst` must hold `src.len() + 1` bytes.
+pub fn apply_tail_to(key: &[u8; 32], counter: u32, nonce: &[u8; 12], src: &[u8], tail: u8, dst: &mut [u8]) -> bool {
+    if src.len() == usize::MAX || dst.len() < src.len() + 1 {
+        return false;
+    }
+    let total = src.len();
+    let mut start = initial(key, counter, nonce);
+    let (in_wides, src_rest) = src.as_chunks::<WIDE>();
+    let (out_wides, dst_rest) = dst[..total].as_chunks_mut::<WIDE>();
+    if in_wides.len() != out_wides.len() || src_rest.len() != dst_rest.len() {
+        return false;
+    }
+    let mut number = 0;
+    while number < in_wides.len() && number < out_wides.len() {
+        wide_to(&start, &in_wides[number], &mut out_wides[number]);
+        start[12] = start[12].wrapping_add(LANES as u32);
+        number += 1;
+    }
+    let mut at = 0;
+    while src_rest.len() >= 64 && at <= src_rest.len() - 64 && dst_rest.len() >= 64 && at <= dst_rest.len() - 64 {
+        let words = permute(&start);
+        start[12] = start[12].wrapping_add(1);
+        let in_chunk = &src_rest[at..at + 64];
+        let out_chunk = &mut dst_rest[at..at + 64];
+        let mut i = 0;
+        while i < 16 {
+            let mixed = word(in_chunk, i * 4) ^ words[i];
+            out_chunk[i * 4..i * 4 + 4].copy_from_slice(&mixed.to_le_bytes());
+            i += 1;
+        }
+        at += 64;
+    }
+    if at > src_rest.len() {
+        return false;
+    }
+    let rest = src_rest.len() - at;
+    if rest >= 64 {
+        return false;
+    }
+    let words = permute(&start);
+    let mut i = 0;
+    while i < rest && at + i < src_rest.len() && at + i < dst_rest.len() {
+        dst_rest[at + i] = src_rest[at + i] ^ (words[i / 4] >> (8 * (i % 4) as u32)) as u8;
+        i += 1;
+    }
+    dst[total] = tail ^ (words[rest / 4] >> (8 * (rest % 4) as u32)) as u8;
+    true
 }

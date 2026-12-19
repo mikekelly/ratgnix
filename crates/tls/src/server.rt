@@ -164,28 +164,42 @@ impl Session {
     /// send are appended to `out`, which must have room: for `HELLO`
     /// nothing is written until `answer`, and once open at most `REPLY`
     /// bytes are.
-    pub fn receive(&mut self, input: &mut [u8], scratch: &mut [u8], out: &mut Vec<u8>) -> Step {
-        if self.state == DEAD || self.state == CHOSEN {
-            return self.fail(record::INTERNAL_ERROR);
-        }
+    fn record_length(&mut self, input: &[u8]) -> (u8, usize) {
         if input.len() < record::HEADER {
-            return step(MORE, 0);
+            return (MORE, 0);
         }
         let kind = input[0];
         let length = (input[3] as usize) << 8 | input[4] as usize;
         if kind < record::CHANGE || kind > record::DATA || input[1] != 3 {
-            return self.fail(record::UNEXPECTED_MESSAGE);
+            return (FAILED, record::UNEXPECTED_MESSAGE as usize);
         }
         let limit = if kind == record::DATA { record::LONGEST } else { record::LARGEST };
         if length > limit {
-            return self.fail(record::RECORD_OVERFLOW);
+            return (FAILED, record::RECORD_OVERFLOW as usize);
         }
         if length == 0 {
-            return self.fail(record::UNEXPECTED_MESSAGE);
+            return (FAILED, record::UNEXPECTED_MESSAGE as usize);
         }
         let used = record::HEADER + length;
         if input.len() < used {
+            return (MORE, 0);
+        }
+        (NOTHING, used)
+    }
+
+    pub fn receive(&mut self, input: &mut [u8], scratch: &mut [u8], out: &mut Vec<u8>) -> Step {
+        if self.state == DEAD || self.state == CHOSEN {
+            return self.fail(record::INTERNAL_ERROR);
+        }
+        let (status, used) = self.record_length(input);
+        if status == MORE {
             return step(MORE, 0);
+        }
+        if status == FAILED {
+            return self.fail(used as u8);
+        }
+        if used > input.len() {
+            return self.fail(record::INTERNAL_ERROR);
         }
         let record = &mut input[..used];
         match self.state {
@@ -194,6 +208,28 @@ impl Session {
             OPEN => self.opened(record, out),
             _ => self.fail(record::UNEXPECTED_MESSAGE),
         }
+    }
+
+    /// Takes the next record from `input` on an open connection, writing any
+    /// reply (at most `REPLY` bytes, for a KeyUpdate) into `reply`.
+    pub fn receive_open(&mut self, input: &mut [u8], reply: &mut [u8; REPLY]) -> (Step, usize) {
+        if self.state == DEAD || self.state == CHOSEN {
+            return (self.fail(record::INTERNAL_ERROR), 0);
+        }
+        if self.state != OPEN {
+            return (self.fail(record::UNEXPECTED_MESSAGE), 0);
+        }
+        let (status, used) = self.record_length(input);
+        if status == MORE {
+            return (step(MORE, 0), 0);
+        }
+        if status == FAILED {
+            return (self.fail(used as u8), 0);
+        }
+        if used > input.len() {
+            return (self.fail(record::INTERNAL_ERROR), 0);
+        }
+        self.opened_into(&mut input[..used], reply)
     }
 
     /// A record before any key is agreed: part of a ClientHello, or what
@@ -415,16 +451,28 @@ impl Session {
 
     /// A record on an open connection.
     fn opened(&mut self, record: &mut [u8], out: &mut Vec<u8>) -> Step {
+        let mut reply = [0u8; REPLY];
+        let (found, wrote) = self.opened_into(record, &mut reply);
+        if wrote > 0 {
+            if wrote > reply.len() || record::room(out) < wrote {
+                return self.fail(record::INTERNAL_ERROR);
+            }
+            out.extend_from_slice(&reply[..wrote]);
+        }
+        found
+    }
+
+    fn opened_into(&mut self, record: &mut [u8], reply: &mut [u8; REPLY]) -> (Step, usize) {
         let used = record.len();
         if used < record::HEADER {
-            return self.fail(record::DECODE_ERROR);
+            return (self.fail(record::DECODE_ERROR), 0);
         }
         if record[0] != record::DATA {
-            return self.fail(record::UNEXPECTED_MESSAGE);
+            return (self.fail(record::UNEXPECTED_MESSAGE), 0);
         }
         let opened = self.read.open(record);
         if opened.alert != 0 {
-            return self.fail(opened.alert);
+            return (self.fail(opened.alert), 0);
         }
         self.records = self.records.saturating_add(1);
         match opened.kind {
@@ -433,55 +481,57 @@ impl Session {
                     // Legal, and of no use: a run of them is refused.
                     self.empties = self.empties.saturating_add(1);
                     if self.empties > 32 {
-                        return self.fail(record::UNEXPECTED_MESSAGE);
+                        return (self.fail(record::UNEXPECTED_MESSAGE), 0);
                     }
-                    return step(NOTHING, used);
+                    return (step(NOTHING, used), 0);
                 }
                 self.empties = 0;
-                Step { kind: DATA, used, start: record::HEADER, length: opened.length, alert: 0 }
+                (Step { kind: DATA, used, start: record::HEADER, length: opened.length, alert: 0 }, 0)
             }
             record::ALERT => {
                 if opened.length != 2 || record.len() - record::HEADER < 2 {
-                    return self.fail(record::DECODE_ERROR);
+                    return (self.fail(record::DECODE_ERROR), 0);
                 }
                 if record[record::HEADER] == 1 && record[record::HEADER + 1] == record::CLOSE_NOTIFY {
-                    return self.ended(SHUT, used);
+                    return (self.ended(SHUT, used), 0);
                 }
                 // Every other alert ends the connection (section 6.2).
-                self.ended(DEAD, used)
+                (self.ended(DEAD, used), 0)
             }
             record::HANDSHAKE => {
                 // Only a KeyUpdate, whole and alone (section 4.6.3).
                 if opened.length > record.len() - record::HEADER {
-                    return self.fail(record::DECODE_ERROR);
+                    return (self.fail(record::DECODE_ERROR), 0);
                 }
                 let body = &record[record::HEADER..record::HEADER + opened.length];
                 if body.len() != 5 || body[0] != 24 || body[1] != 0 || body[2] != 0 || body[3] != 1 {
-                    return self.fail(record::UNEXPECTED_MESSAGE);
+                    return (self.fail(record::UNEXPECTED_MESSAGE), 0);
                 }
                 if body[4] > 1 {
-                    return self.fail(record::ILLEGAL_PARAMETER);
+                    return (self.fail(record::ILLEGAL_PARAMETER), 0);
                 }
                 let requested = body[4] == 1;
                 // A client has no reason to change keys this often.
                 self.updates = self.updates.saturating_add(1);
                 if self.updates > 8 + self.records / 1024 {
-                    return self.fail(record::UNEXPECTED_MESSAGE);
+                    return (self.fail(record::UNEXPECTED_MESSAGE), 0);
                 }
                 let next = schedule::next(&self.client);
                 self.client = next;
                 self.read.set(&next);
+                let mut wrote = 0;
                 if requested {
-                    if !self.write.seal(record::HANDSHAKE, &[24, 0, 0, 1, 0], out) {
-                        return self.fail(record::INTERNAL_ERROR);
+                    wrote = self.write.seal_into(record::HANDSHAKE, &[24, 0, 0, 1, 0], reply);
+                    if wrote == 0 {
+                        return (self.fail(record::INTERNAL_ERROR), 0);
                     }
                     let next = schedule::next(&self.server);
                     self.server = next;
                     self.write.set(&next);
                 }
-                step(NOTHING, used)
+                (step(NOTHING, used), wrote)
             }
-            _ => self.fail(record::UNEXPECTED_MESSAGE),
+            _ => (self.fail(record::UNEXPECTED_MESSAGE), 0),
         }
     }
 
@@ -494,6 +544,15 @@ impl Session {
         self.write.seal(record::DATA, body, out)
     }
 
+    /// Writes application data as one protected record into `dst`, returning
+    /// its length (0 if not open, over `record::LARGEST`, or without room).
+    pub fn send_into(&mut self, body: &[u8], dst: &mut [u8]) -> usize {
+        if !self.is_open() {
+            return 0;
+        }
+        self.write.seal_into(record::DATA, body, dst)
+    }
+
     /// Appends an alert, protected if the client can read that by now.
     pub fn alert(&mut self, code: u8, out: &mut Vec<u8>) -> bool {
         let level = if code == record::CLOSE_NOTIFY { 1 } else { 2 };
@@ -501,6 +560,21 @@ impl Session {
             self.write.seal(record::ALERT, &[level, code], out)
         } else {
             record::plain(record::ALERT, &[level, code], out)
+        }
+    }
+
+    /// Writes an alert into `dst`, protected if the client can read that by
+    /// now, returning its length (0 if it does not fit).
+    pub fn alert_into(&mut self, code: u8, dst: &mut [u8]) -> usize {
+        let level = if code == record::CLOSE_NOTIFY { 1 } else { 2 };
+        if self.write.on {
+            self.write.seal_into(record::ALERT, &[level, code], dst)
+        } else {
+            if dst.len() < record::HEADER + 2 {
+                return 0;
+            }
+            dst[..record::HEADER + 2].copy_from_slice(&[record::ALERT, 3, 3, 0, 2, level, code]);
+            record::HEADER + 2
         }
     }
 }

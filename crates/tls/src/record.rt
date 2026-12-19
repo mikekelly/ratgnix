@@ -137,6 +137,27 @@ impl Direction {
         self.finish(kind, out, start)
     }
 
+    /// Writes one protected record holding `body` directly into `dst`,
+    /// returning how many bytes were written (0 if it cannot be done).
+    pub fn seal_into(&mut self, kind: u8, body: &[u8], dst: &mut [u8]) -> usize {
+        if !self.on || self.sequence == u64::MAX || body.len() > LARGEST {
+            return 0;
+        }
+        let total = body.len() + OVERHEAD;
+        if dst.len() < total {
+            return 0;
+        }
+        let sealed = body.len() + 1 + aead::TAG;
+        let header = [DATA, 3, 3, (sealed >> 8) as u8, sealed as u8];
+        dst[..HEADER].copy_from_slice(&header);
+        let nonce = self.nonce();
+        if !aead::seal_to(&self.key, &nonce, &header, body, kind, &mut dst[HEADER..total]) {
+            return 0;
+        }
+        self.sequence += 1;
+        total
+    }
+
     /// Opens a whole protected record, header included, where it is. The
     /// plaintext is then `record[HEADER..HEADER + length]`. On a wrong tag
     /// nothing is decrypted and the count of records does not move.
