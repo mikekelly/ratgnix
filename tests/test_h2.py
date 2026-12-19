@@ -1,6 +1,7 @@
 """The `h2` crate through tools/h2check: HPACK against the RFC's own examples
 and against a second decoder, and the frames the proxy writes."""
 
+import ipaddress
 import random
 import re
 import struct
@@ -277,6 +278,21 @@ class Model(unittest.TestCase):
         self.assertEqual(self.compare([b"\x82\x20"])[0][0], 1)
         self.assertEqual(self.compare([b"\x20\x3f\xe1\x1f\x82"])[0][0], 0)
 
+    def test_at_most_two_size_updates(self):
+        self.assertEqual(self.compare([b"\x20\x3f\xe1\x1f\x82"])[0][0], 0)
+        self.assertEqual(self.compare([b"\x20\x21\x3f\xe1\x1f\x82"])[0][0], 1)
+        self.assertEqual(self.compare([b"\x20" * 5000])[0][0], 1)
+
+    def test_integers_at_their_limits(self):
+        # The largest index and length that mean anything, then one more
+        # byte than an integer may have, and one written the long way.
+        limit = h2lib.integer(0x00, 7, 1 << 24)
+        self.assertEqual(self.compare([b"\x00" + limit])[0][0], 1)
+        self.assertEqual(self.compare([b"\x00\x01a" + h2lib.integer(0x00, 7, (1 << 24) + 1)])[0][0], 1)
+        self.assertEqual(self.compare([b"\xff\x80\x80\x80\x80\x00"])[0][0], 1)
+        self.assertEqual(self.compare([b"\x00\x7f\x00" + b"n" * 127 + b"\x00"])[0][0], 0)
+        self.assertEqual(self.compare([b"\x00\x7f\x80\x00" + b"n" * 127 + b"\x00"])[0][0], 0)
+
     def test_malformed(self):
         for block in [
             b"\x80",  # index zero
@@ -342,6 +358,47 @@ class Model(unittest.TestCase):
             self.compare(blocks)
 
 
+class Encoder(unittest.TestCase):
+    """What the proxy writes, read back by h2lib's decoder."""
+
+    def encode(self, fields):
+        packed = b"".join(struct.pack("<I", len(item)) + item for pair in fields for item in pair)
+        facts = dict(pairs(run("fields", packed)))
+        return facts["full"] == b"1", facts["block"]
+
+    def test_fields_come_back(self):
+        rng = random.Random(55)
+        names = [name for name, _ in h2lib.STATIC[14:]] + [b"X-Custom", b"x", b"Content-Length", b"SET-COOKIE", b"n" * 126, b"n" * 127, b"n" * 128, b"n" * 300]
+        for _ in range(40):
+            fields = []
+            for _ in range(rng.randint(1, 40)):
+                size = rng.choice([0, 1, 5, 126, 127, 128, 129, 254, 255, 256, 1000])
+                fields.append((rng.choice(names), bytes(rng.randrange(256) for _ in range(size))))
+            full, block = self.encode(fields)
+            self.assertFalse(full)
+            table = h2lib.Table()
+            self.assertEqual(h2lib.decode(block, table), [(name.lower(), value) for name, value in fields])
+            self.assertEqual(table.entries, [])
+
+    def test_statuses(self):
+        for status in list(range(100, 600)) + [999]:
+            full, block = self.encode([(b":status", b"%d" % status)])
+            self.assertFalse(full)
+            self.assertEqual(h2lib.decode(block, h2lib.Table()), [(b":status", b"%d" % status)])
+        for status in (0, 99, 1000, 65535):
+            full, block = self.encode([(b":status", b"%d" % status)])
+            self.assertTrue(full)
+            self.assertEqual(block, b"")
+
+    def test_a_cookie_is_never_indexed(self):
+        _, block = self.encode([(b"Set-Cookie", b"a=b"), (b"Server", b"x")])
+        self.assertEqual(block, b"\x1f\x28\x03a=b" + b"\x0f\x27\x01x")
+
+    def test_what_does_not_fit_marks_the_writer(self):
+        full, block = self.encode([(b"x", b"v" * 70000)])
+        self.assertTrue(full)
+
+
 class Frames(unittest.TestCase):
     def test_written(self):
         block = bytes(range(256)) * 160
@@ -397,10 +454,416 @@ class Frames(unittest.TestCase):
                 else:
                     start += 5
             wanted += [("length", len(payload)), ("kind", kind), ("flags", flags), ("stream", stream & 0x7FFFFFFF)]
+            wanted += [("error", frame_error(kind, flags, stream & 0x7FFFFFFF, len(payload)))]
             wanted += [("start", start), ("end", end)] if fine else [("content", "bad")]
             wanted += [("word", int.from_bytes(payload[:4], "big") if len(payload) >= 4 else 0)]
-        got = [(key, value.decode() if key == "content" else int(value)) for key, value in pairs(run("frames", data + b"\x00\x00"))]
+            wanted += [("setting", int.from_bytes(payload[6:12], "big") if len(payload) >= 12 else 0)]
+        got = [(key, value.decode() if key in ("content", "error") and not value.isdigit() else int(value)) for key, value in pairs(run("frames", data + b"\x00\x00"))]
         self.assertEqual(got, wanted + [("left", 2)])
+
+    def test_header_checks(self):
+        cases = [
+            ((h2lib.DATA, 0, 0, 5), 1),
+            ((h2lib.DATA, 0, 2, 5), 1),
+            ((h2lib.DATA, 0, 1, 16384), "none"),
+            ((h2lib.DATA, 0, 1, 16385), 6),
+            ((h2lib.HEADERS, 0, 0, 5), 1),
+            ((h2lib.HEADERS, 0, 4, 5), 1),
+            ((h2lib.PRIORITY, 0, 0, 5), 1),
+            ((h2lib.PRIORITY, 0, 2, 4), "none"),
+            ((h2lib.RST_STREAM, 0, 0, 4), 1),
+            ((h2lib.RST_STREAM, 0, 1, 5), 6),
+            ((h2lib.RST_STREAM, 0, 1, 4), "none"),
+            ((h2lib.SETTINGS, 0, 1, 0), 1),
+            ((h2lib.SETTINGS, 0, 0, 7), 6),
+            ((h2lib.SETTINGS, 1, 0, 6), 6),
+            ((h2lib.SETTINGS, 1, 0, 0), "none"),
+            ((h2lib.SETTINGS, 0, 0, 12), "none"),
+            ((h2lib.PUSH_PROMISE, 0, 1, 4), 1),
+            ((h2lib.PING, 0, 1, 8), 1),
+            ((h2lib.PING, 0, 0, 7), 6),
+            ((h2lib.PING, 1, 0, 8), "none"),
+            ((h2lib.GOAWAY, 0, 1, 8), 1),
+            ((h2lib.GOAWAY, 0, 0, 7), 6),
+            ((h2lib.GOAWAY, 0, 0, 30), "none"),
+            ((h2lib.WINDOW_UPDATE, 0, 0, 3), 6),
+            ((h2lib.WINDOW_UPDATE, 0, 2, 4), 1),
+            ((h2lib.WINDOW_UPDATE, 0, 0, 4), "none"),
+            ((h2lib.WINDOW_UPDATE, 0, 3, 4), "none"),
+            ((h2lib.CONTINUATION, 0, 0, 0), 1),
+            ((11, 0, 0, 3), "none"),
+            ((200, 255, 2, 16384), "none"),
+            ((200, 255, 2, 16385), 6),
+        ]
+        for (kind, flags, stream, length), wanted in cases:
+            self.assertEqual(frame_error(kind, flags, stream, length), wanted, (kind, flags, stream, length))
+
+
+def frame_error(kind, flags, stream, length):
+    """What a frame's header alone shows to be wrong with it."""
+    if length > 16384:
+        return 6
+    even = stream % 2 == 0
+    if kind in (h2lib.DATA, h2lib.HEADERS, h2lib.CONTINUATION):
+        return 1 if even else "none"
+    if kind == h2lib.PRIORITY:
+        return 1 if stream == 0 else "none"
+    if kind == h2lib.RST_STREAM:
+        return 1 if even else 6 if length != 4 else "none"
+    if kind == h2lib.SETTINGS:
+        if stream != 0:
+            return 1
+        return 6 if length % 6 or (flags & 1 and length) else "none"
+    if kind == h2lib.PUSH_PROMISE:
+        return 1
+    if kind == h2lib.PING:
+        return 1 if stream != 0 else 6 if length != 8 else "none"
+    if kind == h2lib.GOAWAY:
+        return 1 if stream != 0 else 6 if length < 8 else "none"
+    if kind == h2lib.WINDOW_UPDATE:
+        return 6 if length != 4 else 1 if stream != 0 and even else "none"
+    return "none"
+
+
+TOKEN = re.compile(rb"^[!#$%&'*+.^_`|~0-9a-z-]+$")
+VALUE = re.compile(rb"^[\t\x20-\x7e\x80-\xff]*$")
+HOST = re.compile(rb"^(\[[0-9a-fA-F:.]+\]|(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9a-fA-F]{2})+)(?::([0-9]{1,5}))?$")
+
+
+def valid_host(host):
+    """A name or a bracketed IPv6 address, then perhaps a port."""
+    found = HOST.match(host)
+    if not found or len(host) > 255:
+        return False
+    if host.startswith(b"["):
+        try:
+            ipaddress.IPv6Address(found.group(1)[1:-1].decode())
+        except ValueError:
+            return False
+    port = found.group(2)
+    return not (port and len(port) == 5 and port > b"65535")
+
+
+def build(fields, end_stream):
+    """What the proxy is meant to make of a request's header list: 1 for a
+    malformed one, a status that refuses it, or (0, has_length, length,
+    head)."""
+    pseudo = {}
+    at = 0
+    while at < len(fields) and fields[at][0].startswith(b":"):
+        name, value = fields[at]
+        if name not in (b":method", b":scheme", b":path", b":authority") or name in pseudo:
+            return 1
+        pseudo[name] = value
+        at += 1
+    regular = fields[at:]
+    authority = pseudo.get(b":authority")
+    lengths = []
+    differs = False
+    for name, value in regular:
+        if not TOKEN.match(name) or not VALUE.match(value) or value[:1] in (b" ", b"\t") or value[-1:] in (b" ", b"\t"):
+            return 1
+        if name in (b"connection", b"keep-alive", b"proxy-connection", b"transfer-encoding", b"upgrade"):
+            return 1
+        if name == b"te" and value.lower() != b"trailers":
+            return 1
+        if name == b"content-length":
+            if not re.match(rb"^[0-9]{1,19}$", value):
+                differs = True
+            else:
+                lengths.append(int(value))
+        if name == b"host" and authority is not None and value.lower() != authority.lower():
+            differs = True
+    if len(set(lengths)) > 1:
+        differs = True
+    method = pseudo.get(b":method")
+    if not method or not re.match(rb"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$", method):
+        return 1
+    if method == b"CONNECT":
+        return 405
+    if b":scheme" not in pseudo or not pseudo.get(b":path"):
+        return 1
+    if end_stream and lengths and lengths[-1] != 0:
+        return 1
+    if pseudo[b":scheme"].lower() not in (b"http", b"https"):
+        return 400
+    if differs or not re.match(rb"^[\x21-\x7e]+$", pseudo[b":path"]):
+        return 400
+    if authority is not None and not valid_host(authority):
+        return 400
+    lines = [method + b" " + pseudo[b":path"] + b" HTTP/1.1"]
+    if authority is not None:
+        lines.append(b"host: " + authority)
+    cookies = [value for name, value in regular if name == b"cookie"]
+    for name, value in regular:
+        if name == b"cookie":
+            if cookies:
+                lines.append(b"cookie: " + b"; ".join(cookies))
+                cookies = []
+        elif name != b"host" or authority is None:
+            lines.append(name + b": " + value)
+    if not end_stream and not lengths:
+        lines.append(b"transfer-encoding: chunked")
+    head = b"\r\n".join(lines) + b"\r\n\r\n"
+    if len(head) > 16384:
+        return 431
+    return (0, bool(lengths), lengths[-1] if lengths else 0, head)
+
+
+def built(cases, mode="request"):
+    """What h2check makes of (fields, end_stream) cases."""
+    packed = b""
+    for fields, end_stream in cases:
+        item = bytes([end_stream]) + h2lib.encode(fields)
+        packed += struct.pack("<I", len(item)) + item
+    answers = run(mode, packed).split(b"\n--\n")
+    assert len(answers) == len(cases) + 1, (len(answers), len(cases))
+    results = []
+    for answer in answers[:-1]:
+        facts = dict(pairs(answer))
+        if facts["decoded"] != b"0":
+            results.append("undecoded")
+        elif mode == "trailers":
+            results.append(facts["valid"] == b"1")
+        elif facts["status"] != b"0":
+            results.append(int(facts["status"]))
+        else:
+            results.append((0, facts["has_length"] == b"1", int(facts["length"]), facts["head"]))
+    return results
+
+
+GET = [(b":method", b"GET"), (b":scheme", b"http"), (b":path", b"/"), (b":authority", b"example.test")]
+
+
+class Requests(unittest.TestCase):
+    def check(self, cases):
+        got = built(cases)
+        for (fields, end_stream), result in zip(cases, got):
+            self.assertEqual(result, build(fields, end_stream), (fields[:8], end_stream))
+        return got
+
+    def test_plain(self):
+        got = self.check([(GET + [(b"accept", b"*/*"), (b"x-empty", b"")], True)])
+        self.assertEqual(got[0], (0, False, 0, b"GET / HTTP/1.1\r\nhost: example.test\r\naccept: */*\r\nx-empty: \r\n\r\n"))
+
+    def test_bodies(self):
+        post = [(b":method", b"POST"), (b":path", b"/in"), (b":scheme", b"https"), (b":authority", b"a.test:8443")]
+        got = self.check([
+            (post, False),
+            (post + [(b"content-length", b"12")], False),
+            (post + [(b"content-length", b"0")], True),
+            (post + [(b"content-length", b"12")], True),
+            (post + [(b"content-length", b"12"), (b"content-length", b"12")], False),
+            (post + [(b"content-length", b"12"), (b"content-length", b"13")], False),
+            (post + [(b"content-length", b"1x")], False),
+            (post + [(b"content-length", b"")], False),
+            (post + [(b"content-length", b"1" * 20)], False),
+        ])
+        self.assertEqual(got[0], (0, False, 0, b"POST /in HTTP/1.1\r\nhost: a.test:8443\r\ntransfer-encoding: chunked\r\n\r\n"))
+        self.assertEqual(got[1], (0, True, 12, b"POST /in HTTP/1.1\r\nhost: a.test:8443\r\ncontent-length: 12\r\n\r\n"))
+        self.assertEqual(got[2][:3], (0, True, 0))
+        self.assertEqual(got[3], 1)
+        self.assertEqual(got[4][:3], (0, True, 12))
+        self.assertEqual(got[5:], [400, 400, 400, 400])
+
+    def test_cookies_become_one_field(self):
+        got = self.check([(GET + [(b"cookie", b"a=1"), (b"x", b"y"), (b"cookie", b"b=2"), (b"cookie", b"c=3")], True)])
+        self.assertEqual(got[0][3], b"GET / HTTP/1.1\r\nhost: example.test\r\ncookie: a=1; b=2; c=3\r\nx: y\r\n\r\n")
+
+    def test_host(self):
+        no_authority = GET[:3]
+        got = self.check([
+            (GET + [(b"host", b"EXAMPLE.test")], True),
+            (GET + [(b"host", b"other.test")], True),
+            (no_authority + [(b"host", b"only.test")], True),
+            (no_authority, True),
+            (GET[:3] + [(b":authority", b"bad host")], True),
+            (GET[:3] + [(b":authority", b"")], True),
+            (GET[:3] + [(b":authority", b"user@example.test")], True),
+        ])
+        self.assertEqual(got[0][3], b"GET / HTTP/1.1\r\nhost: example.test\r\n\r\n")
+        self.assertEqual(got[1], 400)
+        self.assertEqual(got[2][3], b"GET / HTTP/1.1\r\nhost: only.test\r\n\r\n")
+        # With no authority at all the HTTP/1 parser refuses it, as it does
+        # an HTTP/1.1 request without Host.
+        self.assertEqual(got[3][3], b"GET / HTTP/1.1\r\n\r\n")
+        self.assertEqual(got[4:], [400, 400, 400])
+
+    def test_malformed(self):
+        cases = [
+            GET[1:],  # no method
+            GET[:1] + GET[2:],  # no scheme
+            GET[:2] + GET[3:],  # no path
+            GET + [(b":method", b"GET")],  # twice
+            GET + [(b":protocol", b"websocket")],
+            GET + [(b":status", b"200")],
+            GET + [(b"a", b"b"), (b":path", b"/late")],  # a pseudo-field after a field
+            GET[:2] + [(b":path", b"")] + GET[3:],
+            [(b":method", b"")] + GET[1:],
+            [(b":method", b"G T")] + GET[1:],
+            GET + [(b"Accept", b"*/*")],
+            GET + [(b"", b"x")],
+            GET + [(b"a b", b"x")],
+            GET + [(b"a:", b"x")],
+            GET + [(b"a", b"x\r\ny: z")],
+            GET + [(b"a", b"x\ny")],
+            GET + [(b"a", b"x\x00y")],
+            GET + [(b"a", b" x")],
+            GET + [(b"a", b"x\t")],
+            GET + [(b"a", b"x\x7fy")],
+            GET + [(b"connection", b"close")],
+            GET + [(b"keep-alive", b"timeout=5")],
+            GET + [(b"proxy-connection", b"keep-alive")],
+            GET + [(b"transfer-encoding", b"chunked")],
+            GET + [(b"upgrade", b"h2c")],
+            GET + [(b"te", b"gzip")],
+            GET + [(b"te", b"trailers, gzip")],
+        ]
+        got = self.check([(fields, True) for fields in cases])
+        self.assertEqual(got, [1] * len(cases))
+        self.assertEqual(self.check([(GET + [(b"te", b"trailers")], True)])[0][0], 0)
+
+    def test_refused(self):
+        got = self.check([
+            ([(b":method", b"CONNECT"), (b":authority", b"example.test:443")], True),
+            ([(b":method", b"GET"), (b":scheme", b"ftp"), (b":path", b"/"), (b":authority", b"a.test")], True),
+            (GET[:2] + [(b":path", b"/a b")] + GET[3:], True),
+            (GET[:2] + [(b":path", b"/a\x80")] + GET[3:], True),
+            (GET[:2] + [(b":path", b"/ HTTP/1.1\r\nx: y")] + GET[3:], True),
+            (GET[:2] + [(b":path", b"/a\tb")] + GET[3:], True),
+        ])
+        self.assertEqual(got, [405, 400, 400, 400, 400, 400])
+
+    def test_every_head_is_what_the_fields_say(self):
+        # Whatever the list holds, an accepted head has one line for the
+        # request, one for each field kept, and nothing else. The proxy's
+        # HTTP/1 parser then reads it without complaint or refuses it.
+        rng = random.Random(8113)
+        names = [b"accept", b"cookie", b"host", b"content-length", b"te", b"x-a", b"connection", b"user-agent", b"transfer-encoding", b"x:y", b"X-Upper", b""]
+        values = [b"", b"1", b"12", b"trailers", b"example.test", b"a=b", b"with space", b" lead", b"trail ", b"new\r\nline: x", b"nul\x00", b"\xff\xfe", b"tab\tin", b"a.test:80"]
+        pseudo = [
+            (b":method", [b"GET", b"POST", b"HEAD", b"CONNECT", b"", b"B D", b"get"]),
+            (b":scheme", [b"http", b"https", b"HTTP", b"ws", b""]),
+            (b":path", [b"/", b"/a?b=c", b"*", b"", b"/a b", b"/a\r\nb", b"//x/../y"]),
+            (b":authority", [b"example.test", b"a.test:80", b"[::1]:8080", b"", b"bad/host", b"x" * 300, b"a.test:", b"a.test:65536", b"a%2e.test", b"a%2.test", b"[::g]", b"[1::2::3]"]),
+        ]
+        cases = []
+        for _ in range(6000):
+            fields = []
+            for name, choices in pseudo:
+                roll = rng.random()
+                if roll < 0.9:
+                    fields.append((name, choices[0] if rng.random() < 0.7 else rng.choice(choices)))
+                if roll > 0.985:
+                    fields.append((name, rng.choice(choices)))
+            if rng.random() < 0.05:
+                rng.shuffle(fields)
+            for _ in range(rng.randint(0, 6)):
+                if rng.random() < 0.9:
+                    fields.append((rng.choice([b"accept", b"cookie", b"x-a", b"user-agent"]), rng.choice(values[:7])))
+                else:
+                    fields.append((rng.choice(names), rng.choice(values)))
+            if rng.random() < 0.03:
+                fields.insert(rng.randrange(len(fields) + 1), (b":path", b"/again"))
+            cases.append((fields, rng.random() < 0.5))
+        got = self.check(cases)
+        accepted = [(case, result) for case, result in zip(cases, got) if isinstance(result, tuple)]
+        self.assertGreater(len(accepted), 1000)
+        self.assertGreater(len(got) - len(accepted), 1000)
+        from test_h1 import check_requests, strict_head
+
+        parsed = check_requests([result[3] for _, result in accepted])
+        for ((fields, end_stream), result), facts in zip(accepted, parsed):
+            method, target, lines = strict_head(result[3])
+            given = dict(fields)
+            self.assertEqual((method, target), (given[b":method"], given[b":path"]))
+            kept = [name for name, _ in fields if not name.startswith(b":") and name != b"cookie" and (name != b"host" or b":authority" not in given)]
+            extra = (b":authority" in given) + any(name == b"cookie" for name, _ in fields) + (not end_stream and not result[1])
+            self.assertEqual(len(lines), len(kept) + extra, result[3])
+            self.assertIn(facts["status"], (b"0", b"400", b"501"), result[3])
+            if facts["status"] == b"0":
+                self.assertEqual(facts["method"], method)
+                self.assertEqual(facts["target"], target)
+
+    def test_largest_list_fits_a_head(self):
+        # The longest head a list of the allowed size can make: many short
+        # fields, each four bytes longer as a line than as a pair.
+        fields = GET + [(b"a", b"")] * 123
+        got = self.check([(fields, False), (GET + [(b"a", b"v" * 16000)], False)])
+        self.assertEqual(got[0][0], 0)
+        self.assertEqual(got[1][0], 0)
+        self.assertLess(len(got[1][3]), 16384)
+
+    def test_trailers(self):
+        got = built([
+            ([(b"x-checksum", b"abc")], True),
+            ([], True),
+            ([(b":path", b"/")], True),
+            ([(b"X-Upper", b"abc")], True),
+            ([(b"x", b"a\nb")], True),
+        ], "trailers")
+        self.assertEqual(got, [True, True, False, False, False])
+
+
+class Responses(unittest.TestCase):
+    def block(self, head):
+        facts = dict(pairs(run("response", head)))
+        self.assertEqual(facts["ok"], b"1", head)
+        return h2lib.decode(facts["block"], h2lib.Table())
+
+    def test_head(self):
+        head = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 42\r\nConnection: keep-alive, X-Hop\r\n"
+            b"Keep-Alive: timeout=5\r\nX-Hop: gone\r\nSet-Cookie: a=b\r\nSet-Cookie: c=d\r\nX-Mixed-Case: Value\r\n"
+            b"Upgrade: h2c\r\nProxy-Connection: close\r\nTE: gzip\r\nTrailer: X-Sum\r\n\r\n"
+        )
+        self.assertEqual(self.block(head), [
+            (b":status", b"200"),
+            (b"content-type", b"text/html"),
+            (b"set-cookie", b"a=b"),
+            (b"set-cookie", b"c=d"),
+            (b"x-mixed-case", b"Value"),
+            (b"x-added", b"by the proxy"),
+            (b"server", b""),
+            (b"content-length", b"42"),
+        ])
+
+    def test_statuses_and_lengths(self):
+        for status in (200, 204, 206, 304, 400, 404, 500, 201, 302, 418, 503, 599):
+            fields = self.block(b"HTTP/1.1 %d Reason\r\n\r\n" % status)
+            self.assertEqual(fields[0], (b":status", b"%d" % status))
+            self.assertNotIn(b"content-length", dict(fields))
+        fields = self.block(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        self.assertEqual([name for name, _ in fields], [b":status", b"x-added", b"server"])
+        fields = self.block(b"HTTP/1.1 200 OK\r\nContent-Length: 9999999999999999999\r\n\r\n")
+        self.assertEqual(fields[-1], (b"content-length", b"9999999999999999999"))
+        fields = self.block(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+        self.assertEqual(fields[-1], (b"content-length", b"0"))
+
+    def test_long_names_and_values(self):
+        name = b"X-" + b"n" * 300
+        value = b"v" * 5000
+        fields = self.block(b"HTTP/1.1 200 OK\r\n" + name + b": " + value + b"\r\n\r\n")
+        self.assertEqual(fields[1], (name.lower(), value))
+
+    def test_local(self):
+        def local(status, length):
+            facts = dict(pairs(run_args("local", str(status), str(length))))
+            return h2lib.decode(facts["block"], h2lib.Table())
+
+        date = b"Sun, 06 Nov 1994 08:49:37 GMT"
+        start = [(b"server", b"ratgnix"), (b"date", date), (b"content-type", b"text/plain"), (b"location", b"/elsewhere")]
+        self.assertEqual(local(404, 10), [(b":status", b"404")] + start + [(b"content-length", b"10"), (b":status", b"100")])
+        self.assertEqual(local(204, 10), [(b":status", b"204")] + start + [(b":status", b"100")])
+        self.assertEqual(local(304, 10), [(b":status", b"304")] + start + [(b":status", b"100")])
+        self.assertEqual(local(205, 10), [(b":status", b"205")] + start + [(b"content-length", b"0"), (b":status", b"100")])
+        self.assertEqual(local(301, 0)[-2], (b"content-length", b"0"))
+
+
+def run_args(mode, *args):
+    done = subprocess.run([H2CHECK, mode, *args], input=b"", capture_output=True)
+    assert done.returncode == 0, (done.returncode, mode, args)
+    return done.stdout
 
 
 if __name__ == "__main__":

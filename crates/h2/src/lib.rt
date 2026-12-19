@@ -6,4 +6,6 @@
 
 pub mod frame;
 pub mod hpack;
+pub mod request;
+pub mod respond;
 pub mod tables;

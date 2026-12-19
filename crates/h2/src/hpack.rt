@@ -221,9 +221,11 @@ impl List {
     }
 }
 
-/// An integer with a prefix of `bits` bits, starting at `*at`.
+/// An integer with a prefix of `bits` bits, starting at `*at`. One written
+/// with more bytes than it needs is still read, as other decoders read it:
+/// HPACK doesn't forbid that, and the bytes are bounded all the same.
 fn integer(block: &[u8], at: &mut usize, bits: u32) -> Option<usize> {
-    if *at >= block.len() {
+    if *at >= block.len() || bits == 0 || bits > 7 {
         return None;
     }
     let mask = (1usize << bits) - 1;
@@ -256,6 +258,9 @@ fn string(block: &[u8], at: &mut usize, out: &mut [u8], to: usize) -> Result<usi
     if *at >= block.len() {
         return Err(MALFORMED);
     }
+    if to > out.len() {
+        return Err(TOO_LARGE);
+    }
     let huffman = block[*at] & 0x80 != 0;
     let length = match integer(block, at, 7) {
         Some(length) => length,
@@ -266,7 +271,7 @@ fn string(block: &[u8], at: &mut usize, out: &mut [u8], to: usize) -> Result<usi
     }
     let source = &block[*at..*at + length];
     *at += length;
-    let room = if to <= out.len() { out.len() - to } else { 0 };
+    let room = out.len() - to;
     if !huffman {
         if length > room {
             return Err(TOO_LARGE);
@@ -308,20 +313,34 @@ fn string(block: &[u8], at: &mut usize, out: &mut [u8], to: usize) -> Result<usi
 
 /// Decodes one header block into `list`, updating the client's table.
 /// Stops at the first field that the list has no room for, so the work is
-/// bounded by the block's length and the list's.
+/// bounded by the block's length and the list's. Names and values come out
+/// as any bytes at all: what a request may hold is `request::build`'s to
+/// decide, before any of it is written anywhere.
 pub fn decode(block: &[u8], table: &mut Table, list: &mut List) -> u8 {
+    let status = decode_fields(block, table, list);
+    if status != DECODED {
+        list.clear();
+    }
+    status
+}
+
+fn decode_fields(block: &[u8], table: &mut Table, list: &mut List) -> u8 {
     list.clear();
     let mut at = 0;
     let mut fields_seen = false;
+    let mut updates = 0;
     while at < block.len() {
         let first = block[at];
         if first & 0xe0 == 0x20 {
             // A table size update, allowed only before the first field.
+            // Two say all there is to say: the least size since the last
+            // block, and the size from here on.
             let limit = match integer(block, &mut at, 5) {
                 Some(limit) => limit,
                 None => return MALFORMED,
             };
-            if fields_seen || limit > MAX_TABLE {
+            updates += 1;
+            if fields_seen || limit > MAX_TABLE || updates > 2 {
                 return MALFORMED;
             }
             table.resize(limit);
@@ -414,6 +433,11 @@ pub fn decode(block: &[u8], table: &mut Table, list: &mut List) -> u8 {
 
 /// An integer with a prefix of `bits` bits, under the pattern `first`.
 pub fn put_integer(out: &mut Writer, first: u8, bits: u32, value: usize) {
+    if bits == 0 || bits > 7 || value > MAX_INTEGER {
+        // Nothing this server writes comes near either limit.
+        out.full = true;
+        return;
+    }
     let mask = (1usize << bits) - 1;
     if value < mask {
         out.byte(first | value as u8);
@@ -442,11 +466,17 @@ fn common_name(name: &[u8]) -> usize {
     0
 }
 
+/// The static table's entry for `set-cookie`.
+const SET_COOKIE: usize = 55;
+
 /// A field as a literal that the client's table need not remember, with its
-/// name in lowercase and nothing Huffman coded.
+/// name in lowercase and nothing Huffman coded. A cookie is marked as never
+/// to be indexed, for whoever passes it on.
 pub fn put_field(out: &mut Writer, name: &[u8], value: &[u8]) {
     let index = common_name(name);
-    if index != 0 {
+    if index == SET_COOKIE {
+        put_integer(out, 0x10, 4, index);
+    } else if index != 0 {
         put_integer(out, 0x00, 4, index);
     } else {
         out.byte(0x00);
@@ -461,8 +491,12 @@ pub fn put_field(out: &mut Writer, name: &[u8], value: &[u8]) {
     out.put(value);
 }
 
-/// The `:status` field.
+/// The `:status` field, for a status of three digits.
 pub fn put_status(out: &mut Writer, status: u16) {
+    if status < 100 || status > 999 {
+        out.full = true;
+        return;
+    }
     let index = match status {
         200 => 8,
         204 => 9,

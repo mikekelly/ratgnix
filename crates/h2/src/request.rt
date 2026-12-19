@@ -1,0 +1,255 @@
+//! A request's header list as the head of an HTTP/1.1 request, which is
+//! what the rest of the proxy reads. The list is checked against HTTP/2's
+//! own rules first: nothing is written from a list that breaks them, and
+//! every byte that is written has been checked to be one that can't end a
+//! line or a field. The HTTP/1 parser then reads the result as it reads any
+//! other head, and is the second check, not the first.
+#![dialect(Rust)]
+
+use crate::hpack::List;
+use http::chars::{self, TARGET, TOKEN, VALUE};
+use http::emit::Writer;
+use http::head;
+
+/// The head is written.
+pub const READY: u16 = 0;
+/// The list breaks HTTP/2's rules for a request, which is a stream error.
+pub const MALFORMED: u16 = 1;
+
+pub struct Built {
+    /// `READY`, `MALFORMED`, or the status of the response that refuses
+    /// the request.
+    pub status: u16,
+    /// Whether the request said how long its body is, and how long.
+    pub has_length: bool,
+    pub length: u64,
+}
+
+const NONE: usize = usize::MAX;
+
+fn exact(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A field name as HTTP/2 allows it: token characters, none in uppercase.
+fn valid_name(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < name.len() {
+        let byte = name[i];
+        if !chars::is(byte, TOKEN) || (byte >= b'A' && byte <= b'Z') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A field value: no control character but a tab, and no space or tab at
+/// either end.
+fn valid_value(value: &[u8]) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    let first = value[0];
+    let last = value[value.len() - 1];
+    if first == b' ' || first == b'\t' || last == b' ' || last == b'\t' {
+        return false;
+    }
+    let mut i = 0;
+    while i < value.len() {
+        if !chars::is(value[i], VALUE) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn all(value: &[u8], class: u8) -> bool {
+    let mut i = 0;
+    while i < value.len() {
+        if !chars::is(value[i], class) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn refused(status: u16) -> Built {
+    Built { status, has_length: false, length: 0 }
+}
+
+/// Whether a field belongs to one connection, which HTTP/2 forbids.
+fn connection_specific(name: &[u8], value: &[u8]) -> bool {
+    match name.len() {
+        2 => exact(name, b"te") && !chars::same(value, b"trailers"),
+        7 => exact(name, b"upgrade"),
+        10 => exact(name, b"connection") || exact(name, b"keep-alive"),
+        16 => exact(name, b"proxy-connection"),
+        17 => exact(name, b"transfer-encoding"),
+        _ => false,
+    }
+}
+
+/// Checks a request's header list and writes it as an HTTP/1.1 head.
+/// `end_stream` says that no body follows. A body of unknown length is
+/// announced as chunked, and the caller frames it that way.
+pub fn build(list: &List, end_stream: bool, out: &mut Writer) -> Built {
+    // The pseudo-fields come first, each at most once.
+    let mut method = NONE;
+    let mut scheme = NONE;
+    let mut path = NONE;
+    let mut authority = NONE;
+    let mut i = 0;
+    while i < list.count {
+        let name = list.name(i);
+        if name.is_empty() || name[0] != b':' {
+            break;
+        }
+        let slot = if exact(name, b":method") {
+            &mut method
+        } else if exact(name, b":scheme") {
+            &mut scheme
+        } else if exact(name, b":path") {
+            &mut path
+        } else if exact(name, b":authority") {
+            &mut authority
+        } else {
+            return refused(MALFORMED);
+        };
+        if *slot != NONE {
+            return refused(MALFORMED);
+        }
+        *slot = i;
+        i += 1;
+    }
+    let regular = i;
+
+    // Every other field is checked before anything is written.
+    let mut has_length = false;
+    let mut length = 0u64;
+    let mut differs = false;
+    while i < list.count {
+        let name = list.name(i);
+        let value = list.value(i);
+        if !valid_name(name) || !valid_value(value) || connection_specific(name, value) {
+            return refused(MALFORMED);
+        }
+        if exact(name, b"content-length") {
+            match head::length_value(value) {
+                Some(given) => {
+                    if has_length && given != length {
+                        differs = true;
+                    }
+                    has_length = true;
+                    length = given;
+                }
+                None => differs = true,
+            }
+        }
+        if authority != NONE && exact(name, b"host") && !chars::same(value, list.value(authority)) {
+            differs = true;
+        }
+        i += 1;
+    }
+
+    if method == NONE {
+        return refused(MALFORMED);
+    }
+    let method = list.value(method);
+    if method.is_empty() || !all(method, TOKEN) {
+        return refused(MALFORMED);
+    }
+    if exact(method, b"CONNECT") {
+        return refused(405);
+    }
+    if scheme == NONE || path == NONE {
+        return refused(MALFORMED);
+    }
+    let path = list.value(path);
+    if path.is_empty() {
+        return refused(MALFORMED);
+    }
+    if end_stream && has_length && length != 0 {
+        // It promises a body and ends without one.
+        return refused(MALFORMED);
+    }
+    let scheme = list.value(scheme);
+    if !chars::same(scheme, b"http") && !chars::same(scheme, b"https") {
+        return refused(400);
+    }
+    if differs || !all(path, TARGET) {
+        return refused(400);
+    }
+    if authority != NONE && !head::valid_host(list.value(authority)) {
+        return refused(400);
+    }
+
+    out.put(method);
+    out.byte(b' ');
+    out.put(path);
+    out.put(b" HTTP/1.1\r\n");
+    if authority != NONE {
+        out.field(b"host", list.value(authority));
+    }
+    let mut cookies = false;
+    i = regular;
+    while i < list.count {
+        let name = list.name(i);
+        if exact(name, b"cookie") {
+            // One field holds every cookie, as HTTP/1 servers expect.
+            if !cookies {
+                cookies = true;
+                out.put(b"cookie: ");
+                out.put(list.value(i));
+                let mut j = i + 1;
+                while j < list.count {
+                    if exact(list.name(j), b"cookie") {
+                        out.put(b"; ");
+                        out.put(list.value(j));
+                    }
+                    j += 1;
+                }
+                out.put(b"\r\n");
+            }
+        } else if authority == NONE || !exact(name, b"host") {
+            out.field(name, list.value(i));
+        }
+        i += 1;
+    }
+    if !end_stream && !has_length {
+        out.put(b"transfer-encoding: chunked\r\n");
+    }
+    out.put(b"\r\n");
+    if out.full || out.length > head::MAX_HEAD {
+        return refused(431);
+    }
+    Built { status: READY, has_length, length }
+}
+
+/// Whether a header list may end a request's body. The proxy forwards no
+/// trailers, but ones that break the rules still make the request malformed.
+pub fn valid_trailers(list: &List) -> bool {
+    let mut i = 0;
+    while i < list.count {
+        if !valid_name(list.name(i)) || !valid_value(list.value(i)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

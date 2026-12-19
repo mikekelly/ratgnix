@@ -1,15 +1,22 @@
 //! A test harness for the `h2` crate. It reads bytes on standard input and
 //! prints what the crate decides, one fact per line, for tests to compare.
 //!
-//!   h2check hpack      decode length-prefixed header blocks with one table
-//!   h2check frames     read the frame headers in a run of frames
-//!   h2check written    print the frames this server writes, as bytes
+//!   h2check hpack        decode length-prefixed header blocks with one table
+//!   h2check fields       encode length-prefixed names and values in turn
+//!   h2check request      decode blocks, each then written as an HTTP/1.1 head
+//!   h2check trailers     the same, each then checked as trailers
+//!   h2check response     write an HTTP/1 response head as a header block
+//!   h2check local S N    the block of a local response: status and length
+//!   h2check frames       read the frame headers in a run of frames
+//!   h2check written      print the frames this server writes, as bytes
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
 use h2::frame;
 use h2::hpack::{self, List, Table};
-use http::emit::Writer;
+use h2::{request, respond};
+use http::emit::{Set, Writer, V_LITERAL};
+use http::response::{self, Response};
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
@@ -78,7 +85,88 @@ fn check_hpack(input: &[u8], out: &mut Vec<u8>) {
             i += 1;
         }
         out.extend_from_slice(b"--\n");
+        if status != hpack::DECODED {
+            // The connection would end here, with the table as it is.
+            break;
+        }
     }
+}
+
+/// Writes fields as this server encodes them: the inputs are names and
+/// values in turn. A name of `:status` writes its value as a status.
+fn check_fields(input: &[u8], out: &mut Vec<u8>) {
+    let items = inputs(input);
+    let mut buffer = vec![0u8; 65536];
+    let mut writer = Writer::new(&mut buffer, 0);
+    let mut i = 0;
+    while i + 1 < items.len() {
+        if items[i] == b":status" {
+            let status = std::str::from_utf8(items[i + 1]).ok().and_then(|text| text.parse::<u16>().ok());
+            hpack::put_status(&mut writer, status.unwrap_or(0));
+        } else {
+            hpack::put_field(&mut writer, items[i], items[i + 1]);
+        }
+        i += 2;
+    }
+    let (length, full) = (writer.length, writer.full);
+    number(out, "full", full as u64);
+    line(out, "block", &buffer[..length]);
+}
+
+/// Each input is a byte that says whether the stream ends with the block,
+/// and then the block.
+fn check_requests(input: &[u8], trailers: bool, out: &mut Vec<u8>) {
+    let mut table = Table::new();
+    let mut list = List::new();
+    let mut buffer = vec![0u8; 32768];
+    for item in inputs(input) {
+        if item.is_empty() {
+            continue;
+        }
+        let decoded = hpack::decode(&item[1..], &mut table, &mut list);
+        number(out, "decoded", decoded as u64);
+        if decoded == hpack::DECODED && trailers {
+            number(out, "valid", request::valid_trailers(&list) as u64);
+        } else if decoded == hpack::DECODED {
+            let mut writer = Writer::new(&mut buffer, 0);
+            let built = request::build(&list, item[0] != 0, &mut writer);
+            let length = writer.length;
+            number(out, "status", built.status as u64);
+            if built.status == request::READY {
+                number(out, "has_length", built.has_length as u64);
+                number(out, "length", built.length);
+                line(out, "head", &buffer[..length]);
+            }
+        }
+        out.extend_from_slice(b"--\n");
+    }
+}
+
+fn check_response(input: &[u8], out: &mut Vec<u8>) {
+    let mut parsed = Response::new();
+    if !response::parse(input, &mut parsed) {
+        return line(out, "ok", b"0");
+    }
+    let added = [
+        Set { name: b"X-Added".to_vec(), text: b"by the proxy".to_vec(), variable: V_LITERAL },
+        Set { name: b"Server".to_vec(), text: b"".to_vec(), variable: V_LITERAL },
+    ];
+    let mut buffer = vec![0u8; 32768];
+    let mut writer = Writer::new(&mut buffer, 0);
+    respond::head(&mut writer, input, &parsed, &added);
+    let length = writer.length;
+    line(out, "ok", b"1");
+    line(out, "block", &buffer[..length]);
+}
+
+fn check_local(status: u16, length: usize, out: &mut Vec<u8>) {
+    let added = [Set { name: b"Location".to_vec(), text: b"/elsewhere".to_vec(), variable: V_LITERAL }];
+    let mut buffer = vec![0u8; 1024];
+    let mut writer = Writer::new(&mut buffer, 0);
+    respond::local(&mut writer, status, length, b"Sun, 06 Nov 1994 08:49:37 GMT", &added);
+    respond::proceed(&mut writer);
+    let length = writer.length;
+    line(out, "block", &buffer[..length]);
 }
 
 fn check_frames(input: &[u8], out: &mut Vec<u8>) {
@@ -88,7 +176,14 @@ fn check_frames(input: &[u8], out: &mut Vec<u8>) {
         number(out, "kind", header.kind as u64);
         number(out, "flags", header.flags as u64);
         number(out, "stream", header.stream as u64);
+        match frame::precheck(&header) {
+            Some(code) => number(out, "error", code as u64),
+            None => line(out, "error", b"none"),
+        }
         at += frame::HEADER;
+        if header.length > frame::MAX_PAYLOAD {
+            break;
+        }
         if header.length > input.len() - at {
             line(out, "payload", b"short");
             break;
@@ -102,6 +197,8 @@ fn check_frames(input: &[u8], out: &mut Vec<u8>) {
             None => line(out, "content", b"bad"),
         }
         number(out, "word", frame::word(payload, 0) as u64);
+        let (key, value) = frame::setting(payload, 1);
+        number(out, "setting", ((key as u64) << 32) | value as u64);
         at += header.length;
     }
     number(out, "left", (input.len() - at) as u64);
@@ -134,6 +231,16 @@ fn main() -> ExitCode {
     let mut out = Vec::new();
     if args[1] == "hpack" {
         check_hpack(&input, &mut out);
+    } else if args[1] == "fields" {
+        check_fields(&input, &mut out);
+    } else if args[1] == "request" {
+        check_requests(&input, false, &mut out);
+    } else if args[1] == "trailers" {
+        check_requests(&input, true, &mut out);
+    } else if args[1] == "response" {
+        check_response(&input, &mut out);
+    } else if args[1] == "local" && args.len() == 4 {
+        check_local(args[2].parse::<u16>().unwrap_or(0), args[3].parse::<usize>().unwrap_or(0), &mut out);
     } else if args[1] == "frames" {
         check_frames(&input, &mut out);
     } else if args[1] == "written" {

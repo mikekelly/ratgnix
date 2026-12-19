@@ -169,11 +169,13 @@ def decode(block, table):
     length = 0
     at = 0
     seen = False
+    updates = 0
     while at < len(block):
         first = block[at]
         if first & 0xE0 == 0x20:
             limit, at = _read_integer(block, at, 5)
-            if seen or limit > MAX_TABLE:
+            updates += 1
+            if seen or limit > MAX_TABLE or updates > 2:
                 raise Malformed("a table size update")
             table.resize(limit)
             continue

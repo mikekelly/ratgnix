@@ -32,6 +32,7 @@ pub const CANCEL: u32 = 8;
 pub const COMPRESSION_ERROR: u32 = 9;
 pub const ENHANCE_YOUR_CALM: u32 = 11;
 
+pub const SETTINGS_HEADER_TABLE_SIZE: u16 = 1;
 pub const SETTINGS_ENABLE_PUSH: u16 = 2;
 pub const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 3;
 pub const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 4;
@@ -67,12 +68,87 @@ pub fn header(bytes: &[u8]) -> Option<Header> {
     })
 }
 
+/// What a frame's header alone shows to be wrong with it, as the code of
+/// the connection error, or nothing. Clients open only odd streams, and
+/// this server opens none.
+pub fn precheck(header: &Header) -> Option<u32> {
+    if header.length > MAX_PAYLOAD {
+        return Some(FRAME_SIZE_ERROR);
+    }
+    let none = header.stream == 0;
+    let even = header.stream % 2 == 0;
+    match header.kind {
+        DATA | HEADERS | CONTINUATION => {
+            if even {
+                return Some(PROTOCOL_ERROR);
+            }
+        }
+        PRIORITY => {
+            if none {
+                return Some(PROTOCOL_ERROR);
+            }
+        }
+        RST_STREAM => {
+            if even {
+                return Some(PROTOCOL_ERROR);
+            }
+            if header.length != 4 {
+                return Some(FRAME_SIZE_ERROR);
+            }
+        }
+        SETTINGS => {
+            if !none {
+                return Some(PROTOCOL_ERROR);
+            }
+            if header.length % 6 != 0 || (header.flags & ACK != 0 && header.length != 0) {
+                return Some(FRAME_SIZE_ERROR);
+            }
+        }
+        PUSH_PROMISE => return Some(PROTOCOL_ERROR),
+        PING => {
+            if !none {
+                return Some(PROTOCOL_ERROR);
+            }
+            if header.length != 8 {
+                return Some(FRAME_SIZE_ERROR);
+            }
+        }
+        GOAWAY => {
+            if !none {
+                return Some(PROTOCOL_ERROR);
+            }
+            if header.length < 8 {
+                return Some(FRAME_SIZE_ERROR);
+            }
+        }
+        WINDOW_UPDATE => {
+            if header.length != 4 {
+                return Some(FRAME_SIZE_ERROR);
+            }
+            if !none && even {
+                return Some(PROTOCOL_ERROR);
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 /// The big-endian word at `at`, or zero if it isn't all there.
 pub fn word(bytes: &[u8], at: usize) -> u32 {
     if bytes.len() < 4 || at > bytes.len() - 4 {
         return 0;
     }
     (bytes[at] as u32) << 24 | (bytes[at + 1] as u32) << 16 | (bytes[at + 2] as u32) << 8 | bytes[at + 3] as u32
+}
+
+/// The setting at `index` of a SETTINGS payload: its identifier and value.
+pub fn setting(payload: &[u8], index: usize) -> (u16, u32) {
+    let at = index * 6;
+    if payload.len() < 6 || at > payload.len() - 6 {
+        return (0, 0);
+    }
+    ((payload[at] as u16) << 8 | payload[at + 1] as u16, word(payload, at + 2))
 }
 
 fn put_word(out: &mut Writer, value: u32) {
@@ -82,7 +158,13 @@ fn put_word(out: &mut Writer, value: u32) {
     out.byte(value as u8);
 }
 
+/// A frame header. Nothing is written for a payload longer than a frame
+/// may carry, and the writer is left full, as for anything that doesn't fit.
 pub fn put_header(out: &mut Writer, length: usize, kind: u8, flags: u8, stream: u32) {
+    if length > MAX_PAYLOAD {
+        out.full = true;
+        return;
+    }
     out.byte((length >> 16) as u8);
     out.byte((length >> 8) as u8);
     out.byte(length as u8);
@@ -94,6 +176,10 @@ pub fn put_header(out: &mut Writer, length: usize, kind: u8, flags: u8, stream: 
 /// This server's settings, and room on the connection for every stream's
 /// window at once: each stream's own window is what bounds memory.
 pub fn greeting(out: &mut Writer, streams: u32, window: u32, header_list: u32) {
+    if window > MAX_WINDOW as u32 {
+        out.full = true;
+        return;
+    }
     put_header(out, 18, SETTINGS, 0, 0);
     out.byte(0);
     out.byte(SETTINGS_MAX_CONCURRENT_STREAMS as u8);
@@ -112,16 +198,30 @@ pub fn settings_ack(out: &mut Writer) {
 }
 
 pub fn ping_ack(out: &mut Writer, payload: &[u8]) {
+    if payload.len() != 8 {
+        out.full = true;
+        return;
+    }
     put_header(out, 8, PING, ACK, 0);
     out.put(payload);
 }
 
+/// Grants `increment` more bytes, to a stream or, with stream 0, to the
+/// connection. A grant of nothing is an error to whoever receives it.
 pub fn window_update(out: &mut Writer, stream: u32, increment: u32) {
+    if increment == 0 || increment > MAX_WINDOW as u32 {
+        out.full = true;
+        return;
+    }
     put_header(out, 4, WINDOW_UPDATE, 0, stream);
     put_word(out, increment & 0x7fff_ffff);
 }
 
 pub fn rst_stream(out: &mut Writer, stream: u32, code: u32) {
+    if stream == 0 || stream > MAX_WINDOW as u32 {
+        out.full = true;
+        return;
+    }
     put_header(out, 4, RST_STREAM, 0, stream);
     put_word(out, code);
 }
@@ -135,6 +235,10 @@ pub fn goaway(out: &mut Writer, last: u32, code: u32) {
 /// A header block as one HEADERS frame and as many CONTINUATION frames as
 /// its length needs.
 pub fn headers(out: &mut Writer, stream: u32, block: &[u8], end_stream: bool) {
+    if stream == 0 || stream > MAX_WINDOW as u32 {
+        out.full = true;
+        return;
+    }
     let mut at = 0;
     let mut kind = HEADERS;
     loop {
@@ -159,8 +263,11 @@ pub fn headers(out: &mut Writer, stream: u32, block: &[u8], end_stream: bool) {
 
 /// The bytes that `headers` writes for a block of this length.
 pub fn headers_size(block: usize) -> usize {
-    let frames = if block == 0 { 1 } else { (block + MAX_PAYLOAD - 1) / MAX_PAYLOAD };
-    block + frames * HEADER
+    let mut frames = block / MAX_PAYLOAD;
+    if frames == 0 || block % MAX_PAYLOAD != 0 {
+        frames += 1;
+    }
+    block.saturating_add(frames.saturating_mul(HEADER))
 }
 
 /// Where the content of a DATA or HEADERS payload lies, between its padding

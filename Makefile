@@ -8,7 +8,7 @@ BAZEL ?= bazel
 all: check
 
 check:
-	$(BAZEL) build //:ratgnix
+	$(BAZEL) build //:ratgnix //tools/h1check //tools/h2check
 
 libs := $(RATTLE)/library
 inputs := core=$(libs)/core/src/lib.rt \
