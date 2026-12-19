@@ -58,8 +58,18 @@ pub fn same(text: &[u8], name: &[u8]) -> bool {{
     true
 }}
 
-/// The value of a hexadecimal digit. The caller checks the class first.
+/// The value of a decimal digit, and 0 for any other byte.
+#[inline(always)]
+pub fn digit_value(byte: u8) -> u8
+    ensures {{ result < 10 }}
+{{
+    if byte >= b'0' && byte <= b'9' {{ byte - b'0' }} else {{ 0 }}
+}}
+
+/// The value of a hexadecimal digit. The caller checks the class first: for
+/// any other byte the result means nothing, and the arithmetic wraps so that
+/// no byte can panic.
 #[inline(always)]
 pub fn hex_value(byte: u8) -> u8 {{
-    if byte <= b'9' {{ byte - b'0' }} else {{ (lower(byte) - b'a') + 10 }}
+    if byte <= b'9' {{ byte.wrapping_sub(b'0') }} else {{ lower(byte).wrapping_sub(b'a').wrapping_add(10) }}
 }}""")

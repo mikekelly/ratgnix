@@ -94,7 +94,9 @@ impl Decoder {
             match self.state {
                 SIZE => {
                     if chars::is(byte, HEX) {
-                        if self.count == 16 {
+                        // A size has at most 16 digits. The count never passes
+                        // 16, and `>=` saves proving that.
+                        if self.count >= 16 {
                             return bad(i);
                         }
                         self.remaining = (self.remaining << 4) | chars::hex_value(byte) as u64;
@@ -207,7 +209,9 @@ fn bad(framing: usize) -> Run {
     Run { framing, data: 0, state: BAD }
 }
 
-fn least(remaining: u64, available: usize, limit: usize) -> usize {
+fn least(remaining: u64, available: usize, limit: usize) -> usize
+    ensures { result ≤ remaining }
+{
     let mut data = if available < limit { available } else { limit };
     if (data as u64) > remaining {
         data = remaining as usize;

@@ -1,0 +1,89 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http.crate.given use
+    emit-host_only-given, emit-impl-Writer-a-decimal-given, emit-impl-Writer-a-hex-given,
+    head-field_line-given, head-find_end-given, head-impl-Hops-read-given, head-valid_host-given,
+    request-close_segment-given, request-normalize-given, request-parse-given, response-parse-given
+
+-- An index stays within its buffer: each loop says so of what it moves.
+
+abbrev pub head-find_end {𝓁} : head-find_end-given {𝓁, _}
+head-find_end = record {
+  loop-i = λ now. now.last + 3 ≡ length now.buffer.now;
+}
+
+abbrev pub head-field_line {𝓁} : head-field_line-given {𝓁, _}
+head-field_line = record {
+  loop-i = λ _. ⊤;
+  loop-i-2 = λ now. now.i ≤ now.length;
+  loop-i-3 = λ now. now.i ≤ now.length;
+  loop-end = λ now. now.end ≤ now.i;
+}
+
+abbrev pub head-impl-Hops-read {𝓁} : head-impl-Hops-read-given {𝓁, _}
+head-impl-Hops-read = record {
+  loop-i = λ now. now.end ≤ length now.head.now;
+  loop-i-2 = λ now. now.i ≤ now.end;
+  loop-i-3 = λ now. now.start ≤ now.i × now.i ≤ now.end;
+  loop-i-4 = λ now. now.i ≤ now.end;
+}
+
+abbrev pub head-valid_host {𝓁} : head-valid_host-given {𝓁, _}
+head-valid_host = record {
+  loop-i = λ now. now.i ≤ now.length;
+  loop-i-else-host-eq91 = λ now. now.i ≤ now.length;
+  loop-i-2 = λ now. now.i ≤ now.length;
+}
+
+-- The field loops also count: at most 100 fields, one Host and one coding.
+
+abbrev pub request-parse {𝓁} : request-parse-given {𝓁, _}
+request-parse = record {
+  loop-i = λ _. ⊤;
+  loop-i-2 = λ now. now.target_start ≤ now.i;
+  loop-j = λ now. now.authority_start ≤ now.j × now.j ≤ now.length;
+  loop-path_end = λ _. ⊤;
+  loop-j-2 = λ _. ⊤;
+  loop-i-3 = λ now. now.i ≤ now.length × now.count ≤ 100 × now.hosts ≤ 1 × now.codings ≤ 1;
+}
+
+abbrev pub request-normalize {𝓁} : request-normalize-given {𝓁, _}
+request-normalize = record {
+  loop-i = λ now. now.used ≤ length now.out.old;
+}
+
+abbrev pub request-close_segment {𝓁} : request-close_segment-given {𝓁, _}
+request-close_segment = record {
+  loop-start = λ now. now.start ≤ now.used;
+  loop-parent = λ now. now.parent ≤ now.used;
+}
+
+abbrev pub response-parse {𝓁} : response-parse-given {𝓁, _}
+response-parse = record {
+  loop-i = λ now. now.i ≤ now.length;
+  loop-i-2 = λ now. now.i ≤ now.length × now.count ≤ 100 × now.codings ≤ 1;
+}
+
+-- The digits are written from the end of a buffer that holds them all.
+
+abbrev pub emit-impl-Writer-a-decimal {𝓁} : emit-impl-Writer-a-decimal-given {𝓁, _}
+emit-impl-Writer-a-decimal = record {
+  loop-rest = λ now. 1 ≤ now.at × now.at ≤ 20;
+}
+
+abbrev pub emit-impl-Writer-a-hex {𝓁} : emit-impl-Writer-a-hex-given {𝓁, _}
+emit-impl-Writer-a-hex = record {
+  loop-rest = λ now. 1 ≤ now.at × now.at ≤ 16;
+}
+
+abbrev pub emit-host_only {𝓁} : emit-host_only-given {𝓁, _}
+emit-host_only = record {
+  loop-i = λ now. now.i ≤ now.length;
+  loop-i-2 = λ now. now.i ≤ now.length;
+}
