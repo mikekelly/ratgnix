@@ -552,6 +552,8 @@ class Connection:
         self.original = self.destination = os.urandom(8) if destination is None else destination
         self.source = os.urandom(8) if source is None else source
         self.token = b""
+        # The source of a Retry that a test has followed, if it says so.
+        self.retry_source = None
         self.write, self.read = {}, {}
         self.write[INITIAL], self.read[INITIAL] = initial_keys(self.destination)
         self.next = [0, 0, 0]
@@ -751,8 +753,9 @@ class Connection:
         space = SPACE[packet.level]
         self.largest[space] = max(self.largest[space], packet.number)
         self.received[space].append(packet.number)
-        if packet.level == INITIAL and self.destination == self.original and not self.read.get(HANDSHAKE):
-            # The server's own connection ID replaces the one made up.
+        if packet.level == INITIAL and self.destination in (self.original, self.retry_source) and not self.read.get(HANDSHAKE):
+            # The server's own connection ID replaces the one made up, or
+            # the one a Retry gave (RFC 9000 section 7.2).
             self.destination = packet.source
         for frame in packet.frames:
             self.frames.append((packet.level,) + frame)

@@ -151,6 +151,10 @@ pub struct Conn {
     config: Config,
     /// This side's connection ID and the peer's.
     pub local: [u8; ID],
+    /// The connection ID a Retry gave the client, if one sent it away
+    /// first. `accept` sets it to `local`: a caller that gave another
+    /// says so before the hello is answered.
+    pub retry: [u8; ID],
     pub remote: [u8; MAX_ID],
     pub remote_len: usize,
     remote_sequence: u64,
@@ -221,6 +225,12 @@ pub struct Conn {
     answer: [u8; 8],
     idle: u64,
     idle_at: u64,
+    /// The caller is at work for the peer, which may have nothing to say
+    /// meanwhile: half way to idling out, the peer is asked for a word.
+    /// `keep_at` is when, or zero once it has been asked.
+    pub busy: bool,
+    keep_at: u64,
+    ping_owed: bool,
     /// When the handshake has to be over.
     shake_by: u64,
     reader: Reader,
@@ -248,6 +258,7 @@ impl Conn {
             told_ended: true,
             config: Config { idle: 0, handshake: 0, window: 0, stream_window: 0, one_way_window: 0, streams: 0 },
             local: [0u8; ID],
+            retry: [0u8; ID],
             remote: [0u8; MAX_ID],
             remote_len: 0,
             remote_sequence: 0,
@@ -296,6 +307,9 @@ impl Conn {
             answer: [0u8; 8],
             idle: 0,
             idle_at: 0,
+            busy: false,
+            keep_at: 0,
+            ping_owed: false,
             shake_by: 0,
             reader: Reader { length: 0, next: 0, open: false, level: 0, number: 0, at: 0, end: 0, eliciting: false, keep: false, fresh: false },
         })
@@ -312,6 +326,7 @@ impl Conn {
         self.told_ended = false;
         self.config = *config;
         self.local = *local;
+        self.retry = *local;
         self.remote = [0u8; MAX_ID];
         self.remote_len = remote.len().min(MAX_ID);
         self.remote[..self.remote_len].copy_from_slice(&remote[..self.remote_len]);
@@ -356,6 +371,9 @@ impl Conn {
         self.answer_owed = false;
         self.idle = config.idle;
         self.idle_at = now.saturating_add(config.idle);
+        self.busy = false;
+        self.keep_at = now.saturating_add(config.idle / 2);
+        self.ping_owed = false;
         self.shake_by = now.saturating_add(config.handshake);
         self.reader = Reader { length: 0, next: 0, open: false, level: 0, number: 0, at: 0, end: 0, eliciting: false, keep: false, fresh: false };
     }
@@ -553,8 +571,11 @@ impl Conn {
                 return;
             }
             let to_first = level == shake::INITIAL && datagram[header.destination..header.destination_end] == shake.original[..shake.original_len.min(MAX_ID)];
+            // One that was sent away writes to the ID that sent it, until
+            // it has this side's own.
+            let to_retry = level == shake::INITIAL && shake.retried && datagram[header.destination..header.destination_end] == self.retry;
             // A client's connection ID stays what it was.
-            if !(to_local || to_first) || datagram[header.source..header.source_end] != self.remote[..self.remote_len] {
+            if !(to_local || to_first || to_retry) || datagram[header.source..header.source_end] != self.remote[..self.remote_len] {
                 return;
             }
         } else if self.state != OPEN || !self.read.set || !to_local {
@@ -650,6 +671,7 @@ impl Conn {
             self.probes[shake::INITIAL] = 0;
         }
         self.idle_at = now.saturating_add(self.idle);
+        self.keep_at = now.saturating_add(self.idle / 2);
         self.reader.open = true;
         self.reader.level = level;
         self.reader.number = number;
@@ -942,7 +964,7 @@ impl Conn {
             original: &original[..shake.original_len.min(MAX_ID)],
             source: &self.local,
             retried: shake.retried,
-            retry: &self.local,
+            retry: &self.retry,
             idle: self.config.idle,
             payload: LARGEST as u64,
             max_data: self.config.window,
@@ -1151,7 +1173,7 @@ impl Conn {
             due = true;
         }
         let retire = self.retire_owed && !self.retire_flying;
-        let owed = self.done_owed || self.data_owed || self.streams_owed || retire || self.answer_owed;
+        let owed = self.done_owed || self.data_owed || self.streams_owed || retire || self.answer_owed || self.ping_owed;
         let probe = self.probes[ONE] > 0;
         let room = self.control.room();
         let crowded = self.sent.crowded();
@@ -1185,6 +1207,12 @@ impl Conn {
                     frame::handshake_done(&mut writer);
                     flags |= recovery::HANDSHAKE_DONE | recovery::ELICITING;
                     self.done_owed = false;
+                }
+                if self.ping_owed {
+                    // If it is lost, the probe that follows asks again.
+                    frame::ping(&mut writer);
+                    flags |= recovery::ELICITING;
+                    self.ping_owed = false;
                 }
                 if self.data_owed {
                     self.flow.limit = self.flow.consumed.saturating_add(self.config.window).max(self.flow.limit);
@@ -1474,6 +1502,9 @@ impl Conn {
             times[2] = self.sent.lost_at;
             times[3] = self.sent.probe_at(self.wait(self.peer_delay));
             times[4] = self.ack_at;
+            if self.busy && self.keep_at != 0 && self.keep_at < due {
+                due = self.keep_at;
+            }
         }
         let mut i = 0;
         while i < 5 {
@@ -1526,6 +1557,10 @@ impl Conn {
         }
         if self.sent.lost_at != 0 && self.sent.lost_at <= now {
             self.sent.detect(now, &self.rtt, &mut self.control);
+        }
+        if self.busy && self.keep_at != 0 && self.keep_at <= now {
+            self.ping_owed = true;
+            self.keep_at = 0;
         }
         let at = self.sent.probe_at(self.wait(self.peer_delay));
         if at != 0 && at <= now {

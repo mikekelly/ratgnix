@@ -1088,7 +1088,7 @@ class Served(Serving, unittest.TestCase):
         self.assertEqual((pipe.events, len(pipe.queue)), (["retry"], 0))
         self.assertLess(pipe.sizes[0], 100)
         first, token = client.original, packet.token
-        client.destination = packet.source
+        client.destination = client.retry_source = packet.source
         client.write[INITIAL], client.read[INITIAL] = initial_keys(client.destination)
 
         def again(token, **options):
@@ -1115,14 +1115,17 @@ class Served(Serving, unittest.TestCase):
         (packet,) = client.receive()
         self.assertEqual(packet.level, RETRY)
         self.assertNotEqual(packet.token, token)
-        client.destination, client.token = packet.source, packet.token
+        client.destination, client.token, client.retry_source = packet.source, packet.token, packet.source
         client.write[INITIAL], client.read[INITIAL] = initial_keys(client.destination)
         client.send(INITIAL, crypto(0, hello))
         client.crypto_sent[INITIAL] = len(hello)
         client.finish(self.public)
         self.assertEqual(client.peer[quiclib.ORIGINAL_DESTINATION], first)
         self.assertEqual(client.peer[quiclib.RETRY_SOURCE], packet.source)
-        self.assertEqual(client.peer[quiclib.INITIAL_SOURCE], packet.source)
+        # The server's own ID is another than the one that sent the
+        # client away, and the client has taken it for the one to write to.
+        self.assertEqual(client.peer[quiclib.INITIAL_SOURCE], client.destination)
+        self.assertNotEqual(client.destination, packet.source)
         client.stream_send(0, b"here now")
         client.until(lambda: client.complete(0))
         self.assertEqual(client.streams[0], b"here now")
@@ -1651,6 +1654,41 @@ class Served(Serving, unittest.TestCase):
         self.assertNotIn("gone", pipe.events)
         pipe.wait(1)
         self.assertIn("gone", pipe.events)
+
+    def test_a_connection_that_is_kept(self):
+        def pings(client):
+            return len([found for found in client.frames if found[1] == "ping"])
+
+        def quiet(pipe, client, milliseconds):
+            """Lets time pass, and no more of it than was said."""
+            pipe.wait(milliseconds)
+            pipe.patience = 0
+            self.drain(client)
+            pipe.patience = 2000
+
+        # With work in hand, a quiet client is asked for a word at half
+        # the idle time, and its answer keeps the connection.
+        pipe, client = self.open("busy")
+        self.drain(client)
+        for round in range(6):
+            before = pings(client)
+            quiet(pipe, client, 14999)
+            self.assertEqual(pings(client), before, round)
+            quiet(pipe, client, 1)
+            self.assertEqual(pings(client), before + 1, round)
+        self.assertEqual(pipe.events[3:], [])
+        # A client that does not answer is asked again as what was lost
+        # is, and is given up when the time is up.
+        client.auto_ack = False
+        quiet(pipe, client, 29999)
+        self.assertEqual(pipe.events[3:], [])
+        quiet(pipe, client, 1)
+        self.assertEqual(pipe.events[3:], ["ended error=0 by_peer=1 application=0", "gone"])
+        # With none in hand it is not asked.
+        pipe, client = self.open()
+        self.drain(client)
+        quiet(pipe, client, 29000)
+        self.assertEqual(pings(client), 0)
 
     # Whatever comes.
 

@@ -595,6 +595,9 @@ struct Server {
     /// A client has to bring a token, which is good for `age`
     /// milliseconds and signed with `secret`.
     retry: bool,
+    /// The connection is to be kept while its client answers, as one
+    /// with requests in hand is.
+    busy: bool,
     age: u64,
     secret: [u8; 32],
     address: Vec<u8>,
@@ -1343,7 +1346,6 @@ impl Server {
                 match (token::read(&self.secret, &self.address, &destination, self.now, self.age, sent), destination.len() == conn::ID) {
                     (Some((first, length)), true) => {
                         original = first[..length].to_vec();
-                        local.copy_from_slice(&destination);
                     }
                     _ => {
                         // RFC 9000 section 8.1.2 has it closed at once:
@@ -1355,6 +1357,11 @@ impl Server {
             }
             self.shake.begin(&original, &destination, self.retry);
             self.conn.accept(self.now, &self.config, &local, &source, self.packets);
+            if self.retry {
+                // The ID that sent the client away is not this one's own.
+                self.conn.retry.copy_from_slice(&destination);
+            }
+            self.conn.busy = self.busy;
             self.original = destination.clone();
             self.active = true;
         } else if destination != self.conn.local && !(header.kind != packet::SHORT && destination == self.original) {
@@ -1426,6 +1433,7 @@ fn serve(args: &[String]) -> ExitCode {
         decoder: h3::control::Decoder::new(),
         kinds: [false; 4],
         retry: args[4] == "retry",
+        busy: args[4] == "busy",
         age: 5000,
         secret: [0u8; 32],
         address: Vec::new(),
