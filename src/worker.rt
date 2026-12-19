@@ -935,7 +935,7 @@ impl Worker {
             };
             self.quic_tick(shared);
             let mut listeners = 0u32;
-            let mut i = 0;
+            let mut i = 0usize;
             while (i as isize) < count {
                 let (mask, token) = match sys::event_at(&events, i) {
                     Some(event) => event,

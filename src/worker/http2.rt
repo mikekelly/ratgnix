@@ -1092,7 +1092,7 @@ impl Worker {
             self.h2_fail(shared, p, frame::ENHANCE_YOUR_CALM);
         }
         let mut wrote_any = false;
-        let mut rounds = 0;
+        let mut rounds = 0u32;
         loop {
             rounds = rounds.saturating_add(1);
             let mut progress = false;
@@ -1237,7 +1237,7 @@ impl Worker {
         }
         let session = self.conns[p].session as usize;
         let mut progress = false;
-        let mut count = 0;
+        let mut count = 0u32;
         loop {
             if p >= self.conns.len() || session >= self.sessions.len() {
                 break;

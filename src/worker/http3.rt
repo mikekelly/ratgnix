@@ -2514,7 +2514,7 @@ impl Worker {
         let fd = self.conns[p].fd;
         let mut out = std::mem::take(&mut self.quic.out);
         let mut wanted = self.quic_wants(l);
-        let mut rounds = 0;
+        let mut rounds = 0usize;
         loop {
             if rounds == WRITES {
                 // Let other connections have their turn.
