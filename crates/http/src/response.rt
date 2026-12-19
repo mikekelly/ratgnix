@@ -53,7 +53,9 @@ pub fn parse(head: &[u8], out: &mut Response) -> bool {
     if !chars::is(head[9], DIGIT) || !chars::is(head[10], DIGIT) || !chars::is(head[11], DIGIT) {
         return false;
     }
-    let status = (head[9] - b'0') as u16 * 100 + (head[10] - b'0') as u16 * 10 + (head[11] - b'0') as u16;
+    let status = chars::digit_value(head[9]) as u16 * 100
+        + chars::digit_value(head[10]) as u16 * 10
+        + chars::digit_value(head[11]) as u16;
     if status < 100 || status > 599 {
         return false;
     }

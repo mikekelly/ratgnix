@@ -24,11 +24,22 @@ impl Span {
         Span { start: start as u16, end: end as u16 }
     }
 
+    /// The bytes of `head` that the span covers. The fields are public, so a
+    /// span may not lie within `head`: it then covers nothing.
     pub fn of<'a>(&self, head: &'a [u8]) -> &'a [u8] {
-        &head[self.start as usize..self.end as usize]
+        let start = self.start as usize;
+        let end = self.end as usize;
+        if start > end || end > head.len() {
+            return &head[..0];
+        }
+        &head[start..end]
     }
 
     pub fn len(&self) -> usize {
+        // A span that ends before it starts is empty.
+        if self.end < self.start {
+            return 0;
+        }
         (self.end - self.start) as usize
     }
 }
@@ -121,7 +132,9 @@ pub fn bare_lf(buffer: &[u8], from: usize) -> bool {
 /// Parses the field line at `at`: a token, a colon, optional whitespace, a
 /// value and CRLF. Returns the index after the CRLF. Anything else is refused,
 /// including a space before the colon and a folded line.
-pub fn field_line(head: &[u8], at: usize, field: &mut Field) -> Option<usize> {
+pub fn field_line(head: &[u8], at: usize, field: &mut Field) -> Option<usize>
+    ensures { (next : ℕ) → result ≡ Some next → next ≤ length head.now }
+{
     let length = head.len();
     let mut i = at;
     while i < length && chars::is(head[i], TOKEN) {
@@ -163,7 +176,8 @@ pub fn length_value(value: &[u8]) -> Option<u64> {
         if !chars::is(value[i], DIGIT) {
             return None;
         }
-        total = total * 10 + (value[i] - b'0') as u64;
+        // Nineteen digits always fit in a u64, so neither step gives up.
+        total = total.checked_mul(10)?.checked_add(chars::digit_value(value[i]) as u64)?;
         i += 1;
     }
     Some(total)
@@ -183,7 +197,8 @@ impl Hops {
     /// Reads one `Connection` value: a comma-separated list of tokens.
     /// Returns false for a member that isn't a token, or for too many names.
     pub fn read(&mut self, head: &[u8], value: Span) -> bool {
-        let end = value.end as usize;
+        // A value that runs past the head is read only as far as the head goes.
+        let end = if (value.end as usize) < head.len() { value.end as usize } else { head.len() };
         let mut i = value.start as usize;
         while i < end {
             while i < end && (head[i] == b' ' || head[i] == b'\t' || head[i] == b',') {
@@ -203,7 +218,8 @@ impl Hops {
             if chars::same(member, b"close") {
                 self.close = true;
             } else if !chars::same(member, b"keep-alive") {
-                if self.count == MAX_NAMED {
+                // `count` is public, so it may already be past the end.
+                if self.count >= MAX_NAMED {
                     return false;
                 }
                 self.named[self.count] = Span::new(start, i);
@@ -225,11 +241,12 @@ impl Hops {
             return;
         }
         let mut i = 0;
-        while i < count {
+        // Both counts are the caller's, so neither is trusted as an index.
+        while i < count && i < fields.len() {
             if fields[i].kind == PLAIN || fields[i].kind == FORWARDED_FOR {
                 let name = fields[i].name.of(head);
                 let mut j = 0;
-                while j < self.count {
+                while j < self.count && j < MAX_NAMED {
                     if same_name(name, self.named[j].of(head)) {
                         fields[i].kind = DROPPED;
                         break;

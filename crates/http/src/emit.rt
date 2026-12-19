@@ -2,7 +2,7 @@
 //! validated parts. No byte of a peer's framing is copied through.
 #![dialect(Rust)]
 
-use crate::head::{self, DROPPED, FORWARDED_FOR, PLAIN};
+use crate::head::{self, DROPPED, FORWARDED_FOR, MAX_FIELDS, PLAIN};
 use crate::request::Request;
 use crate::response::{Response, BY_CHUNKS, BY_LENGTH};
 
@@ -21,7 +21,8 @@ impl<'a> Writer<'a> {
 
     pub fn put(&mut self, bytes: &[u8]) {
         let count = bytes.len();
-        if self.full || count > self.buffer.len() - self.length {
+        // `length` is public, so it may lie past the end. Then nothing fits.
+        if self.full || self.length > self.buffer.len() || count > self.buffer.len() - self.length {
             self.full = true;
             return;
         }
@@ -30,7 +31,7 @@ impl<'a> Writer<'a> {
     }
 
     pub fn byte(&mut self, byte: u8) {
-        if self.full || self.length == self.buffer.len() {
+        if self.full || self.length >= self.buffer.len() {
             self.full = true;
             return;
         }
@@ -46,7 +47,8 @@ impl<'a> Writer<'a> {
             at -= 1;
             digits[at] = b'0' + (rest % 10) as u8;
             rest /= 10;
-            if rest == 0 {
+            // A u64 has at most 20 digits, so `rest` is 0 by the time `at` is.
+            if rest == 0 || at == 0 {
                 break;
             }
         }
@@ -62,7 +64,8 @@ impl<'a> Writer<'a> {
             let digit = (rest & 15) as u8;
             digits[at] = if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) };
             rest >>= 4;
-            if rest == 0 {
+            // A u64 has at most 16 hex digits, so `rest` is 0 by the time `at` is.
+            if rest == 0 || at == 0 {
                 break;
             }
         }
@@ -140,7 +143,8 @@ fn value_of(writer: &mut Writer, head: &[u8], request: &Request, set: &Set, valu
         V_SCHEME => writer.put(values.scheme),
         V_ADD_FORWARDED_FOR => {
             let mut i = 0;
-            while i < request.count {
+            // `count` is public, so it is held to the array's length.
+            while i < request.count && i < MAX_FIELDS {
                 if request.fields[i].kind == FORWARDED_FOR {
                     writer.put(request.fields[i].value.of(head));
                     writer.put(b", ");
@@ -208,7 +212,8 @@ pub fn request(
         writer.field(b"Host", values.proxy_host);
     }
     i = 0;
-    while i < request.count {
+    // `count` is public, so it is held to the array's length.
+    while i < request.count && i < MAX_FIELDS {
         let field = &request.fields[i];
         let kind = field.kind;
         if (kind == PLAIN || kind == FORWARDED_FOR) && !overridden(field.name.of(head), sets) {
@@ -261,7 +266,8 @@ pub fn response(
     writer.put(response.reason.of(head));
     writer.put(b"\r\n");
     let mut i = 0;
-    while i < response.count {
+    // `count` is public, so it is held to the array's length.
+    while i < response.count && i < MAX_FIELDS {
         let field = &response.fields[i];
         if field.kind != DROPPED {
             writer.field(field.name.of(head), field.value.of(head));
@@ -370,7 +376,9 @@ const DAYS: [&[u8]; 7] = [b"Thu", b"Fri", b"Sat", b"Sun", b"Mon", b"Tue", b"Wed"
 const MONTHS: [&[u8]; 12] =
     [b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec"];
 
-fn two(out: &mut [u8; 29], at: usize, value: u64) {
+fn two(out: &mut [u8; 29], at: usize, value: u64)
+    requires { at + 1 < 29 }
+{
     out[at] = b'0' + (value / 10 % 10) as u8;
     out[at + 1] = b'0' + (value % 10) as u8;
 }
