@@ -47,11 +47,47 @@ pub struct Location {
     line: usize,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 pub enum Transport {
     Plain,
     Tls,
     Quic,
+}
+
+impl Transport {
+    #[never_panics]
+    pub fn same(self, other: Transport) -> bool {
+        match (self, other) {
+            (Transport::Plain, Transport::Plain)
+            | (Transport::Tls, Transport::Tls)
+            | (Transport::Quic, Transport::Quic) => true,
+            _ => false,
+        }
+    }
+
+    #[never_panics]
+    pub fn is_plain(self) -> bool {
+        match self {
+            Transport::Plain => true,
+            _ => false,
+        }
+    }
+
+    #[never_panics]
+    pub fn is_tls(self) -> bool {
+        match self {
+            Transport::Tls => true,
+            _ => false,
+        }
+    }
+
+    #[never_panics]
+    pub fn is_quic(self) -> bool {
+        match self {
+            Transport::Quic => true,
+            _ => false,
+        }
+    }
 }
 
 pub struct Listen {
@@ -794,8 +830,8 @@ fn server(parser: &mut Parser, line: usize) -> Result<Server, String> {
                 let mut reuseport = false;
                 for option in &arguments[1..] {
                     match option.0.as_slice() {
-                        b"ssl" if transport == Transport::Plain => transport = Transport::Tls,
-                        b"quic" if transport == Transport::Plain => transport = Transport::Quic,
+                        b"ssl" if transport.is_plain() => transport = Transport::Tls,
+                        b"quic" if transport.is_plain() => transport = Transport::Quic,
                         b"default_server" if !default_server => default_server = true,
                         b"reuseport" if !reuseport => reuseport = true,
                         _ => return fail(at, "unsupported listen option"),
@@ -886,7 +922,15 @@ fn server(parser: &mut Parser, line: usize) -> Result<Server, String> {
         return fail(line, "a server needs a listen directive");
     }
     check_fields(&added, line)?;
-    let secure = listens.iter().any(|l| l.transport != Transport::Plain);
+    let mut secure = false;
+    let mut li = 0usize;
+    while li < listens.len() {
+        if !listens[li].transport.is_plain() {
+            secure = true;
+            break;
+        }
+        li = li.saturating_add(1);
+    }
     if secure && (certificate.is_none() || certificate_key.is_none()) {
         return fail(line, "ssl and quic listeners need ssl_certificate and ssl_certificate_key");
     }
@@ -1111,7 +1155,15 @@ pub fn parse(source: &[u8]) -> Result<Config, String> {
     let mut listeners: Vec<Listener> = Vec::new();
     for (index, server) in servers.iter().enumerate() {
         for listen in &server.listens {
-            let found = listeners.iter().position(|l| l.transport == listen.transport && l.address.same(&listen.address));
+            let mut found: Option<usize> = None;
+            let mut li = 0usize;
+            while li < listeners.len() {
+                if listeners[li].transport.same(listen.transport) && listeners[li].address.same(&listen.address) {
+                    found = Some(li);
+                    break;
+                }
+                li = li.saturating_add(1);
+            }
             let slot = match found {
                 Some(slot) => slot,
                 None => {
@@ -1131,11 +1183,21 @@ pub fn parse(source: &[u8]) -> Result<Config, String> {
             if listen.default_server {
                 let first = listeners[slot].servers.first().copied();
                 if let Some(first) = first {
-                    let taken = first < servers.len()
-                        && servers[first]
-                            .listens
-                            .iter()
-                            .any(|l| l.default_server && l.transport == listen.transport && l.address.same(&listen.address));
+                    let mut taken = false;
+                    if first < servers.len() {
+                        let first_listens = &servers[first].listens;
+                        let mut fi = 0usize;
+                        while fi < first_listens.len() {
+                            if first_listens[fi].default_server
+                                && first_listens[fi].transport.same(listen.transport)
+                                && first_listens[fi].address.same(&listen.address)
+                            {
+                                taken = true;
+                                break;
+                            }
+                            fi = fi.saturating_add(1);
+                        }
+                    }
                     if taken {
                         return fail(listen.line, "duplicate default_server");
                     }

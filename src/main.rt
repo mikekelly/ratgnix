@@ -207,7 +207,7 @@ fn serve(parsed: config::Config, workers: usize, curve: Option<Table>, identitie
         for listener in &parsed.listeners {
             // QUIC's listeners are sockets for datagrams. Each worker has
             // its own, and the kernel gives all of one client's to one.
-            let made = if listener.transport == config::Transport::Quic {
+            let made = if listener.transport.is_quic() {
                 sys::datagrams(&listener.address)
             } else {
                 sys::listen(&listener.address, 4096)
