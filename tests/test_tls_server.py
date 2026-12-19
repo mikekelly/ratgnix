@@ -706,8 +706,12 @@ def random_hello(rng):
     found = extensions(name=name, versions=rng.sample([0x0304, 0x0303, 0x7a7a], rng.randrange(1, 4)) + [0x0304],
                        groups=rng.sample([0x17, 0x18, 0x11ec, 0x2a2a], rng.randrange(0, 4)) + [0x1d],
                        schemes=rng.sample([0x0804, 0x0401, 0x0503, 0x0807], rng.randrange(0, 4)) + [0x0403],
-                       shares=shares, alpn=protocols, early=early, first=noise[:len(noise) // 2], last=noise[len(noise) // 2:])
+                       shares=shares, alpn=protocols, early=False, first=noise[:len(noise) // 2], last=noise[len(noise) // 2:])
+    if early:
+        found.append((42, b""))
     rng.shuffle(found)
+    if early:
+        found.append((41, b""))
     message = tlslib.client_hello(found, random=rng.randbytes(32), session=session,
                                   suites=rng.sample([0x1301, 0x1302, 0xc02b, 0x5a5a], rng.randrange(0, 4)) + [0x1303])
     expected = ("name=%s alpn=%s h2=%s http1=%s h3=%s early=%s quic=%s session=%s" % (

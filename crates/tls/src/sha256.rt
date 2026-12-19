@@ -111,7 +111,7 @@ impl Sha256 {
             compress(&mut self.state, &data[at..at + BLOCK]);
             at += BLOCK;
         }
-        let left = data.len() - at;
+        let left = data.len().saturating_sub(at);
         if left > 0 {
             self.block[..left].copy_from_slice(&data[at..]);
             self.held = left;

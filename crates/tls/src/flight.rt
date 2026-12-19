@@ -133,8 +133,21 @@ impl Flight {
             return (record::UNSUPPORTED_EXTENSION, 0);
         }
         if second {
-            // The second hello has to bring the share that was asked for.
-            if !found.has_share {
+            // Only one retry is sent, and the second hello has to bring the
+            // share that was asked for without early_data (RFC 8446 sections
+            // 4.1.2 and 4.2.10) or changing transport/ALPN/session length.
+            let prev_session = self.hello.session_end.saturating_sub(self.hello.session);
+            let next_session = found.session_end.saturating_sub(found.session);
+            if !self.retried
+                || !found.has_share
+                || found.early
+                || found.quic != self.hello.quic
+                || found.alpn != self.hello.alpn
+                || found.h2 != self.hello.h2
+                || found.http1 != self.hello.http1
+                || found.h3 != self.hello.h3
+                || next_session != prev_session
+            {
                 return (record::ILLEGAL_PARAMETER, 0);
             }
             self.transcript.update(scratch);
@@ -155,6 +168,7 @@ impl Flight {
             }
             self.transcript.update(&message[..end]);
             self.early = found.early;
+            self.hello = found;
             self.retried = true;
             return (0, end);
         } else {

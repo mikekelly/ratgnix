@@ -389,7 +389,10 @@ def extensions(name=b"example.test", versions=(0x0304,), groups=(0x1d,), shares=
         found.append((16, u16(b"".join(u8(protocol) for protocol in alpn))))
     if early:
         found.append((42, b""))
-    return found + list(last)
+    found.extend(last)
+    if early:
+        found.append((41, b""))
+    return found
 
 
 def client_hello(found, random=bytes(32), session=b"", suites=(0x1303,), compression=b"\x00", version=0x0303, kind=1):

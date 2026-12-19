@@ -164,7 +164,7 @@ pub struct Send {
 
 fn remove(runs: &mut [(u64, u64); RUNS], count: &mut usize, at: usize) {
     let mut i = at;
-    while i + 1 < *count && i + 1 < RUNS {
+    while i < RUNS - 1 && i + 1 < *count {
         runs[i] = runs[i + 1];
         i += 1;
     }
@@ -208,7 +208,7 @@ fn add(runs: &mut [(u64, u64); RUNS], count: &mut usize, low: u64, high: u64) ->
         let mut best = 0;
         let mut least = u64::MAX;
         let mut j = 0;
-        while j + 1 < RUNS {
+        while j < RUNS - 1 {
             let between = runs[j + 1].0.saturating_sub(runs[j].1);
             if between < least {
                 least = between;
@@ -216,7 +216,7 @@ fn add(runs: &mut [(u64, u64); RUNS], count: &mut usize, low: u64, high: u64) ->
             }
             j += 1;
         }
-        if best + 1 < RUNS {
+        if best < RUNS - 1 {
             runs[best].1 = runs[best + 1].1;
             remove(runs, count, best + 1);
             joined = true;

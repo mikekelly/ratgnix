@@ -303,6 +303,8 @@ struct Conn {
     /// The TLS state of a client that came by a TLS listener. While
     /// `handshaking`, the input's memory holds handshake messages. While
     /// `sealed`, output that left `output` is not all written yet.
+    /// Locally refused streams do not earn reset budget.
+    refused: bool,
     secure: u32,
     handshaking: bool,
     sealed: bool,
@@ -380,6 +382,7 @@ impl Conn {
             has_declared: false,
             declared: 0,
             received: 0,
+            refused: false,
             secure: NONE,
             handshaking: false,
             sealed: false,
@@ -1389,6 +1392,7 @@ impl Worker {
     /// Answers with a response of the proxy's own and then closes. Used when
     /// the request can't be trusted to have ended where it seems to.
     fn refuse(&mut self, shared: &Shared, c: usize, status: u16) {
+        self.conns[c].refused = true;
         self.local(shared, c, status, usize::MAX, true);
     }
 

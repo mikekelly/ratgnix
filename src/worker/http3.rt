@@ -529,6 +529,20 @@ pub fn frame_close(out: &mut Buf, start: usize) {
     h3::frame::close(&mut writer, start + h3::frame::OPENING);
 }
 
+/// Encodes an HTTP/3 GOAWAY frame into `frame` and returns its length (or 0 on overflow).
+fn goaway_frame(beyond: u64, frame: &mut [u8; 12]) -> usize {
+    let mut number = [0u8; 8];
+    let digits = {
+        let mut writer = Writer::new(&mut number, 0);
+        h3::frame::put_number(&mut writer, beyond);
+        writer.length
+    };
+    let mut writer = Writer::new(frame, 0);
+    h3::frame::put_header(&mut writer, h3::frame::GOAWAY, digits as u64);
+    writer.put(&number[..digits]);
+    if writer.full { 0 } else { writer.length }
+}
+
 /// Writes a backend's response head as a stream's first frame, and the
 /// start of the frame its body is in if the body's length is known.
 /// Returns false if they don't fit.
@@ -1083,6 +1097,17 @@ impl Worker {
             link.words_open = true;
             link.told = Send::new(link.conn.peer_one_way);
             link.conn.one_ways = 1;
+            if link.closing {
+                let mut frame = [0u8; 12];
+                let size = goaway_frame(link.beyond, &mut frame);
+                if size != 0 && link.words_len + size <= WORDS {
+                    let at = link.words_len;
+                    link.words[at..at + size].copy_from_slice(&frame[..size]);
+                    link.words_len = at + size;
+                } else if !link.conn.over() {
+                    link.conn.fail(h3::frame::NO_ERROR, true);
+                }
+            }
         }
     }
 
@@ -2298,22 +2323,13 @@ impl Worker {
         link.closing = true;
         if link.words_open {
             let mut frame = [0u8; 12];
-            let size = {
-                let mut number = [0u8; 8];
-                let digits = {
-                    let mut writer = Writer::new(&mut number, 0);
-                    h3::frame::put_number(&mut writer, link.beyond);
-                    writer.length
-                };
-                let mut writer = Writer::new(&mut frame, 0);
-                h3::frame::put_header(&mut writer, h3::frame::GOAWAY, digits as u64);
-                writer.put(&number[..digits]);
-                if writer.full { 0 } else { writer.length }
-            };
+            let size = goaway_frame(link.beyond, &mut frame);
             if size != 0 && link.words_len + size <= WORDS {
                 let at = link.words_len;
                 link.words[at..at + size].copy_from_slice(&frame[..size]);
                 link.words_len = at + size;
+            } else if !link.conn.over() {
+                link.conn.fail(h3::frame::NO_ERROR, true);
             }
         }
         self.enqueue(p);

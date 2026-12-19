@@ -117,7 +117,7 @@ pub struct Session {
     partial: bool,
     /// The stream whose buffer must drain before the next frame is read.
     blocked: u32,
-    received: u64,
+    noise: u64,
     useful: u64,
     send_deadline: u64,
     head_deadline: u64,
@@ -160,7 +160,7 @@ impl Session {
             abusive: false,
             partial: false,
             blocked: NONE,
-            received: 0,
+            noise: 0,
             useful: 0,
             send_deadline: NEVER,
             head_deadline: NEVER,
@@ -198,7 +198,7 @@ impl Session {
         self.abusive = false;
         self.partial = false;
         self.blocked = NONE;
-        self.received = 0;
+        self.noise = 0;
         self.useful = 0;
         self.send_deadline = NEVER;
         self.head_deadline = NEVER;
@@ -619,7 +619,7 @@ impl Worker {
         }
         let state = &mut self.sessions[session];
         state.streams = state.streams.saturating_sub(1);
-        if complete {
+        if complete && !conn.refused {
             state.completed = state.completed.saturating_add(1);
         }
         if state.blocked == s as u32 {
@@ -747,6 +747,7 @@ impl Worker {
             conn.send_window -= size as i64;
             state.send_window -= size as i64;
             state.useful = state.useful.saturating_add(size as u64);
+            state.noise = state.noise.saturating_sub((size as u64).saturating_mul(8));
             moved += size;
             progress = true;
             if last {
@@ -1071,6 +1072,7 @@ impl Worker {
             }
             self.sessions[session].partial = false;
             let at = start + frame::HEADER;
+            let before_useful = self.sessions[session].useful;
             let step = match header.kind {
                 frame::DATA => self.h2_data(shared, p, &header, at),
                 frame::HEADERS => self.h2_headers(shared, p, &header, at),
@@ -1101,8 +1103,9 @@ impl Worker {
             progress = true;
             count += 1;
             let state = &mut self.sessions[session];
-            state.received = state.received.saturating_add(size as u64);
-            if state.received / 8 > state.useful.saturating_add(NOISE) {
+            let gained = state.useful.saturating_sub(before_useful);
+            state.noise = state.noise.saturating_add(size as u64).saturating_sub(gained.saturating_mul(8));
+            if state.noise > NOISE * 8 {
                 // Frame after frame that carries nothing.
                 self.h2_fail(shared, p, frame::ENHANCE_YOUR_CALM);
                 return true;
@@ -1472,7 +1475,7 @@ impl Worker {
                     self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
                     return STOP;
                 }
-                NEXT
+                self.h2_misuse(shared, p)
             }
         }
     }

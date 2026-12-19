@@ -69,7 +69,7 @@ pub fn base64(text: &[u8], out: &mut Vec<u8>) -> bool {
                 return false;
             }
             out.push((bits >> held) as u8);
-            bits &= (1 << held) - 1;
+            bits &= (1u32 << held).saturating_sub(1);
         }
     }
     padding <= 2 && count.checked_add(padding).map_or(false, |total| total % 4 == 0) && bits == 0 && count % 4 != 1
@@ -175,17 +175,26 @@ fn sec1(der: &[u8], at: usize, end: usize, curve_known: bool) -> Result<[u8; 32]
         return Err(NOT_P256);
     }
     let mut known = curve_known;
-    if number_end < stop {
-        let (tag, parameters, parameters_end) = element(der, number_end, stop).ok_or(NOT_A_KEY)?;
-        if parameters > parameters_end || parameters_end > der.len() {
-            return Err(NOT_A_KEY);
-        }
+    let mut at = number_end;
+    if at < stop {
+        let (tag, parameters, parameters_end) = element(der, at, stop).ok_or(NOT_A_KEY)?;
         if tag == 0xa0 {
-            if &der[parameters..parameters_end] != CURVE {
+            if parameters > parameters_end || parameters_end > der.len() || &der[parameters..parameters_end] != CURVE {
                 return Err(NOT_P256);
             }
             known = true;
+            at = parameters_end;
         }
+    }
+    if at < stop {
+        let (tag, _, public_end) = element(der, at, stop).ok_or(NOT_A_KEY)?;
+        if tag != 0xa1 {
+            return Err(NOT_A_KEY);
+        }
+        at = public_end;
+    }
+    if at != stop {
+        return Err(NOT_A_KEY);
     }
     if !known {
         return Err(NOT_P256);
@@ -217,6 +226,22 @@ fn pkcs8(der: &[u8]) -> Result<[u8; 32], &'static str> {
     }
     let (tag, inner, inner_end) = element(der, algorithm_end, stop).ok_or(NOT_A_KEY)?;
     if tag != 0x04 {
+        return Err(NOT_A_KEY);
+    }
+    let mut at = inner_end;
+    if at < stop {
+        let (tag, _, attr_end) = element(der, at, stop).ok_or(NOT_A_KEY)?;
+        if tag == 0xa0 {
+            at = attr_end;
+        }
+    }
+    if at < stop {
+        let (tag, _, pub_end) = element(der, at, stop).ok_or(NOT_A_KEY)?;
+        if tag == 0xa1 {
+            at = pub_end;
+        }
+    }
+    if at != stop {
         return Err(NOT_A_KEY);
     }
     sec1(der, inner, inner_end, true)
@@ -283,6 +308,14 @@ pub fn chain(text: &[u8]) -> Result<(Vec<u8>, usize, usize), &'static str> {
                 if find(text, from, b"-----BEGIN ").is_some() {
                     return Err(NOT_A_CERTIFICATE);
                 }
+                let mut i = from;
+                while i < text.len() {
+                    let b = text[i];
+                    if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' {
+                        return Err(NOT_A_CERTIFICATE);
+                    }
+                    i += 1;
+                }
                 break;
             }
         };
@@ -330,14 +363,68 @@ pub fn chain(text: &[u8]) -> Result<(Vec<u8>, usize, usize), &'static str> {
     Ok((message, first_start, first_end))
 }
 
+/// Extracts the uncompressed P-256 subjectPublicKey from an X.509 DER
+/// certificate (RFC 5280 section 4.1).
+fn spki_key(cert: &[u8]) -> Option<&[u8]> {
+    let (tag, cert_start, cert_end) = element(cert, 0, cert.len())?;
+    if tag != 0x30 || cert_end != cert.len() {
+        return None;
+    }
+    let (tag, tbs_start, tbs_end) = element(cert, cert_start, cert_end)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut at = tbs_start;
+    let (first_tag, _, first_end) = element(cert, at, tbs_end)?;
+    if first_tag == 0xa0 {
+        at = first_end;
+    }
+    // serialNumber, signature, issuer, validity, subject.
+    let expected: [u8; 5] = [0x02, 0x30, 0x30, 0x30, 0x30];
+    let mut i = 0;
+    while i < expected.len() {
+        let (tag, _, next) = element(cert, at, tbs_end)?;
+        if tag != expected[i] {
+            return None;
+        }
+        at = next;
+        i += 1;
+    }
+    let (tag, spki_start, spki_end) = element(cert, at, tbs_end)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (tag, alg_start, alg_end) = element(cert, spki_start, spki_end)?;
+    if tag != 0x30 || alg_start > alg_end || alg_end > cert.len() {
+        return None;
+    }
+    if alg_end - alg_start != EC_KEY.len() + CURVE.len()
+        || &cert[alg_start..alg_start + EC_KEY.len()] != EC_KEY
+        || &cert[alg_start + EC_KEY.len()..alg_end] != CURVE
+    {
+        return None;
+    }
+    let (tag, bits_start, bits_end) = element(cert, alg_end, spki_end)?;
+    if tag != 0x03 || bits_end != spki_end || bits_start > bits_end || bits_end > cert.len() || bits_end - bits_start != 66 {
+        return None;
+    }
+    if cert[bits_start] != 0 {
+        return None;
+    }
+    Some(&cert[bits_start + 1..bits_end])
+}
+
 /// A chain and its key, checked to belong together: the first certificate
 /// must hold the key's public point.
 pub fn load(table: &Table, certificates: &[u8], key: &[u8]) -> Result<Identity, &'static str> {
     let number = private(key)?;
     let key = Key::new(table, &number).ok_or(NOT_A_KEY)?;
     let (chain, start, end) = chain(certificates)?;
-    if start > end || end > chain.len() || find(&chain[start..end], 0, &key.public).is_none() {
+    if start > end || end > chain.len() {
         return Err("ssl_certificate_key is not the key of the first certificate in ssl_certificate");
     }
-    Ok(Identity { key, chain })
+    match spki_key(&chain[start..end]) {
+        Some(public) if public == key.public => Ok(Identity { key, chain }),
+        _ => Err("ssl_certificate_key is not the key of the first certificate in ssl_certificate"),
+    }
 }

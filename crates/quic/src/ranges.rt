@@ -82,7 +82,7 @@ impl Received {
         if joins_above && joins_below {
             self.low[i - 1] = self.low[i];
             let mut j = i;
-            while j + 1 < self.count && j + 1 < RANGES {
+            while j < RANGES - 1 && j + 1 < self.count {
                 self.low[j] = self.low[j + 1];
                 self.high[j] = self.high[j + 1];
                 j += 1;

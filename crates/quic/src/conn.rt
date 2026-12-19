@@ -617,7 +617,7 @@ impl Conn {
         }
         let first = datagram[header.start];
         let body = header.number + size;
-        if body < header.start || header.end - body < TAG {
+        if body < header.start || header.end < body || header.end - body < TAG {
             return;
         }
         let mut changed = false;
@@ -1094,12 +1094,15 @@ impl Conn {
     /// that there has to be one, to pad the datagram. Returns where it
     /// ends, or `start` if there is none.
     fn early(&mut self, shake: &mut Handshake, now: u64, out: &mut [u8], start: usize, cap: usize, level: usize, must: bool, padded: &mut bool) -> usize {
-        let total = shake.outgoing(level).len() as u64;
-        let waiting = !shake.sent[level].full() && shake.crypto[level].next(total, false, usize::MAX, u64::MAX).is_some();
-        let probe = self.probes[level] > 0;
-        if level >= 2 || shake.sent[level].full() || !(must || shake.owed[level] || waiting || probe)
+        if level >= 2 || shake.sent[level].full()
             || cap > out.len() || start > cap || cap - start < 96 || self.remote_len > self.remote.len()
         {
+            return start;
+        }
+        let total = shake.outgoing(level).len() as u64;
+        let waiting = shake.crypto[level].next(total, false, usize::MAX, u64::MAX).is_some();
+        let probe = self.probes[level] > 0;
+        if !(must || shake.owed[level] || waiting || probe) {
             return start;
         }
         let number = shake.sent[level].next;

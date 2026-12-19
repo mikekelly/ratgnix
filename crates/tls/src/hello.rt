@@ -96,7 +96,7 @@ fn listed(data: &[u8], at: usize, end: usize, wanted: usize) -> Option<bool> {
     }
     let mut found = false;
     let mut i = at;
-    while i + 1 < end {
+    while i < end && end - i >= 2 {
         if (data[i] as usize) << 8 | data[i + 1] as usize == wanted {
             found = true;
         }
@@ -392,12 +392,20 @@ pub fn parse(message: &[u8], hello: &mut Hello) -> u8 {
             }
         }
         // pre_shared_key must come last (RFC 8446 section 4.2.11).
+        let mut has_psk = false;
         let mut i = 0;
         while i < count && i < EXTENSIONS {
-            if seen[i] == 41 && last != 41 {
-                return ILLEGAL_PARAMETER;
+            if seen[i] == 41 {
+                if last != 41 {
+                    return ILLEGAL_PARAMETER;
+                }
+                has_psk = true;
             }
             i += 1;
+        }
+        // early_data requires pre_shared_key (RFC 8446 section 4.2.10).
+        if hello.early && !has_psk {
+            return ILLEGAL_PARAMETER;
         }
     }
     if !found.version {

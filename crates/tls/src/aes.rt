@@ -162,14 +162,14 @@ fn swap(a: u64, b: u64, low: u64, shift: u32) -> (u64, u64) {
 /// twice, it undoes itself.
 fn turn(q: &mut Planes) {
     let mut i = 0;
-    while i + 1 < 8 {
+    while i < 7 {
         let (a, b) = swap(q[i], q[i + 1], 0x5555555555555555, 1);
         q[i] = a;
         q[i + 1] = b;
         i += 2;
     }
     i = 0;
-    while i + 2 < 8 {
+    while i < 6 {
         let (a, b) = swap(q[i], q[i + 2], 0x3333333333333333, 2);
         q[i] = a;
         q[i + 2] = b;
@@ -177,7 +177,7 @@ fn turn(q: &mut Planes) {
         i += if i & 1 == 0 { 1 } else { 3 };
     }
     i = 0;
-    while i + 4 < 8 {
+    while i < 4 {
         let (a, b) = swap(q[i], q[i + 4], 0x0f0f0f0f0f0f0f0f, 4);
         q[i] = a;
         q[i + 4] = b;

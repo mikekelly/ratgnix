@@ -283,7 +283,7 @@ impl Sent {
                 break;
             }
             let size = self.packets.len();
-            self.head = if self.head + 1 >= size { 0 } else { self.head + 1 };
+            self.head = if size == 0 || self.head >= size - 1 { 0 } else { self.head + 1 };
             self.count -= 1;
             self.first = self.first.saturating_add(1);
             if self.report_at > 0 {
