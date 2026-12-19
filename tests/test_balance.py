@@ -15,8 +15,21 @@ class DropFirstReply(Origin):
         return super()._respond(conn, method, action, args, data)
 
 
+class DropReusedReply(Origin):
+    """Read a second request before closing. The proxy cannot detect this
+    with a liveness check at checkout."""
+
+    def _respond(self, conn, method, action, args, data):
+        if data["served"] >= 2:
+            if action == "hints":
+                conn.sendall(b"HTTP/1.1 103 Early Hints\r\n\r\n")
+            return False
+        return super()._respond(conn, method, action, args, data)
+
+
 class Balancing(unittest.TestCase):
-    def start(self, backends, *, workers=1, retry=False, least=False, first=Origin):
+    def start(self, backends, *, workers=1, retry=False, least=False, first=Origin,
+              keepalive=0, tries=0):
         directives = []
         self.origins = []
         for index, (name, options) in enumerate(backends):
@@ -30,14 +43,14 @@ class Balancing(unittest.TestCase):
             worker_shutdown_timeout 1s;
             events { worker_connections 32; }
             http {
-                upstream pool { %s %s }
+                upstream pool { %s %s keepalive %d; }
                 server {
                     listen 127.0.0.1:%d;
-                    location / { proxy_pass http://pool; %s }
+                    location / { proxy_pass http://pool; %s proxy_next_upstream_tries %d; }
                 }
             }
-        """ % (workers, "least_conn;" if least else "", " ".join(directives), self.port,
-               "" if retry else "proxy_next_upstream off;")
+        """ % (workers, "least_conn;" if least else "", " ".join(directives), keepalive,
+               self.port, "" if retry else "proxy_next_upstream off;", tries)
         proxy = Proxy(config, self.port)
         self.addCleanup(self.stop, proxy)
 
@@ -63,6 +76,36 @@ class Balancing(unittest.TestCase):
         self.assertEqual(self.origin(), "b")
         for _ in range(3):
             self.assertEqual(sorted(self.origin() for _ in range(3)), list("abc"))
+
+    def reused_failure(self, **options):
+        self.start([("a", "max_fails=1"), ("b", "backup")], first=DropReusedReply,
+                   keepalive=2, **options)
+        self.assertEqual(self.origin(), "a")
+        self.assertEqual(self.ask().status, 502)
+        self.assertEqual([(o.connections, o.requests) for o in self.origins], [(1, 2), (0, 0)])
+        # A stale connection does not mark the primary down.
+        self.assertEqual(self.origin(), "a")
+
+    def test_reused_failure_honors_off(self):
+        self.reused_failure(retry=False)
+
+    def test_reused_failure_counts_against_attempt_limit(self):
+        self.reused_failure(retry=True, tries=1)
+
+    def test_reused_failure_uses_next_peer(self):
+        self.start([("a", "max_fails=1"), ("b", "backup")], first=DropReusedReply,
+                   keepalive=2, retry=True, tries=2)
+        self.assertEqual(self.origin(), "a")
+        self.assertEqual(self.origin(), "b")
+        self.assertEqual([o.requests for o in self.origins], [2, 1])
+        self.assertEqual(self.origin(), "a")
+
+    def test_interim_response_excludes_a_stale_connection(self):
+        self.start([("a", "max_fails=1"), ("b", "backup")], first=DropReusedReply,
+                   keepalive=2)
+        self.assertEqual(self.origin(), "a")
+        self.assertEqual(self.ask("/hints").status, 502)
+        self.assertEqual(self.origin(), "b")
 
     def test_weighted_rotation_matches_an_independent_schedule(self):
         weights = [5, 1, 3, 2]

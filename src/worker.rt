@@ -1185,8 +1185,11 @@ impl Worker {
             while let Some(candidate) = self.pools[group_index].idle[chosen].pop() {
                 self.pools[group_index].idle_count -= 1;
                 let index = candidate as usize;
-                if self.conns[index].readable || self.conns[index].eof {
-                    // It closed, or said something, while idle.
+                // The read edge may be in a later epoll batch. Only an
+                // empty, open socket may cross an exchange boundary.
+                let mut probe = [0u8; 1];
+                if self.conns[index].readable || self.conns[index].eof
+                    || sys::read(self.conns[index].fd, &mut probe) != sys::EAGAIN {
                     self.close(index);
                     continue;
                 }
@@ -1371,8 +1374,10 @@ impl Worker {
     fn backend_failed(&mut self, shared: &Shared, c: usize, timed_out: bool) {
         let b = self.conns[c].peer as usize;
         let group = self.conns[b].group as usize;
-        let chosen = self.conns[b].backend as usize;
-        let stale = self.conns[b].reused && !self.conns[c].response_head && self.conns[b].input.len() == 0 && !timed_out;
+        // Even an already-consumed informational response distinguishes an
+        // origin failure from a connection which died while idle.
+        let stale = self.conns[b].reused && !self.conns[c].response_head
+            && self.conns[c].interims == 0 && self.conns[b].input.len() == 0 && !timed_out;
         let sent = self.conns[b].sent;
         if !stale && !self.conns[c].response_head {
             if let Some(held) = self.conns[b].held.take() {
@@ -1380,12 +1385,8 @@ impl Worker {
             }
         }
         self.release_backend(shared, c, false);
-        if stale {
-            // The backend closed an idle connection. That says nothing of
-            // its health, and it may be chosen again.
-            self.conns[c].tried &= !(1u64 << chosen);
-            self.conns[c].attempts -= 1;
-        }
+        // A stale connection tells us nothing about the peer's health.
+        // It still used a try. We may even have sent the entire request.
         self.conns[c].timed_out = timed_out;
         let conn = &self.conns[c];
         if conn.response_head {
