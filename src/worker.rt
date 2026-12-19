@@ -148,6 +148,7 @@ struct Buf {
 }
 
 impl Buf {
+    #[never_panics]
     fn empty() -> Buf {
         Buf { mem: Vec::new(), start: 0, end: 0 }
     }
@@ -155,6 +156,7 @@ impl Buf {
     /// Every entry in the pool has capacity BUFFER from worker setup.
     /// Initialize it once on first use, without committing pages for
     /// every unused slot in a large configuration.
+    #[never_panics]
     fn from_pool(mut mem: Vec<u8>) -> Buf {
         if mem.is_empty() {
             mem.resize(BUFFER, 0u8);
@@ -162,18 +164,22 @@ impl Buf {
         Buf { mem, start: 0, end: 0 }
     }
 
+    #[never_panics]
     fn attached(&self) -> bool {
         self.mem.len() != 0
     }
 
+    #[never_panics]
     fn len(&self) -> usize {
         self.end.saturating_sub(self.start)
     }
 
+    #[never_panics]
     fn space(&self) -> usize {
         self.mem.len().saturating_sub(self.end)
     }
 
+    #[never_panics]
     fn consume(&mut self, count: usize) {
         self.start = self.start.saturating_add(count).min(self.end);
         if self.start == self.end {
@@ -182,6 +188,7 @@ impl Buf {
         }
     }
 
+    #[never_panics]
     fn compact(&mut self) {
         if self.start > 0 && self.start <= self.end && self.end <= self.mem.len() {
             self.mem.copy_within(self.start..self.end, 0);
@@ -190,6 +197,7 @@ impl Buf {
         }
     }
 
+    #[never_panics]
     fn put(&mut self, bytes: &[u8]) {
         if self.end > self.mem.len() || bytes.len() > self.mem.len() - self.end {
             return;
@@ -314,6 +322,7 @@ struct Conn {
 }
 
 impl Conn {
+    #[never_panics]
     fn new() -> Conn {
         Conn {
             kind: FREE,
@@ -394,19 +403,23 @@ impl Conn {
 
     /// Whether all of the response so far is on its way: nothing is left
     /// in `output`, and a stream whose response is whole has said so.
+    #[never_panics]
     fn drained(&self) -> bool {
         !self.unsent() && (self.kind != STREAM || !self.response_done || self.end_queued)
     }
 
     /// Whether output is waiting for the socket, sealed or not.
+    #[never_panics]
     fn unsent(&self) -> bool {
         self.output.len() != 0 || self.sealed
     }
 
+    #[never_panics]
     fn is_client(&self) -> bool {
         self.kind == CLIENT || self.kind == STREAM
     }
 
+    #[never_panics]
     fn earliest(&mut self) {
         self.deadline = self.timers.connect;
         self.waiting = ON_CONNECT;
@@ -428,6 +441,7 @@ impl Conn {
         }
     }
 
+    #[never_panics]
     fn client_timers(&mut self, server: &Server, now: u64, can_read: bool, read: bool, wrote: bool) {
         let want_body = can_read && !self.request_done;
         self.timers.client_body = gap(self.timers.client_body, now, server.body_timeout_ms, want_body, read);
@@ -487,6 +501,7 @@ pub struct Worker {
 
 /// The framing of a request's body as it lies in the client's input. A
 /// stream's body is there as it came in DATA frames, ended by the stream.
+#[never_panics]
 fn body_framing(kind: u8, request: &Request) -> u8 {
     let framing = response::request_body(request.has_length, request.chunked);
     if kind == STREAM && framing == response::BY_CHUNKS {
@@ -496,6 +511,7 @@ fn body_framing(kind: u8, request: &Request) -> u8 {
     }
 }
 
+#[never_panics]
 fn remote_text(address: &Address, out: &mut [u8; 40]) -> u8 {
     let mut writer = Writer::new(out, 0);
     if address.is_v6 {
@@ -523,6 +539,7 @@ fn remote_text(address: &Address, out: &mut [u8; 40]) -> u8 {
 
 /// Match exact names first, then the longest wildcard suffix, then the
 /// listener's default. A DNS root dot does not change the host.
+#[never_panics]
 fn select_server(config: &Config, listener: usize, authority: &[u8]) -> usize {
     if listener >= config.listeners.len() {
         return 0;
@@ -586,6 +603,7 @@ fn select_server(config: &Config, listener: usize, authority: &[u8]) -> usize {
 
 /// The location for a normalized path: an exact match, and otherwise the
 /// longest prefix.
+#[never_panics]
 fn select_location(server: &Server, path: &[u8]) -> Option<usize> {
     let mut best: Option<usize> = None;
     let mut best_len = 0usize;
@@ -606,6 +624,7 @@ fn select_location(server: &Server, path: &[u8]) -> Option<usize> {
     best
 }
 
+#[never_panics]
 fn starts_with(text: &[u8], prefix: &[u8]) -> bool {
     if prefix.len() > text.len() {
         return false;
@@ -622,6 +641,7 @@ fn starts_with(text: &[u8], prefix: &[u8]) -> bool {
 
 /// Moves a body from `source[*cursor..]` into `out`, in the framing the
 /// receiver was promised. Returns the decoder's state.
+#[never_panics]
 fn transfer(source: &[u8], cursor: &mut usize, out: &mut Buf, decoder: &mut Decoder, chunked: bool) -> u8 {
     loop {
         if out.space() < ROOM {
@@ -671,6 +691,7 @@ fn transfer(source: &[u8], cursor: &mut usize, out: &mut Buf, decoder: &mut Deco
 
 /// A large configuration can exceed an address-space limit. Let setup
 /// return an error before a worker starts accepting.
+#[never_panics]
 fn reserved<T>(capacity: usize) -> Option<Vec<T>> {
     let mut result = Vec::new();
     result.try_reserve_exact(capacity).ok()?;
@@ -680,6 +701,7 @@ fn reserved<T>(capacity: usize) -> Option<Vec<T>> {
 /// Any server on a listener may enable HTTP/2 via ALPN (TLS) or prior
 /// knowledge on the default server (cleartext). Even one such listener
 /// can receive all of this worker's clients.
+#[never_panics]
 fn session_count(config: &Config) -> usize {
     for listener in &config.listeners {
         if listener.transport == Transport::Tls {
@@ -701,6 +723,7 @@ fn session_count(config: &Config) -> usize {
 
 /// Half the slots are for clients, and every client of a TLS listener
 /// needs its state.
+#[never_panics]
 fn secure_count(config: &Config) -> usize {
     for listener in &config.listeners {
         if listener.transport == Transport::Tls {
@@ -711,6 +734,7 @@ fn secure_count(config: &Config) -> usize {
 }
 
 /// How many TLS states a worker reserves, and their bytes.
+#[never_panics]
 pub fn secure_storage(config: &Config) -> (usize, usize) {
     let count = secure_count(config);
     let each = std::mem::size_of::<secure::Secure>()
@@ -721,6 +745,7 @@ pub fn secure_storage(config: &Config) -> (usize, usize) {
 
 /// How many QUIC connections and handshakes a worker reserves, and their
 /// bytes. `chain` is the length of the longest certificate chain.
+#[never_panics]
 pub fn quic_storage(config: &Config, chain: usize) -> (usize, usize, usize) {
     http3::storage(config, chain)
 }
@@ -728,6 +753,7 @@ pub fn quic_storage(config: &Config, chain: usize) -> (usize, usize, usize) {
 /// Per-worker fixed array payloads. Account separately for slot records,
 /// free and ready lists, and the detached buffer handles. Session records
 /// include the HPACK entry ring but own two additional byte allocations.
+#[never_panics]
 pub fn storage(config: &Config) -> (usize, usize, usize) {
     let slot_each = std::mem::size_of::<Conn>()
         .saturating_add(3usize.saturating_mul(std::mem::size_of::<u32>()))
@@ -744,6 +770,7 @@ pub fn storage(config: &Config) -> (usize, usize, usize) {
 }
 
 impl Worker {
+    #[never_panics]
     pub fn new(shared: &Shared, listeners: Vec<u32>, signals: u32) -> Option<Worker> {
         let poller = sys::poller();
         if poller < 0 {
@@ -861,6 +888,7 @@ impl Worker {
     /// new connections wait in the kernel's backlog. A socket that
     /// datagrams come by is always watched: they are for connections
     /// there are already, too.
+    #[never_panics]
     fn accept_more(&mut self, on: bool) {
         if on == self.accepting {
             return;
@@ -885,6 +913,7 @@ impl Worker {
         self.accepting = on;
     }
 
+    #[never_panics]
     pub fn run(&mut self, shared: &Shared) -> bool {
         let ok = self.run_loop(shared);
         // File descriptors belong to the process, not the worker thread.
@@ -914,6 +943,7 @@ impl Worker {
         ok
     }
 
+    #[never_panics]
     fn run_loop(&mut self, shared: &Shared) -> bool {
         if shared.stopping.load(Ordering::Relaxed) {
             return true;
@@ -1017,12 +1047,14 @@ impl Worker {
 
     /// Whether another client fits: half the slots are for clients, so each
     /// has one left for its backend.
+    #[never_panics]
     fn has_room(&self) -> bool {
         // Every non-idle backend belongs to one client. Idle sockets are
         // evictable, so they cannot reduce the documented client capacity.
         self.clients < self.conns.len() / 2
     }
 
+    #[never_panics]
     fn enqueue(&mut self, index: usize) {
         if index >= self.conns.len() {
             return;
@@ -1033,6 +1065,7 @@ impl Worker {
         }
     }
 
+    #[never_panics]
     fn begin_stop(&mut self, shared: &Shared) {
         self.stopping = true;
         self.stop_deadline = self.now.saturating_add(shared.config.shutdown_timeout_ms);
@@ -1066,6 +1099,7 @@ impl Worker {
         }
     }
 
+    #[never_panics]
     fn accept(&mut self, shared: &Shared, listener: usize) {
         if listener >= self.listeners.len() {
             return;
@@ -1150,6 +1184,7 @@ impl Worker {
         }
     }
 
+    #[never_panics]
     fn attach(&mut self, index: usize) {
         if index >= self.conns.len() {
             return;
@@ -1166,6 +1201,7 @@ impl Worker {
         }
     }
 
+    #[never_panics]
     fn detach(&mut self, index: usize) {
         if index >= self.conns.len() {
             return;
@@ -1184,6 +1220,7 @@ impl Worker {
 
     /// Closes a slot's socket and frees the slot. The caller has already
     /// unlinked it from its peer.
+    #[never_panics]
     fn close(&mut self, index: usize) {
         if index >= self.conns.len() {
             return;
@@ -1238,6 +1275,7 @@ impl Worker {
 
     /// Reads into a slot's input. Returns 1 for bytes, 0 for none, and -1
     /// for an error. An orderly close sets `eof`.
+    #[never_panics]
     fn fill(&mut self, index: usize) -> i8 {
         if index >= self.conns.len() {
             return 0;
@@ -1292,6 +1330,7 @@ impl Worker {
 
     /// Writes a slot's output. Returns 1 for bytes, 0 for none and -1 for an
     /// error.
+    #[never_panics]
     fn flush(&mut self, index: usize) -> i8 {
         if index >= self.conns.len() {
             return 0;
@@ -1329,6 +1368,7 @@ impl Worker {
         -1
     }
 
+    #[never_panics]
     fn step(&mut self, shared: &Shared, index: usize) {
         if index >= self.conns.len() {
             return;
@@ -1356,6 +1396,7 @@ impl Worker {
         }
     }
 
+    #[never_panics]
     fn client_step(&mut self, shared: &Shared, c: usize) {
         if c >= self.conns.len() {
             return;
@@ -1375,6 +1416,7 @@ impl Worker {
         }
     }
 
+    #[never_panics]
     fn read_head(&mut self, shared: &Shared, c: usize) {
         self.attach(c);
         let mut filled = self.fill(c);
@@ -1516,6 +1558,7 @@ impl Worker {
         }
     }
 
+    #[never_panics]
     fn today(&mut self) {
         let seconds = sys::unix_seconds();
         if seconds != self.date_second {
@@ -1526,6 +1569,7 @@ impl Worker {
 
     /// Answers with a response of the proxy's own and then closes. Used when
     /// the request can't be trusted to have ended where it seems to.
+    #[never_panics]
     fn refuse(&mut self, shared: &Shared, c: usize, status: u16) {
         if c >= self.conns.len() {
             return;
@@ -1536,6 +1580,7 @@ impl Worker {
 
     /// Queues a local response. `location` supplies the text and the added
     /// headers of a `return`, or is `usize::MAX`.
+    #[never_panics]
     fn local(&mut self, shared: &Shared, c: usize, status: u16, location: usize, close: bool) {
         self.today();
         self.attach(c);
@@ -1580,6 +1625,7 @@ impl Worker {
     }
 
     /// Starts an exchange for the head in `input[..end]`.
+    #[never_panics]
     fn begin(&mut self, shared: &Shared, c: usize, end: usize) {
         if c >= self.conns.len() {
             return;
@@ -1699,6 +1745,7 @@ impl Worker {
     }
 
     /// Drops a head that will be answered locally.
+    #[never_panics]
     fn consume_head(&mut self, c: usize, end: usize) {
         if c >= self.conns.len() {
             return;
@@ -1710,6 +1757,7 @@ impl Worker {
 
     /// Finds a backend for the client's request and writes the request head
     /// to it. Ends the exchange with a local response if none can be had.
+    #[never_panics]
     fn connect(&mut self, shared: &Shared, c: usize, stale: bool, parsed: bool) {
         if c >= self.conns.len() {
             return;
@@ -1938,6 +1986,7 @@ impl Worker {
 
     /// Unlinks the exchange's backend and either keeps it for reuse or
     /// closes it.
+    #[never_panics]
     fn release_backend(&mut self, shared: &Shared, c: usize, keep: bool) {
         if c >= self.conns.len() {
             return;
@@ -1982,6 +2031,7 @@ impl Worker {
     }
 
     /// Close the longest-idle socket across all groups to free its slot.
+    #[never_panics]
     fn evict_idle(&mut self) -> bool {
         if let Some(index) = self.idle.oldest() {
             return self.drop_idle(index);
@@ -1989,6 +2039,7 @@ impl Worker {
         false
     }
 
+    #[never_panics]
     fn unlink_idle(&mut self, b: usize) -> bool {
         if b >= self.conns.len() || self.conns[b].kind != BACKEND || self.conns[b].state != IDLE {
             return false;
@@ -2008,6 +2059,7 @@ impl Worker {
         true
     }
 
+    #[never_panics]
     fn drop_idle(&mut self, b: usize) -> bool {
         if !self.unlink_idle(b) {
             self.poll_failed = true;
@@ -2019,6 +2071,7 @@ impl Worker {
 
     /// The backend of this exchange failed. Tries another if the rules of
     /// docs/design.md allow it, and otherwise ends the exchange.
+    #[never_panics]
     fn backend_failed(&mut self, shared: &Shared, c: usize, timed_out: bool) {
         if c >= self.conns.len() {
             return;
@@ -2065,6 +2118,7 @@ impl Worker {
 
     /// A buffered final response can still be replaced. Once even a single
     /// byte of it is on the wire, the only safe failure signal is a close.
+    #[never_panics]
     fn fail_exchange(&mut self, shared: &Shared, c: usize, status: u16) {
         self.release_backend(shared, c, false);
         let quic = self.quic_parent(c).is_some();
@@ -2095,6 +2149,7 @@ impl Worker {
         self.local(shared, c, status, usize::MAX, true);
     }
 
+    #[never_panics]
     fn pump(&mut self, shared: &Shared, c: usize) {
         if c >= self.conns.len() {
             return;
@@ -2416,6 +2471,7 @@ impl Worker {
 
     /// Writes the response head in `backend.input[..end]` to the client and
     /// sets up the body's passage.
+    #[never_panics]
     fn respond(&mut self, shared: &Shared, c: usize, b: usize, end: usize) -> bool {
         if c >= self.conns.len() || b >= self.conns.len() {
             return false;
@@ -2528,6 +2584,7 @@ impl Worker {
     }
 
     /// The response has been written in full. Settles both connections.
+    #[never_panics]
     fn finish(&mut self, shared: &Shared, c: usize) {
         if c >= self.conns.len() {
             return;
@@ -2547,6 +2604,7 @@ impl Worker {
 
     /// The exchange is over for the client: the response is written and the
     /// request has been read to its end.
+    #[never_panics]
     fn settle(&mut self, shared: &Shared, c: usize) {
         if c >= self.conns.len() {
             return;
@@ -2575,6 +2633,7 @@ impl Worker {
     /// Gives up the backend, which has answered, and reads the rest of the
     /// request body only to drop it, so that the client's connection can
     /// carry another request.
+    #[never_panics]
     fn begin_drain(&mut self, shared: &Shared, c: usize) {
         self.release_backend(shared, c, false);
         if c >= self.conns.len() {
@@ -2607,6 +2666,7 @@ impl Worker {
         self.drain(shared, c);
     }
 
+    #[never_panics]
     fn drain(&mut self, shared: &Shared, c: usize) {
         if c >= self.conns.len() {
             return;
@@ -2704,6 +2764,7 @@ impl Worker {
 
     /// Returns a client to waiting for a request, and reads one if it is
     /// already here.
+    #[never_panics]
     fn next_request(&mut self, shared: &Shared, c: usize) {
         if c >= self.conns.len() {
             return;
@@ -2753,6 +2814,7 @@ impl Worker {
 
     /// Closes a client after its last response, without resetting it: stop
     /// sending, then discard what it still sends for a short while.
+    #[never_panics]
     fn end_client(&mut self, c: usize) {
         // Over TLS the client is told that this is the end and not a cut.
         self.tls_goodbye(c);
@@ -2770,6 +2832,7 @@ impl Worker {
         self.linger(c);
     }
 
+    #[never_panics]
     fn linger(&mut self, c: usize) {
         self.attach(c);
         let mut rounds = 0;
@@ -2797,6 +2860,7 @@ impl Worker {
         self.enqueue(c);
     }
 
+    #[never_panics]
     fn flush_client(&mut self, shared: &Shared, c: usize) {
         let wrote = self.flush(c);
         if c >= self.conns.len() {
@@ -2829,6 +2893,7 @@ impl Worker {
     }
 
     /// Closes what has run out of time.
+    #[never_panics]
     fn sweep(&mut self, shared: &Shared) {
         if self.paused && !self.stopping {
             self.paused = false;
@@ -2848,6 +2913,7 @@ impl Worker {
         }
     }
 
+    #[never_panics]
     fn expire(&mut self, shared: &Shared, index: usize) {
         if index >= self.conns.len() {
             return;

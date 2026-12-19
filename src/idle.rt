@@ -23,6 +23,7 @@ pub struct Index {
     newest: u32,
 }
 
+#[never_panics]
 fn capacity(config: &Config) -> usize {
     let mut count = 0usize;
     for group in &config.groups {
@@ -32,6 +33,7 @@ fn capacity(config: &Config) -> usize {
 }
 
 /// Space in the lists and their per-peer heads, excluding slot metadata.
+#[never_panics]
 pub fn bytes(config: &Config) -> usize {
     let mut count = 0usize;
     for group in &config.groups {
@@ -45,6 +47,7 @@ pub fn bytes(config: &Config) -> usize {
 }
 
 impl Index {
+    #[never_panics]
     pub fn new(config: &Config) -> Option<Index> {
         let cap = capacity(config);
         let mut entries = Vec::new();

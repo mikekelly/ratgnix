@@ -44,6 +44,7 @@ pub struct Secure {
 
 impl Secure {
     /// The state with its buffers reserved and not yet touched.
+    #[never_panics]
     pub fn reserved() -> Option<Secure> {
         let mut raw: Vec<u8> = Vec::new();
         raw.try_reserve_exact(RAW).ok()?;
@@ -65,6 +66,7 @@ impl Secure {
         })
     }
 
+    #[never_panics]
     fn reset(&mut self) {
         self.session.reset();
         if self.raw.is_empty() {
@@ -84,6 +86,7 @@ impl Secure {
 }
 
 /// Whether a server has this name, by the rules that match a Host.
+#[never_panics]
 pub fn named(shared: &Shared, server: usize, name: &[u8]) -> bool {
     if server >= shared.config.servers.len() {
         return false;
@@ -105,6 +108,7 @@ pub fn named(shared: &Shared, server: usize, name: &[u8]) -> bool {
 
 impl Worker {
     /// Gives a new client TLS state. False if none is left.
+    #[never_panics]
     pub fn tls_begin(&mut self, index: usize) -> bool {
         if index >= self.conns.len() {
             return false;
@@ -128,6 +132,7 @@ impl Worker {
     /// Takes a closing slot's TLS state back. With `polite`, and if the
     /// socket will take it at once, the client is told first that nothing
     /// more is coming.
+    #[never_panics]
     pub fn tls_end(&mut self, index: usize, polite: bool) {
         if index >= self.conns.len() {
             return;
@@ -156,6 +161,7 @@ impl Worker {
     /// else is waiting to be written: after output that was dropped, it
     /// would say that a cut response is whole. Whether it arrives is not
     /// awaited.
+    #[never_panics]
     pub fn tls_goodbye(&mut self, index: usize) {
         if index >= self.conns.len() {
             return;
@@ -188,6 +194,7 @@ impl Worker {
     }
 
     /// Whether the handshake settled on HTTP/2.
+    #[never_panics]
     pub fn tls_chose_h2(&self, index: usize) -> bool {
         if index >= self.conns.len() {
             return false;
@@ -200,6 +207,7 @@ impl Worker {
 
     /// Writes what is sealed. Returns 1 if some went, 0 if none did, and
     /// -1 for an error.
+    #[never_panics]
     fn tls_push(&mut self, index: usize) -> i8 {
         if index >= self.conns.len() {
             return -1;
@@ -253,6 +261,7 @@ impl Worker {
 
     /// Refuses the connection: the alert is written if the socket takes
     /// it, and the slot is marked for its caller to close.
+    #[never_panics]
     fn tls_refuse(&mut self, index: usize, alert: u8) -> i8 {
         if index >= self.conns.len() {
             return -1;
@@ -279,6 +288,7 @@ impl Worker {
     /// `fill` for a client that speaks TLS: reads records and puts their
     /// plaintext in the input. During the handshake the input's memory
     /// holds the messages being put together, and the input stays empty.
+    #[never_panics]
     pub fn tls_fill(&mut self, index: usize) -> i8 {
         if index >= self.conns.len() {
             return -1;
@@ -446,6 +456,7 @@ impl Worker {
     /// Answers the ClientHello that `tls_fill` stopped at: the name it
     /// asks for picks the server whose certificate is sent. False if the
     /// connection is to be closed.
+    #[never_panics]
     pub fn tls_answer(&mut self, shared: &Shared, index: usize) -> bool {
         if index >= self.conns.len() {
             return false;
@@ -506,6 +517,7 @@ impl Worker {
     /// `flush` for a client that speaks TLS: seals the output a record at
     /// a time and writes the records. As after `flush`, either nothing is
     /// left to write or the socket would take no more.
+    #[never_panics]
     pub fn tls_flush(&mut self, index: usize) -> i8 {
         if index >= self.conns.len() {
             return -1;

@@ -126,6 +126,7 @@ pub struct Session {
 
 impl Session {
     /// A session whose memory is set aside and not yet touched.
+    #[never_panics]
     pub fn reserved() -> Option<Session> {
         let mut block = Vec::new();
         block.try_reserve_exact(MAX_BLOCK).ok()?;
@@ -168,6 +169,7 @@ impl Session {
         })
     }
 
+    #[never_panics]
     fn reset(&mut self) {
         self.table.reset();
         self.block_len = 0;
@@ -207,6 +209,7 @@ impl Session {
 }
 
 /// Notes what a stream is waiting for, and keeps its connection's counts.
+#[never_panics]
 fn stall(state: &mut Session, conn: &mut Conn, reason: u8) {
     if conn.stalled == reason {
         return;
@@ -228,6 +231,7 @@ fn stall(state: &mut Session, conn: &mut Conn, reason: u8) {
 
 /// Makes `size` bytes free in a connection's output beyond what streams
 /// must leave, if they can be.
+#[never_panics]
 fn room(out: &mut Buf, size: usize) -> bool {
     let need = match size.checked_add(STREAM_RESERVE) {
         Some(need) => need,
@@ -240,6 +244,7 @@ fn room(out: &mut Buf, size: usize) -> bool {
 }
 
 /// Whether a header list asks for a head alone.
+#[never_panics]
 pub fn asks_head(list: &List) -> bool {
     let mut i = 0;
     while i < list.count {
@@ -253,6 +258,7 @@ pub fn asks_head(list: &List) -> bool {
 
 /// Writes a backend's response head as the frames of a stream. Returns
 /// false if it doesn't fit.
+#[never_panics]
 pub fn response_frames(
     out: &mut Writer,
     scratch: &mut [u8],
@@ -278,6 +284,7 @@ impl Worker {
     /// Whether a new connection's first bytes are the HTTP/2 preface: 0 if
     /// they aren't, 1 if they are as far as they go, 2 if they are, and 3
     /// if they aren't although they have to be.
+    #[never_panics]
     pub fn h2_preface(&self, shared: &Shared, c: usize) -> u8 {
         if c >= self.conns.len() {
             return 0;
@@ -322,6 +329,7 @@ impl Worker {
 
     /// Turns a client whose input starts with the preface into an HTTP/2
     /// connection, and greets it.
+    #[never_panics]
     pub fn h2_start(&mut self, shared: &Shared, p: usize) {
         if p >= self.conns.len() {
             return;
@@ -362,6 +370,7 @@ impl Worker {
     }
 
     /// The connection a stream belongs to, if it is still there.
+    #[never_panics]
     fn parent_of(&self, s: usize) -> Option<usize> {
         if s >= self.conns.len() {
             return None;
@@ -380,6 +389,7 @@ impl Worker {
     }
 
     /// Makes `size` bytes free in a connection's output, if they can be.
+    #[never_panics]
     fn h2_room(&mut self, p: usize, size: usize) -> bool {
         if p >= self.conns.len() {
             return false;
@@ -396,6 +406,7 @@ impl Worker {
     }
 
     /// Whether a connection's output has room worth waking a stream for.
+    #[never_panics]
     fn h2_spare(&self, p: usize) -> bool {
         if p >= self.conns.len() {
             return false;
@@ -407,6 +418,7 @@ impl Worker {
     /// Appends whole frames to a connection's output. There is always room
     /// for what the reserves were kept for. If there isn't, the connection
     /// can't be kept in step, and it is closed.
+    #[never_panics]
     fn h2_put(&mut self, p: usize, bytes: &[u8]) {
         if p >= self.conns.len() {
             return;
@@ -427,6 +439,7 @@ impl Worker {
         self.enqueue(p);
     }
 
+    #[never_panics]
     fn h2_rst(&mut self, p: usize, stream: u32, code: u32) {
         let mut bytes = [0u8; 16];
         let (length, full) = {
@@ -439,6 +452,7 @@ impl Worker {
         }
     }
 
+    #[never_panics]
     fn h2_window_update(&mut self, p: usize, stream: u32, increment: u32) {
         let mut bytes = [0u8; 16];
         let (length, full) = {
@@ -453,6 +467,7 @@ impl Worker {
 
     /// Says that no new stream will be taken. The connection ends once
     /// those that are open have ended.
+    #[never_panics]
     pub fn h2_goaway(&mut self, p: usize, code: u32) {
         if p >= self.conns.len() {
             return;
@@ -480,6 +495,7 @@ impl Worker {
 
     /// Ends every stream of a connection without a word to the client:
     /// the caller says what there is to say for the connection as a whole.
+    #[never_panics]
     fn h2_drop_streams(&mut self, shared: &Shared, p: usize) {
         if p >= self.conns.len() {
             return;
@@ -516,6 +532,7 @@ impl Worker {
 
     /// A connection error: every stream ends, the client is told why, and
     /// the connection closes once that is written.
+    #[never_panics]
     fn h2_fail(&mut self, shared: &Shared, p: usize, code: u32) {
         if p >= self.conns.len() {
             return;
@@ -539,12 +556,14 @@ impl Worker {
     }
 
     /// Closes a connection and its streams as they are.
+    #[never_panics]
     pub fn h2_shut(&mut self, shared: &Shared, p: usize) {
         self.h2_drop_streams(shared, p);
         self.close(p);
     }
 
     /// Gives a connection's session back as its slot closes.
+    #[never_panics]
     pub fn session_release(&mut self, p: usize) {
         if p >= self.conns.len() {
             return;
@@ -557,6 +576,7 @@ impl Worker {
     }
 
     /// The open stream with an identifier, if there is one.
+    #[never_panics]
     fn h2_find(&self, p: usize, stream: u32) -> Option<usize> {
         if p >= self.conns.len() {
             return None;
@@ -584,6 +604,7 @@ impl Worker {
 
     /// Gives one stream that is waiting for `reason` its turn. The ring
     /// then starts after it, so that no stream is always served first.
+    #[never_panics]
     fn h2_wake(&mut self, p: usize, reason: u8) {
         if p >= self.conns.len() {
             return;
@@ -615,6 +636,7 @@ impl Worker {
     /// Passes the turn on, after a stream has written or has gone: if there
     /// is still space or window to be had, one more waiting stream is woken.
     /// One at a time, so that a client can't buy many steps with one frame.
+    #[never_panics]
     fn h2_pass(&mut self, p: usize) {
         if p >= self.conns.len() {
             return;
@@ -636,6 +658,7 @@ impl Worker {
 
     /// Whether a connection has stopped reading for want of room in this
     /// stream.
+    #[never_panics]
     pub fn stream_holds(&self, s: usize) -> bool {
         match self.parent_of(s) {
             Some(p) => {
@@ -650,6 +673,7 @@ impl Worker {
     }
 
     /// Lets a connection read on, if it was waiting for this stream.
+    #[never_panics]
     pub fn stream_unblock(&mut self, s: usize) {
         if let Some(p) = self.parent_of(s) {
             if p >= self.conns.len() {
@@ -665,6 +689,7 @@ impl Worker {
 
     /// Counts one more stream that ended for a fault of the client's or at
     /// its word. A client that does little else is told to stop.
+    #[never_panics]
     fn h2_misuse(&mut self, shared: &Shared, p: usize) -> u8 {
         if p >= self.conns.len() {
             return STOP;
@@ -683,6 +708,7 @@ impl Worker {
     }
 
     /// Ends a stream for a fault of the client's in that stream alone.
+    #[never_panics]
     fn stream_error(&mut self, shared: &Shared, p: usize, s: usize, code: u32) -> u8 {
         if s >= self.conns.len() {
             return STOP;
@@ -701,6 +727,7 @@ impl Worker {
     /// What a stream owes its connection as its slot closes: a reset, if
     /// it ends before its response or its request has, and its place in
     /// the ring.
+    #[never_panics]
     pub fn stream_closing(&mut self, s: usize) {
         let p = match self.parent_of(s) {
             Some(p) => p,
@@ -762,6 +789,7 @@ impl Worker {
     /// the frames already made, then the body as DATA frames, as far as the
     /// windows and the space allow. Returns 1 if anything moved, 0 if not
     /// and -1 if the connection is gone.
+    #[never_panics]
     pub fn stream_flush(&mut self, c: usize) -> i8 {
         if let Some(p) = self.quic_parent(c) {
             return self.h3_flush(p, c);
@@ -932,6 +960,7 @@ impl Worker {
     /// on if it was waiting for room in this stream. A body that is sent
     /// again to a second backend earns nothing until it is past where the
     /// first try got to.
+    #[never_panics]
     pub fn stream_consumed(&mut self, c: usize) {
         if let Some(p) = self.quic_parent(c) {
             self.h3_consumed(p, c);
@@ -953,6 +982,7 @@ impl Worker {
 
     /// Stages the head that tells a client to send the body it is holding
     /// back. Returns its length.
+    #[never_panics]
     pub fn stream_proceed(&mut self, c: usize) -> u64 {
         if self.quic_parent(c).is_some() {
             return self.h3_proceed(c);
@@ -990,6 +1020,7 @@ impl Worker {
 
     /// Stages a response of the proxy's own for a stream: a head, and a
     /// body unless the status or the method has none.
+    #[never_panics]
     pub fn stream_local(&mut self, shared: &Shared, c: usize, status: u16, location: usize) {
         if self.quic_parent(c).is_some() {
             self.h3_local(shared, c, status, location);
@@ -1071,6 +1102,7 @@ impl Worker {
 
     /// One turn for an HTTP/2 connection: write what is queued, read, and
     /// handle the frames that are whole.
+    #[never_panics]
     pub fn h2_step(&mut self, shared: &Shared, p: usize) {
         if p >= self.conns.len() {
             return;
@@ -1170,6 +1202,7 @@ impl Worker {
     /// Sets a connection's deadline to the nearest of what it is waiting
     /// for: the client to read, the rest of a frame or of a header block,
     /// or a first stream.
+    #[never_panics]
     fn h2_deadline(&mut self, shared: &Shared, p: usize, wrote: bool) {
         if p >= self.conns.len() {
             return;
@@ -1210,6 +1243,7 @@ impl Worker {
     }
 
     /// A connection has waited too long.
+    #[never_panics]
     pub fn h2_expire(&mut self, shared: &Shared, p: usize) {
         if p >= self.conns.len() {
             return;
@@ -1231,6 +1265,7 @@ impl Worker {
 
     /// Handles the whole frames in a connection's input. Returns whether
     /// any was handled.
+    #[never_panics]
     fn h2_frames(&mut self, shared: &Shared, p: usize) -> bool {
         if p >= self.conns.len() {
             return false;
@@ -1348,6 +1383,7 @@ impl Worker {
     /// Counts a DATA frame against the connection's window, and gives the
     /// window back in large steps: each stream's own window is what bounds
     /// memory. Returns false if the connection failed.
+    #[never_panics]
     fn h2_counted(&mut self, shared: &Shared, p: usize, length: usize) -> bool {
         if p >= self.conns.len() {
             return false;
@@ -1374,6 +1410,7 @@ impl Worker {
 
     /// Makes room in a stream's input for `count` more bytes of body, if
     /// that can be done by giving up the copy kept for a second try.
+    #[never_panics]
     fn stream_fits(&mut self, s: usize, count: usize) -> bool {
         if s >= self.conns.len() {
             return false;
@@ -1403,6 +1440,7 @@ impl Worker {
     }
 
     /// The request on a stream has ended, with or without a body.
+    #[never_panics]
     fn stream_ended(&mut self, shared: &Shared, p: usize, s: usize) -> u8 {
         if s >= self.conns.len() {
             return STOP;
@@ -1418,6 +1456,7 @@ impl Worker {
         NEXT
     }
 
+    #[never_panics]
     fn h2_data(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
         if p >= self.conns.len() {
             return STOP;
@@ -1538,6 +1577,7 @@ impl Worker {
         NEXT
     }
 
+    #[never_panics]
     fn h2_headers(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
         if p >= self.conns.len() {
             return STOP;
@@ -1596,6 +1636,7 @@ impl Worker {
         NEXT
     }
 
+    #[never_panics]
     fn h2_continuation(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
         if p >= self.conns.len() {
             return STOP;
@@ -1634,6 +1675,7 @@ impl Worker {
 
     /// A whole header block: a new request, or the trailers of one. It is
     /// decoded whatever becomes of it, so that the table stays the client's.
+    #[never_panics]
     fn h2_block(&mut self, shared: &Shared, p: usize, stream: u32, ends: bool, bad: bool, range: Option<(usize, usize)>) -> u8 {
         if p >= self.conns.len() {
             return STOP;
@@ -1813,6 +1855,7 @@ impl Worker {
         step
     }
 
+    #[never_panics]
     fn h2_reset(&mut self, shared: &Shared, p: usize, header: &Header) -> u8 {
         if p >= self.conns.len() {
             return STOP;
@@ -1838,6 +1881,7 @@ impl Worker {
         }
     }
 
+    #[never_panics]
     fn h2_priority(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
         if p >= self.conns.len() {
             return STOP;
@@ -1876,6 +1920,7 @@ impl Worker {
     /// The window after each setting is the starting window plus (value
     /// - base), even if many settings changed it in between. One scan of
     /// the ring gives the largest safe value throughout this frame.
+    #[never_panics]
     fn h2_window_limit(&self, first: u32, base: i64) -> i64 {
         let mut largest = base;
         let mut next = first;
@@ -1895,6 +1940,7 @@ impl Worker {
         }
     }
 
+    #[never_panics]
     fn h2_settings(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
         if p >= self.conns.len() {
             return STOP;
@@ -1983,6 +2029,7 @@ impl Worker {
         NEXT
     }
 
+    #[never_panics]
     fn h2_ping(&mut self, p: usize, header: &Header, at: usize) -> u8 {
         if p >= self.conns.len() {
             return STOP;
@@ -2006,6 +2053,7 @@ impl Worker {
         NEXT
     }
 
+    #[never_panics]
     fn h2_window(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
         if p >= self.conns.len() {
             return STOP;

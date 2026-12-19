@@ -97,6 +97,7 @@ struct Way {
 }
 
 impl Way {
+    #[never_panics]
     fn new() -> Way {
         Way {
             open: false,
@@ -172,6 +173,7 @@ pub struct Link {
 }
 
 impl Link {
+    #[never_panics]
     fn reserved() -> Option<Link> {
         Some(Link {
             conn: conn::Conn::reserved(PACKETS)?,
@@ -209,6 +211,7 @@ impl Link {
         })
     }
 
+    #[never_panics]
     fn begin(&mut self, slot: usize, shake: usize, peer: &Address, first: &[u8]) {
         self.slot = slot as u32;
         self.shake = shake as u32;
@@ -284,6 +287,7 @@ pub struct Flow {
 }
 
 impl Flow {
+    #[never_panics]
     fn new(id: u64, limit: u64) -> Flow {
         Flow {
             id,
@@ -311,6 +315,7 @@ impl Flow {
     }
 
     /// Whether the stream is over both ways, so that it can be forgotten.
+    #[never_panics]
     fn over(&self) -> bool {
         self.recv.done() && (self.send.done() || self.reset_acked)
     }
@@ -350,6 +355,7 @@ pub struct State {
 }
 
 /// Half the slots are for clients, and every QUIC connection is one.
+#[never_panics]
 fn link_count(config: &Config) -> usize {
     for listener in &config.listeners {
         if listener.transport == Transport::Quic {
@@ -361,6 +367,7 @@ fn link_count(config: &Config) -> usize {
 
 /// Handshakes that can be in progress at once: a quarter of the clients
 /// there can be, and the one that stands in.
+#[never_panics]
 fn shake_count(config: &Config) -> usize {
     let links = link_count(config);
     if links == 0 {
@@ -372,6 +379,7 @@ fn shake_count(config: &Config) -> usize {
 
 /// How many QUIC connections and handshakes a worker reserves, and their
 /// bytes. `chain` is the length of the longest certificate chain.
+#[never_panics]
 pub fn storage(config: &Config, chain: usize) -> (usize, usize, usize) {
     let links = link_count(config);
     if links == 0 {
@@ -403,6 +411,7 @@ pub fn storage(config: &Config, chain: usize) -> (usize, usize, usize) {
 }
 
 impl State {
+    #[never_panics]
     pub fn reserved(shared: &Shared, listeners: &[u32]) -> Option<State> {
         // A request's head and a window of its content are to fit in one
         // relay buffer. Nothing is served if they ever do not.
@@ -491,6 +500,7 @@ impl State {
 }
 
 /// A client's address as the bytes a token is signed over.
+#[never_panics]
 fn place(peer: &Address) -> &[u8] {
     if peer.is_v6 {
         &peer.v6
@@ -501,6 +511,7 @@ fn place(peer: &Address) -> &[u8] {
 
 /// A hash of a connection ID and of where it came from, which a client
 /// that does not know `seed` cannot aim.
+#[never_panics]
 fn mix(seed: u64, id: &[u8], peer: &Address) -> u64 {
     let mut hash = seed;
     for &byte in id {
@@ -516,6 +527,7 @@ fn mix(seed: u64, id: &[u8], peer: &Address) -> u64 {
 
 /// Starts a DATA frame in a stream's output for a body whose length is not
 /// known, and returns where, for `frame_close`.
+#[never_panics]
 pub fn frame_open(out: &mut Buf) -> usize {
     // What is written after this must not move what is written here.
     out.compact();
@@ -535,6 +547,7 @@ pub fn frame_open(out: &mut Buf) -> usize {
 
 /// Ends the frame that `frame_open` started at `start`, or takes it back
 /// if nothing came to be in it.
+#[never_panics]
 pub fn frame_close(out: &mut Buf, start: usize) {
     let body_start = match start.checked_add(h3::frame::OPENING) {
         Some(body_start) => body_start,
@@ -553,6 +566,7 @@ pub fn frame_close(out: &mut Buf, start: usize) {
 }
 
 /// Encodes an HTTP/3 GOAWAY frame into `frame` and returns its length (or 0 on overflow).
+#[never_panics]
 fn goaway_frame(beyond: u64, frame: &mut [u8; 12]) -> usize {
     let mut number = [0u8; 8];
     let digits = {
@@ -572,6 +586,7 @@ fn goaway_frame(beyond: u64, frame: &mut [u8; 12]) -> usize {
 /// Writes a backend's response head as a stream's first frame, and the
 /// start of the frame its body is in if the body's length is known.
 /// Returns false if they don't fit.
+#[never_panics]
 pub fn response_frames(out: &mut Writer, head: &[u8], response: &Response, added: &[Set], known: bool) -> bool {
     h3::respond::head(out, head, response, added);
     if known {
@@ -582,6 +597,7 @@ pub fn response_frames(out: &mut Writer, head: &[u8], response: &Response, added
 
 impl Worker {
     /// The QUIC connection a slot is a stream of, if it is one's.
+    #[never_panics]
     pub fn quic_parent(&self, s: usize) -> Option<usize> {
         if s >= self.conns.len() {
             return None;
@@ -604,12 +620,14 @@ impl Worker {
     }
 
     /// Whether a listener's socket is one for datagrams.
+    #[never_panics]
     pub fn quic_listens(&self, listener: usize) -> bool {
         listener < self.quic.sockets.len() && self.quic.sockets[listener] != NONE
     }
 
     /// Watches the sockets that datagrams come by, which stay watched
     /// while the worker is full and while it stops.
+    #[never_panics]
     pub fn quic_watch(&mut self) -> bool {
         let mut i = 0;
         while i < self.quic.sockets.len() {
@@ -623,6 +641,7 @@ impl Worker {
     }
 
     /// Closes the sockets for datagrams that `begin_stop` left open.
+    #[never_panics]
     pub fn quic_shut(&mut self) {
         let mut i = 0;
         while i < self.quic.sockets.len() {
@@ -638,6 +657,7 @@ impl Worker {
 
     /// How long the worker may sleep before a connection may want the
     /// time, in milliseconds, and at most 100.
+    #[never_panics]
     pub fn quic_wait(&self) -> u64 {
         if self.quic.wheel.len() != WHEEL + 1 || self.quic.link_free.len() == self.quic.links.len() {
             return u64::MAX;
@@ -653,6 +673,7 @@ impl Worker {
         100
     }
 
+    #[never_panics]
     fn quic_disarm(&mut self, l: usize) {
         if l >= self.quic.links.len() {
             return;
@@ -678,6 +699,7 @@ impl Worker {
     }
 
     /// Asks to be woken when a connection next wants the time.
+    #[never_panics]
     fn quic_arm(&mut self, l: usize) {
         if l >= self.quic.links.len() {
             return;
@@ -720,6 +742,7 @@ impl Worker {
     /// Tells the time to every connection in one list of the wheel that
     /// asked for it by now. In the last list, those whose time has come
     /// within the wheel's reach are moved to where it will find them.
+    #[never_panics]
     fn quic_turn(&mut self, shared: &Shared, bucket: usize) {
         if bucket >= self.quic.wheel.len() {
             return;
@@ -744,6 +767,7 @@ impl Worker {
     }
 
     /// Tells the time to every connection that asked for it by now.
+    #[never_panics]
     pub fn quic_tick(&mut self, shared: &Shared) {
         if self.quic.wheel.len() != WHEEL + 1 {
             return;
@@ -771,6 +795,7 @@ impl Worker {
         }
     }
 
+    #[never_panics]
     fn quic_expired(&mut self, shared: &Shared, l: usize) {
         if l >= self.quic.links.len() {
             return;
@@ -793,6 +818,7 @@ impl Worker {
     // Datagrams that come.
 
     /// Reads what has come by a listener's socket.
+    #[never_panics]
     pub fn quic_receive(&mut self, shared: &Shared, listener: usize) {
         if listener >= self.quic.sockets.len() || self.quic.sockets[listener] == NONE {
             return;
@@ -827,6 +853,7 @@ impl Worker {
     }
 
     /// The connection one of this worker's own connection IDs names.
+    #[never_panics]
     fn quic_find(&self, id: &[u8]) -> Option<usize> {
         if id.len() != conn::ID {
             return None;
@@ -844,6 +871,7 @@ impl Worker {
 
     /// The connection whose handshake is not done and whose client first
     /// wrote to `id` from `peer`.
+    #[never_panics]
     fn quic_first(&self, id: &[u8], peer: &Address) -> Option<usize> {
         if self.quic.buckets.is_empty() {
             return None;
@@ -862,6 +890,7 @@ impl Worker {
         None
     }
 
+    #[never_panics]
     fn quic_list(&mut self, l: usize) {
         if self.quic.buckets.is_empty() || l >= self.quic.links.len() {
             return;
@@ -878,6 +907,7 @@ impl Worker {
         self.quic.buckets[bucket] = l as u32;
     }
 
+    #[never_panics]
     fn quic_unlist(&mut self, l: usize) {
         if l >= self.quic.links.len() || !self.quic.links[l].listed || self.quic.buckets.is_empty() {
             return;
@@ -909,6 +939,7 @@ impl Worker {
     }
 
     /// One datagram: whose it is, and what it says.
+    #[never_panics]
     fn quic_datagram(&mut self, shared: &Shared, listener: usize, fd: u32, peer: &Address, datagram: &mut [u8]) {
         let header = match packet::parse(datagram, 0, conn::ID) {
             Some(header) => header,
@@ -960,6 +991,7 @@ impl Worker {
     }
 
     /// A client's first datagram: a new connection, if there is room.
+    #[never_panics]
     fn quic_accept(&mut self, shared: &Shared, listener: usize, fd: u32, peer: &Address, datagram: &mut [u8], header: &packet::Header) {
         let (from, to) = (header.destination, header.destination_end);
         if from > to
@@ -1111,6 +1143,7 @@ impl Worker {
     }
 
     /// Gives a connection a datagram that is its own.
+    #[never_panics]
     fn quic_take(&mut self, shared: &Shared, p: usize, datagram: &mut [u8]) {
         if p >= self.conns.len() {
             return;
@@ -1129,6 +1162,7 @@ impl Worker {
     }
 
     /// Reads what a connection has to tell of, until that is nothing.
+    #[never_panics]
     fn quic_events(&mut self, shared: &Shared, p: usize, datagram: &mut [u8]) {
         if p >= self.conns.len() {
             return;
@@ -1158,6 +1192,7 @@ impl Worker {
 
     /// The client's hello is whole. The name it asks for picks the server
     /// whose certificate answers it.
+    #[never_panics]
     fn quic_hello(&mut self, shared: &Shared, p: usize) {
         if p >= self.conns.len() {
             return;
@@ -1203,6 +1238,7 @@ impl Worker {
 
     /// The handshake is done: its memory goes back, and the server's
     /// control stream begins.
+    #[never_panics]
     fn quic_opened(&mut self, p: usize) {
         if p >= self.conns.len() {
             return;
@@ -1246,6 +1282,7 @@ impl Worker {
     // What a connection's packets say about its streams.
 
     /// The slot of a request stream, if it has one.
+    #[never_panics]
     fn h3_find(&mut self, p: usize, l: usize, id: u64) -> Option<usize> {
         if p >= self.conns.len() || l >= self.quic.links.len() {
             return None;
@@ -1279,6 +1316,7 @@ impl Worker {
     }
 
     /// A frame about a stream.
+    #[never_panics]
     fn h3_frame(&mut self, shared: &Shared, p: usize, event: &Event, datagram: &[u8]) {
         if p >= self.conns.len() {
             return;
@@ -1417,6 +1455,7 @@ impl Worker {
     }
 
     /// Forgets a stream that was given up, once it is over both ways.
+    #[never_panics]
     fn h3_after(&mut self, s: usize) {
         if s < self.conns.len()
             && s < self.quic.flows.len()
@@ -1429,6 +1468,7 @@ impl Worker {
     }
 
     /// A frame about one of the client's streams of one way.
+    #[never_panics]
     fn h3_way(&mut self, p: usize, event: &Event, datagram: &[u8]) {
         if p >= self.conns.len() {
             return;
@@ -1539,6 +1579,7 @@ impl Worker {
     }
 
     /// A slot for a request stream that the client has just opened.
+    #[never_panics]
     fn h3_open(&mut self, shared: &Shared, p: usize, id: u64) -> Option<usize> {
         if p >= self.conns.len() {
             return None;
@@ -1630,6 +1671,7 @@ impl Worker {
     /// Whether a stream has room for `count` more bytes of its request,
     /// making it if that can be done by giving up the copy of the request
     /// that is kept for a second try.
+    #[never_panics]
     fn h3_fits(&mut self, s: usize, count: usize) -> bool {
         if s >= self.conns.len() || s >= self.quic.flows.len() {
             return false;
@@ -1678,6 +1720,7 @@ impl Worker {
 
     /// Bytes of a request stream that came in order, and whether they end
     /// it.
+    #[never_panics]
     fn h3_bytes(&mut self, shared: &Shared, p: usize, s: usize, data: &[u8], ends: bool) {
         if p >= self.conns.len() || s >= self.conns.len() || s >= self.quic.flows.len() {
             return;
@@ -1817,6 +1860,7 @@ impl Worker {
 
     /// Reads no more of a request, and says so to a client that is still
     /// sending it.
+    #[never_panics]
     fn h3_deafen(&mut self, s: usize, error: u64) {
         if s >= self.conns.len() || s >= self.quic.flows.len() {
             return;
@@ -1838,6 +1882,7 @@ impl Worker {
     /// Counts one more stream that ended for a fault of the client's or at
     /// its word. A client that does little else loses its connection: each
     /// such stream may have cost a backend a request.
+    #[never_panics]
     fn h3_misuse(&mut self, s: usize) {
         if let Some(p) = self.quic_parent(s) {
             if p >= self.conns.len() {
@@ -1856,6 +1901,7 @@ impl Worker {
     }
 
     /// Gives a stream up both ways, for what the request was.
+    #[never_panics]
     fn h3_reject(&mut self, shared: &Shared, s: usize, error: u64) {
         if s >= self.conns.len() || s >= self.quic.flows.len() {
             return;
@@ -1871,6 +1917,7 @@ impl Worker {
 
     /// A request's field section is all there. `alone` says that the
     /// stream ended with it.
+    #[never_panics]
     fn h3_head(&mut self, shared: &Shared, p: usize, s: usize, alone: bool) {
         if p >= self.conns.len() || s >= self.conns.len() || s >= self.quic.flows.len() {
             return;
@@ -1927,6 +1974,7 @@ impl Worker {
     }
 
     /// Some of a request's content.
+    #[never_panics]
     fn h3_body(&mut self, shared: &Shared, s: usize, part: &[u8]) {
         if s >= self.conns.len() || s >= self.quic.flows.len() {
             return;
@@ -1956,6 +2004,7 @@ impl Worker {
     }
 
     /// A trailer section is all there. It is checked and dropped.
+    #[never_panics]
     fn h3_trailers(&mut self, shared: &Shared, p: usize, s: usize) {
         if p >= self.conns.len() || s >= self.conns.len() || s >= self.quic.flows.len() {
             return;
@@ -1990,6 +2039,7 @@ impl Worker {
     }
 
     /// The request on a stream has ended.
+    #[never_panics]
     fn h3_ended(&mut self, shared: &Shared, s: usize) {
         if s >= self.conns.len() {
             return;
@@ -2010,6 +2060,7 @@ impl Worker {
     /// it sent is waiting to be moved on, so that only more from it can
     /// move anything. A field section is waited for whole, and may be as
     /// long as the window.
+    #[never_panics]
     fn h3_credit(&mut self, p: usize, s: usize) {
         if s >= self.conns.len() || s >= self.quic.flows.len() {
             return;
@@ -2032,6 +2083,7 @@ impl Worker {
     }
 
     /// What became of something that was sent.
+    #[never_panics]
     fn h3_item(&mut self, p: usize, event: &Event) {
         if p >= self.conns.len() {
             return;
@@ -2128,6 +2180,7 @@ impl Worker {
     /// connection next writes. Returns 1 if the client has acknowledged
     /// more since the last time, 0 if not and -1 if the connection is
     /// gone.
+    #[never_panics]
     pub fn h3_flush(&mut self, p: usize, c: usize) -> i8 {
         if p >= self.conns.len() || c >= self.conns.len() || c >= self.quic.flows.len() {
             return -1;
@@ -2159,6 +2212,7 @@ impl Worker {
 
     /// Notes how much of a stream's request body has been sent on, which
     /// is what its window follows.
+    #[never_panics]
     pub fn h3_consumed(&mut self, p: usize, c: usize) {
         if c >= self.conns.len() || c >= self.quic.flows.len() {
             return;
@@ -2176,6 +2230,7 @@ impl Worker {
 
     /// Stages the head that tells a client to send the body it is holding
     /// back. Returns its length.
+    #[never_panics]
     pub fn h3_proceed(&mut self, c: usize) -> u64 {
         if c >= self.conns.len() {
             return 0;
@@ -2201,6 +2256,7 @@ impl Worker {
     /// Takes back what an exchange has written of a response that it will
     /// not give after all. An interim head that the client may have some
     /// of is kept whole, and nothing else can have gone.
+    #[never_panics]
     pub fn h3_rewind(&mut self, c: usize) {
         if c >= self.conns.len() || c >= self.quic.flows.len() {
             return;
@@ -2220,12 +2276,14 @@ impl Worker {
 
     /// Whether what the exchange writes of a stream's response is to be
     /// put in frames as it is written.
+    #[never_panics]
     pub fn h3_wraps(&self, c: usize) -> bool {
         c < self.conns.len() && self.conns[c].kind == STREAM && c < self.quic.flows.len() && self.quic.flows[c].wraps && self.quic_parent(c).is_some()
     }
 
     /// Notes whether the response a stream has begun has content of a
     /// length not known ahead.
+    #[never_panics]
     pub fn h3_responds(&mut self, c: usize, wraps: bool) {
         if c < self.quic.flows.len() {
             self.quic.flows[c].wraps = wraps;
@@ -2233,6 +2291,7 @@ impl Worker {
     }
 
     /// A stream's request has not come in the time there is for one.
+    #[never_panics]
     pub fn h3_late(&mut self, shared: &Shared, s: usize) {
         if s >= self.conns.len() {
             return;
@@ -2250,6 +2309,7 @@ impl Worker {
 
     /// Stages a response of the proxy's own for a stream: a head, and a
     /// body unless the status or the method has none.
+    #[never_panics]
     pub fn h3_local(&mut self, shared: &Shared, c: usize, status: u16, location: usize) {
         if c >= self.conns.len() {
             return;
@@ -2318,6 +2378,7 @@ impl Worker {
     /// What a stream owes its connection as its slot closes. True if the
     /// slot is kept after all, with nothing in it, because the client has
     /// yet to let go of the stream.
+    #[never_panics]
     pub fn h3_lingers(&mut self, s: usize) -> bool {
         let p = match self.quic_parent(s) {
             Some(p) => p,
@@ -2383,6 +2444,7 @@ impl Worker {
     }
 
     /// Takes a stream out of its connection's ring.
+    #[never_panics]
     fn h3_unlink(&mut self, l: usize, s: usize) {
         if l >= self.quic.links.len() || s >= self.conns.len() {
             return;
@@ -2415,6 +2477,7 @@ impl Worker {
 
     /// One turn for a QUIC connection: write what there is to write, end
     /// it if it is over, and ask for the time it next wants.
+    #[never_panics]
     pub fn quic_step(&mut self, shared: &Shared, p: usize) {
         if p >= self.conns.len() {
             return;
@@ -2462,6 +2525,7 @@ impl Worker {
     }
 
     /// Whether a connection has frames of its streams to write.
+    #[never_panics]
     fn quic_wants(&self, l: usize) -> bool {
         if l >= self.quic.links.len() {
             return false;
@@ -2503,6 +2567,7 @@ impl Worker {
 
     /// Writes datagrams for a connection: as many as it may send now, or
     /// as one turn allows.
+    #[never_panics]
     fn quic_send(&mut self, p: usize) {
         if p >= self.conns.len() {
             return;
@@ -2683,6 +2748,7 @@ impl Worker {
 
     /// Tells the client that no new request is taken, and which was the
     /// last that may be. The connection ends with its last stream.
+    #[never_panics]
     pub fn quic_stop(&mut self, p: usize) {
         if p >= self.conns.len() {
             return;
@@ -2711,6 +2777,7 @@ impl Worker {
     }
 
     /// A connection is over: its streams end, and it is forgotten.
+    #[never_panics]
     fn quic_end(&mut self, shared: &Shared, p: usize) {
         if p >= self.conns.len() {
             return;
@@ -2743,6 +2810,7 @@ impl Worker {
     }
 
     /// Gives back what a connection's slot held, as the slot closes.
+    #[never_panics]
     pub fn quic_release(&mut self, p: usize) {
         if p >= self.conns.len() {
             return;

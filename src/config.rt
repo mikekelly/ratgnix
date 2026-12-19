@@ -113,10 +113,12 @@ struct Token {
     line: usize,
 }
 
+#[never_panics]
 fn fail<T>(line: usize, message: &str) -> Result<T, String> {
     Err(format!("line {}: {}", line, message))
 }
 
+#[never_panics]
 fn tokens(source: &[u8]) -> Result<Vec<Token>, String> {
     let mut list = Vec::new();
     let mut line = 1usize;
@@ -194,6 +196,7 @@ struct Parser {
     at: usize,
 }
 
+#[never_panics]
 fn number(text: &[u8]) -> Option<u64> {
     if text.is_empty() || text.len() > 15 {
         return None;
@@ -209,6 +212,7 @@ fn number(text: &[u8]) -> Option<u64> {
 }
 
 /// A time in milliseconds: `500ms`, `10s`, `2m`, `1h`, or bare seconds.
+#[never_panics]
 fn time(text: &[u8]) -> Option<u64> {
     let length = text.len();
     if length > 2 && text[length - 2] == b'm' && text[length - 1] == b's' {
@@ -229,6 +233,7 @@ fn time(text: &[u8]) -> Option<u64> {
 }
 
 /// A size in bytes: `8k`, `1m`, or bare bytes.
+#[never_panics]
 fn size(text: &[u8]) -> Option<u64> {
     let length = text.len();
     if length > 1 {
@@ -244,6 +249,7 @@ fn size(text: &[u8]) -> Option<u64> {
     number(text)
 }
 
+#[never_panics]
 fn port(text: &[u8]) -> Option<u16> {
     match number(text) {
         Some(n) if n >= 1 && n <= 65535 => Some(n as u16),
@@ -251,6 +257,7 @@ fn port(text: &[u8]) -> Option<u16> {
     }
 }
 
+#[never_panics]
 fn ipv4(text: &[u8]) -> Option<[u8; 4]> {
     let mut ip = [0u8; 4];
     let mut part = 0usize;
@@ -285,6 +292,7 @@ fn ipv4(text: &[u8]) -> Option<[u8; 4]> {
     Some(ip)
 }
 
+#[never_panics]
 fn hex(byte: u8) -> Option<u16> {
     match byte {
         b'0'..=b'9' => Some((byte - b'0') as u16),
@@ -295,6 +303,7 @@ fn hex(byte: u8) -> Option<u16> {
 }
 
 /// An IPv6 address in text, with at most one `::` and no embedded IPv4.
+#[never_panics]
 fn ipv6(text: &[u8]) -> Option<[u8; 16]> {
     let mut groups = [0u16; 8];
     let mut count = 0usize;
@@ -371,6 +380,7 @@ fn ipv6(text: &[u8]) -> Option<[u8; 16]> {
 
 /// `PORT`, `IP:PORT`, `*:PORT` or `[IPV6]:PORT`. A bare address takes
 /// `default_port`, if there is one.
+#[never_panics]
 fn address(text: &[u8], default_port: Option<u16>, port_only: bool) -> Option<Address> {
     if port_only {
         if let Some(p) = port(text) {
@@ -396,10 +406,12 @@ fn address(text: &[u8], default_port: Option<u16>, port_only: bool) -> Option<Ad
     Some(Address::v4(ip, p))
 }
 
+#[never_panics]
 fn is_token(text: &[u8]) -> bool {
     !text.is_empty() && text.iter().all(|&b| http::chars::is(b, http::chars::TOKEN))
 }
 
+#[never_panics]
 fn is_value(text: &[u8]) -> bool {
     text.iter().all(|&b| http::chars::is(b, http::chars::VALUE))
         && text.first().map_or(true, |&b| b != b' ' && b != b'\t')
@@ -407,12 +419,14 @@ fn is_value(text: &[u8]) -> bool {
 }
 
 impl Parser {
+    #[never_panics]
     fn line(&self) -> usize {
         if self.at < self.tokens.len() { self.tokens[self.at].line } else { 0 }
     }
 
     /// The arguments of a directive, up to its `;` or `{`, which is consumed.
     /// Returns them with whether a block follows.
+    #[never_panics]
     fn arguments(&mut self) -> Result<(Vec<(Vec<u8>, bool)>, bool), String> {
         let mut list = Vec::new();
         loop {
@@ -438,6 +452,7 @@ impl Parser {
     }
 
     /// The next directive's name, or `None` at the end of the block.
+    #[never_panics]
     fn directive(&mut self, top: bool) -> Result<Option<(Vec<u8>, usize)>, String> {
         if self.at >= self.tokens.len() {
             return if top { Ok(None) } else { fail(0, "missing '}'") };
@@ -463,6 +478,7 @@ impl Parser {
 type Arguments = Vec<(Vec<u8>, bool)>;
 
 /// Checks the shape of a simple directive and returns its only argument.
+#[never_panics]
 fn one(arguments: &Arguments, block: bool, line: usize) -> Result<&[u8], String> {
     if block {
         return fail(line, "unexpected '{'");
@@ -474,6 +490,7 @@ fn one(arguments: &Arguments, block: bool, line: usize) -> Result<&[u8], String>
 }
 
 /// An argument that holds no variable.
+#[never_panics]
 fn plain(argument: &(Vec<u8>, bool), line: usize) -> Result<&[u8], String> {
     if argument.0.contains(&b'$') {
         return fail(line, "variables are not supported here");
@@ -481,6 +498,7 @@ fn plain(argument: &(Vec<u8>, bool), line: usize) -> Result<&[u8], String> {
     Ok(&argument.0)
 }
 
+#[never_panics]
 fn once<T>(slot: &mut Option<T>, value: T, line: usize) -> Result<(), String> {
     if slot.is_some() {
         return fail(line, "duplicate directive");
@@ -489,6 +507,7 @@ fn once<T>(slot: &mut Option<T>, value: T, line: usize) -> Result<(), String> {
     Ok(())
 }
 
+#[never_panics]
 fn in_range(text: &[u8], low: u64, high: u64, line: usize) -> Result<u64, String> {
     match number(text) {
         Some(n) if n >= low && n <= high => Ok(n),
@@ -496,6 +515,7 @@ fn in_range(text: &[u8], low: u64, high: u64, line: usize) -> Result<u64, String
     }
 }
 
+#[never_panics]
 fn a_time(text: &[u8], line: usize) -> Result<u64, String> {
     match time(text) {
         Some(ms) if ms >= 1 && ms <= 86_400_000 => Ok(ms),
@@ -503,6 +523,7 @@ fn a_time(text: &[u8], line: usize) -> Result<u64, String> {
     }
 }
 
+#[never_panics]
 fn switch(text: &[u8], line: usize) -> Result<bool, String> {
     if text == b"on" {
         Ok(true)
@@ -513,6 +534,7 @@ fn switch(text: &[u8], line: usize) -> Result<bool, String> {
     }
 }
 
+#[never_panics]
 fn header(arguments: &Arguments, block: bool, line: usize, variables: bool) -> Result<Set, String> {
     if block || arguments.len() != 2 {
         return fail(line, "expected a name and a value");
@@ -566,6 +588,7 @@ fn header(arguments: &Arguments, block: bool, line: usize, variables: bool) -> R
 /// buffer. Leave room for the incoming head, normalized whitespace, framing,
 /// the default Host and a pending 100 Continue. Dynamic expansions are also
 /// checked by the writer at request time.
+#[never_panics]
 fn check_fields(fields: &[Set], line: usize) -> Result<(), String> {
     let mut left = BUFFER - head::MAX_HEAD - 512;
     for field in fields {
@@ -580,6 +603,7 @@ fn check_fields(fields: &[Set], line: usize) -> Result<(), String> {
 
 /// Exercise the actual serializer with the inherited headers and longest
 /// connection option. This is startup-only scratch space.
+#[never_panics]
 fn check_return(location: &Location, buffer: &mut [u8]) -> Result<(), String> {
     let status = location.status;
     let text = match &location.text {
@@ -611,6 +635,7 @@ struct Times {
     send: Option<u64>,
 }
 
+#[never_panics]
 fn location(parser: &mut Parser, path: Vec<u8>, exact: bool, line: usize) -> Result<Location, String> {
     let mut upstream: Option<Vec<u8>> = None;
     let mut local: Option<(u16, Option<Vec<u8>>)> = None;
@@ -736,6 +761,7 @@ fn location(parser: &mut Parser, path: Vec<u8>, exact: bool, line: usize) -> Res
     })
 }
 
+#[never_panics]
 fn server(parser: &mut Parser, line: usize) -> Result<Server, String> {
     let mut listens: Vec<Listen> = Vec::new();
     let mut names: Vec<Vec<u8>> = Vec::new();
@@ -882,6 +908,7 @@ fn server(parser: &mut Parser, line: usize) -> Result<Server, String> {
     })
 }
 
+#[never_panics]
 fn upstream(parser: &mut Parser, name: Vec<u8>, line: usize) -> Result<Group, String> {
     let mut backends: Vec<Backend> = Vec::new();
     let mut least_conn = false;
@@ -946,6 +973,7 @@ fn upstream(parser: &mut Parser, name: Vec<u8>, line: usize) -> Result<Group, St
     Ok(Group { name, line, backends, least_conn, keepalive: keepalive.unwrap_or(0) })
 }
 
+#[never_panics]
 pub fn parse(source: &[u8]) -> Result<Config, String> {
     let mut parser = Parser { tokens: tokens(source)?, at: 0 };
     let mut workers: Option<usize> = None;
