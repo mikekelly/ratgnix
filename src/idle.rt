@@ -33,13 +33,15 @@ fn capacity(config: &Config) -> usize {
 
 /// Space in the lists and their per-peer heads, excluding slot metadata.
 pub fn bytes(config: &Config) -> usize {
-    let mut count = 0;
+    let mut count = 0usize;
     for group in &config.groups {
         if group.keepalive > 0 {
-            count += group.backends.len();
+            count = count.saturating_add(group.backends.len());
         }
     }
-    count * std::mem::size_of::<u32>() + capacity(config) * std::mem::size_of::<Entry>()
+    count
+        .saturating_mul(std::mem::size_of::<u32>())
+        .saturating_add(capacity(config).saturating_mul(std::mem::size_of::<Entry>()))
 }
 
 impl Index {

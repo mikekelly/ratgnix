@@ -218,10 +218,10 @@ fn stall(state: &mut Session, conn: &mut Conn, reason: u8) {
         state.need_window = state.need_window.saturating_sub(1);
     }
     if reason == FOR_SPACE {
-        state.need_space += 1;
+        state.need_space = state.need_space.saturating_add(1);
     }
     if reason == FOR_CONNECTION {
-        state.need_window += 1;
+        state.need_window = state.need_window.saturating_add(1);
     }
     conn.stalled = reason;
 }
@@ -229,10 +229,14 @@ fn stall(state: &mut Session, conn: &mut Conn, reason: u8) {
 /// Makes `size` bytes free in a connection's output beyond what streams
 /// must leave, if they can be.
 fn room(out: &mut Buf, size: usize) -> bool {
-    if out.space() < size + STREAM_RESERVE {
+    let need = match size.checked_add(STREAM_RESERVE) {
+        Some(need) => need,
+        None => return false,
+    };
+    if out.space() < need {
         out.compact();
     }
-    out.space() >= size + STREAM_RESERVE
+    out.space() >= need
 }
 
 /// Whether a header list asks for a head alone.
@@ -263,7 +267,7 @@ pub fn response_frames(
         h2::respond::head(&mut block, head, response, added);
         (block.length, block.full)
     };
-    if full {
+    if full || size > scratch.len() {
         return false;
     }
     frame::headers(out, stream, &scratch[..size], ends);
@@ -275,6 +279,9 @@ impl Worker {
     /// they aren't, 1 if they are as far as they go, 2 if they are, and 3
     /// if they aren't although they have to be.
     pub fn h2_preface(&self, shared: &Shared, c: usize) -> u8 {
+        if c >= self.conns.len() {
+            return 0;
+        }
         let conn = &self.conns[c];
         if self.sessions.is_empty() || conn.requests != 0 || conn.leading != 0 {
             return 0;
@@ -286,12 +293,21 @@ impl Worker {
             return 0;
         }
         if !agreed {
-            let server = shared.config.listeners[conn.listener as usize].servers[0];
-            if !shared.config.servers[server].http2 {
+            let listener = conn.listener as usize;
+            if listener >= shared.config.listeners.len() || shared.config.listeners[listener].servers.is_empty() {
+                return 0;
+            }
+            let server = shared.config.listeners[listener].servers[0];
+            if server >= shared.config.servers.len() || !shared.config.servers[server].http2 {
                 return 0;
             }
         }
-        let input = &conn.input.mem[conn.input.start..conn.input.end];
+        let start = conn.input.start;
+        let end = conn.input.end;
+        if start > end || end > conn.input.mem.len() {
+            return 0;
+        }
+        let input = &conn.input.mem[start..end];
         let wanted = frame::PREFACE;
         let count = if input.len() < wanted.len() { input.len() } else { wanted.len() };
         let mut i = 0;
@@ -307,6 +323,9 @@ impl Worker {
     /// Turns a client whose input starts with the preface into an HTTP/2
     /// connection, and greets it.
     pub fn h2_start(&mut self, shared: &Shared, p: usize) {
+        if p >= self.conns.len() {
+            return;
+        }
         let session = match self.session_free.pop() {
             Some(session) => session,
             None => {
@@ -314,6 +333,10 @@ impl Worker {
                 return;
             }
         };
+        if (session as usize) >= self.sessions.len() {
+            self.close(p);
+            return;
+        }
         self.sessions[session as usize].reset();
         let conn = &mut self.conns[p];
         conn.kind = H2;
@@ -326,7 +349,9 @@ impl Worker {
             frame::greeting(&mut writer, MAX_STREAMS, STREAM_WINDOW as u32, hpack::MAX_LIST as u32);
             writer.length
         };
-        self.h2_put(p, &bytes[..length]);
+        if length <= bytes.len() {
+            self.h2_put(p, &bytes[..length]);
+        }
         if self.stopping {
             // It was let in before the worker was told to stop, and only
             // now says what it speaks. It is told what every other
@@ -338,6 +363,9 @@ impl Worker {
 
     /// The connection a stream belongs to, if it is still there.
     fn parent_of(&self, s: usize) -> Option<usize> {
+        if s >= self.conns.len() {
+            return None;
+        }
         let conn = &self.conns[s];
         let p = conn.parent as usize;
         if p < self.conns.len()
@@ -353,7 +381,13 @@ impl Worker {
 
     /// Makes `size` bytes free in a connection's output, if they can be.
     fn h2_room(&mut self, p: usize, size: usize) -> bool {
+        if p >= self.conns.len() {
+            return false;
+        }
         self.attach(p);
+        if p >= self.conns.len() {
+            return false;
+        }
         let out = &mut self.conns[p].output;
         if out.space() < size {
             out.compact();
@@ -363,19 +397,32 @@ impl Worker {
 
     /// Whether a connection's output has room worth waking a stream for.
     fn h2_spare(&self, p: usize) -> bool {
+        if p >= self.conns.len() {
+            return false;
+        }
         let out = &self.conns[p].output;
-        out.mem.len() - out.len() >= STREAM_RESERVE + frame::HEADER + SMALLEST
+        out.mem.len().saturating_sub(out.len()) >= STREAM_RESERVE + frame::HEADER + SMALLEST
     }
 
     /// Appends whole frames to a connection's output. There is always room
     /// for what the reserves were kept for. If there isn't, the connection
     /// can't be kept in step, and it is closed.
     fn h2_put(&mut self, p: usize, bytes: &[u8]) {
+        if p >= self.conns.len() {
+            return;
+        }
         if !self.h2_room(p, bytes.len()) {
+            if p >= self.conns.len() {
+                return;
+            }
             let session = self.conns[p].session as usize;
-            self.sessions[session].broken = true;
-        } else {
+            if session < self.sessions.len() {
+                self.sessions[session].broken = true;
+            }
+        } else if p < self.conns.len() && self.conns[p].output.space() >= bytes.len() {
             self.conns[p].output.put(bytes);
+        } else {
+            return;
         }
         self.enqueue(p);
     }
@@ -387,7 +434,7 @@ impl Worker {
             frame::rst_stream(&mut writer, stream, code);
             (writer.length, writer.full)
         };
-        if !full {
+        if !full && length <= bytes.len() {
             self.h2_put(p, &bytes[..length]);
         }
     }
@@ -399,7 +446,7 @@ impl Worker {
             frame::window_update(&mut writer, stream, increment);
             (writer.length, writer.full)
         };
-        if !full {
+        if !full && length <= bytes.len() {
             self.h2_put(p, &bytes[..length]);
         }
     }
@@ -407,7 +454,14 @@ impl Worker {
     /// Says that no new stream will be taken. The connection ends once
     /// those that are open have ended.
     pub fn h2_goaway(&mut self, p: usize, code: u32) {
-        let session = &mut self.sessions[self.conns[p].session as usize];
+        if p >= self.conns.len() {
+            return;
+        }
+        let session_idx = self.conns[p].session as usize;
+        if session_idx >= self.sessions.len() {
+            return;
+        }
+        let session = &mut self.sessions[session_idx];
         if !session.closing {
             session.promised = session.last_stream;
         }
@@ -419,15 +473,26 @@ impl Worker {
             frame::goaway(&mut writer, last, code);
             writer.length
         };
-        self.h2_put(p, &bytes[..length]);
+        if length <= bytes.len() {
+            self.h2_put(p, &bytes[..length]);
+        }
     }
 
     /// Ends every stream of a connection without a word to the client:
     /// the caller says what there is to say for the connection as a whole.
     fn h2_drop_streams(&mut self, shared: &Shared, p: usize) {
+        if p >= self.conns.len() {
+            return;
+        }
         let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            return;
+        }
         let mut count = 0;
         loop {
+            if session >= self.sessions.len() {
+                return;
+            }
             let first = self.sessions[session].first;
             if first == NONE || (first as usize) >= self.conns.len() || count > MAX_STREAMS {
                 break;
@@ -437,6 +502,9 @@ impl Worker {
             self.release_backend(shared, s, false);
             self.close(s);
             count += 1;
+        }
+        if session >= self.sessions.len() {
+            return;
         }
         let state = &mut self.sessions[session];
         state.first = NONE;
@@ -449,12 +517,18 @@ impl Worker {
     /// A connection error: every stream ends, the client is told why, and
     /// the connection closes once that is written.
     fn h2_fail(&mut self, shared: &Shared, p: usize, code: u32) {
+        if p >= self.conns.len() {
+            return;
+        }
         let session = self.conns[p].session as usize;
-        if self.sessions[session].failed {
+        if session >= self.sessions.len() || self.sessions[session].failed {
             return;
         }
         self.h2_drop_streams(shared, p);
         self.h2_goaway(p, code);
+        if session >= self.sessions.len() || p >= self.conns.len() {
+            return;
+        }
         let state = &mut self.sessions[session];
         state.failed = true;
         state.block_open = false;
@@ -472,6 +546,9 @@ impl Worker {
 
     /// Gives a connection's session back as its slot closes.
     pub fn session_release(&mut self, p: usize) {
+        if p >= self.conns.len() {
+            return;
+        }
         let session = self.conns[p].session;
         if (session as usize) < self.sessions.len() {
             self.session_free.push(session);
@@ -481,7 +558,14 @@ impl Worker {
 
     /// The open stream with an identifier, if there is one.
     fn h2_find(&self, p: usize, stream: u32) -> Option<usize> {
-        let first = self.sessions[self.conns[p].session as usize].first;
+        if p >= self.conns.len() {
+            return None;
+        }
+        let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            return None;
+        }
+        let first = self.sessions[session].first;
         let mut at = first;
         let mut count = 0;
         while at != NONE && (at as usize) < self.conns.len() && count <= MAX_STREAMS {
@@ -501,7 +585,13 @@ impl Worker {
     /// Gives one stream that is waiting for `reason` its turn. The ring
     /// then starts after it, so that no stream is always served first.
     fn h2_wake(&mut self, p: usize, reason: u8) {
+        if p >= self.conns.len() {
+            return;
+        }
         let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            return;
+        }
         let first = self.sessions[session].first;
         let mut at = first;
         let mut count = 0;
@@ -526,7 +616,14 @@ impl Worker {
     /// is still space or window to be had, one more waiting stream is woken.
     /// One at a time, so that a client can't buy many steps with one frame.
     fn h2_pass(&mut self, p: usize) {
-        let state = &self.sessions[self.conns[p].session as usize];
+        if p >= self.conns.len() {
+            return;
+        }
+        let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            return;
+        }
+        let state = &self.sessions[session];
         let space = state.need_space > 0;
         let window = state.need_window > 0 && state.send_window > 0;
         if space && self.h2_spare(p) {
@@ -541,7 +638,13 @@ impl Worker {
     /// stream.
     pub fn stream_holds(&self, s: usize) -> bool {
         match self.parent_of(s) {
-            Some(p) => self.sessions[self.conns[p].session as usize].blocked == s as u32,
+            Some(p) => {
+                if p >= self.conns.len() {
+                    return false;
+                }
+                let session = self.conns[p].session as usize;
+                session < self.sessions.len() && self.sessions[session].blocked == s as u32
+            }
             None => false,
         }
     }
@@ -549,8 +652,11 @@ impl Worker {
     /// Lets a connection read on, if it was waiting for this stream.
     pub fn stream_unblock(&mut self, s: usize) {
         if let Some(p) = self.parent_of(s) {
+            if p >= self.conns.len() {
+                return;
+            }
             let session = self.conns[p].session as usize;
-            if self.sessions[session].blocked == s as u32 {
+            if session < self.sessions.len() && self.sessions[session].blocked == s as u32 {
                 self.sessions[session].blocked = NONE;
                 self.enqueue(p);
             }
@@ -560,7 +666,14 @@ impl Worker {
     /// Counts one more stream that ended for a fault of the client's or at
     /// its word. A client that does little else is told to stop.
     fn h2_misuse(&mut self, shared: &Shared, p: usize) -> u8 {
-        let state = &mut self.sessions[self.conns[p].session as usize];
+        if p >= self.conns.len() {
+            return STOP;
+        }
+        let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            return STOP;
+        }
+        let state = &mut self.sessions[session];
         state.resets = state.resets.saturating_add(1);
         if state.resets > RESETS.saturating_add(state.completed.saturating_mul(2)) {
             self.h2_fail(shared, p, frame::ENHANCE_YOUR_CALM);
@@ -571,8 +684,14 @@ impl Worker {
 
     /// Ends a stream for a fault of the client's in that stream alone.
     fn stream_error(&mut self, shared: &Shared, p: usize, s: usize, code: u32) -> u8 {
+        if s >= self.conns.len() {
+            return STOP;
+        }
         let stream = self.conns[s].stream;
         self.h2_rst(p, stream, code);
+        if s >= self.conns.len() {
+            return STOP;
+        }
         self.conns[s].reset = true;
         self.release_backend(shared, s, false);
         self.close(s);
@@ -587,7 +706,13 @@ impl Worker {
             Some(p) => p,
             None => return,
         };
+        if p >= self.conns.len() || s >= self.conns.len() {
+            return;
+        }
         let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            return;
+        }
         stall(&mut self.sessions[session], &mut self.conns[s], RUNNING);
         let conn = &self.conns[s];
         let stream = conn.stream;
@@ -645,11 +770,17 @@ impl Worker {
             Some(p) => p,
             None => return -1,
         };
+        if p >= self.conns.len() || c >= self.conns.len() {
+            return -1;
+        }
         let session = self.conns[p].session as usize;
-        if self.sessions[session].broken || self.sessions[session].failed {
+        if session >= self.sessions.len() || self.sessions[session].broken || self.sessions[session].failed {
             return -1;
         }
         self.attach(p);
+        if p >= self.conns.len() || c >= self.conns.len() || session >= self.sessions.len() {
+            return -1;
+        }
         let mut out = std::mem::replace(&mut self.conns[p].output, Buf::empty());
         let state = &mut self.sessions[session];
         let conn = &mut self.conns[c];
@@ -670,7 +801,7 @@ impl Worker {
                 };
                 if !full {
                     out.end = length;
-                    conn.recv_window += conn.credit;
+                    conn.recv_window = conn.recv_window.saturating_add(conn.credit);
                     progress = true;
                 }
                 conn.credit = 0;
@@ -684,11 +815,19 @@ impl Worker {
         if framed > 0 && reason == RUNNING {
             if room(&mut out, framed) {
                 let start = conn.output.start;
-                out.put(&conn.output.mem[start..start + framed]);
-                conn.output.consume(framed);
-                conn.framed = 0;
-                moved += framed;
-                progress = true;
+                if start <= conn.output.end
+                    && conn.output.end <= conn.output.mem.len()
+                    && framed <= conn.output.end - start
+                    && out.space() >= framed
+                {
+                    out.put(&conn.output.mem[start..start + framed]);
+                    conn.output.consume(framed);
+                    conn.framed = 0;
+                    moved = moved.saturating_add(framed);
+                    progress = true;
+                } else {
+                    reason = FOR_SPACE;
+                }
             } else {
                 reason = FOR_SPACE;
             }
@@ -702,7 +841,14 @@ impl Worker {
                 break;
             }
             let least = if left < SMALLEST { left } else { SMALLEST };
-            if !room(&mut out, frame::HEADER + least) {
+            let need = match frame::HEADER.checked_add(least) {
+                Some(need) => need,
+                None => {
+                    reason = FOR_SPACE;
+                    break;
+                }
+            };
+            if !room(&mut out, need) || out.space() < STREAM_RESERVE + frame::HEADER {
                 reason = FOR_SPACE;
                 break;
             }
@@ -733,6 +879,10 @@ impl Worker {
             let last = ends && size == left;
             let end = out.end;
             let start = conn.output.start;
+            if start > conn.output.end || conn.output.end > conn.output.mem.len() || size > conn.output.end - start {
+                reason = FOR_SPACE;
+                break;
+            }
             let (length, full) = {
                 let mut writer = Writer::new(&mut out.mem, end);
                 frame::put_header(&mut writer, size, frame::DATA, if last { frame::END_STREAM } else { 0 }, conn.stream);
@@ -745,11 +895,11 @@ impl Worker {
             }
             out.end = length;
             conn.output.consume(size);
-            conn.send_window -= size as i64;
-            state.send_window -= size as i64;
+            conn.send_window = conn.send_window.saturating_sub(size as i64);
+            state.send_window = state.send_window.saturating_sub(size as i64);
             state.useful = state.useful.saturating_add(size as u64);
             state.noise = state.noise.saturating_sub((size as u64).saturating_mul(8));
-            moved += size;
+            moved = moved.saturating_add(size);
             progress = true;
             if last {
                 conn.end_queued = true;
@@ -782,6 +932,9 @@ impl Worker {
             self.h3_consumed(p, c);
             return;
         }
+        if c >= self.conns.len() {
+            return;
+        }
         let conn = &mut self.conns[c];
         let total = conn.request_body.total;
         if total <= conn.credited {
@@ -799,13 +952,22 @@ impl Worker {
         if self.quic_parent(c).is_some() {
             return self.h3_proceed(c);
         }
+        if c >= self.conns.len() {
+            return 0;
+        }
         self.attach(c);
+        if c >= self.conns.len() {
+            return 0;
+        }
         let mut block = [0u8; 8];
         let size = {
             let mut inner = Writer::new(&mut block, 0);
             h2::respond::proceed(&mut inner);
             inner.length
         };
+        if size > block.len() {
+            return 0;
+        }
         let conn = &mut self.conns[c];
         let end = conn.output.end;
         let (length, full) = {
@@ -817,7 +979,7 @@ impl Worker {
             return 0;
         }
         conn.output.end = length;
-        conn.framed += length - end;
+        conn.framed = conn.framed.saturating_add(length - end);
         (length - end) as u64
     }
 
@@ -828,11 +990,26 @@ impl Worker {
             self.h3_local(shared, c, status, location);
             return;
         }
+        if c >= self.conns.len() {
+            return;
+        }
         self.attach(c);
         self.stream_unblock(c);
-        let server = &shared.config.servers[self.conns[c].server as usize];
+        if c >= self.conns.len() {
+            return;
+        }
+        let server_idx = self.conns[c].server as usize;
+        if server_idx >= shared.config.servers.len() {
+            self.close(c);
+            return;
+        }
+        let server = &shared.config.servers[server_idx];
         let none: &[Set] = &[];
         let (text, added) = if location != usize::MAX {
+            if location >= server.locations.len() {
+                self.close(c);
+                return;
+            }
             let found = &server.locations[location];
             let text = match &found.text {
                 Some(text) => Some(text.as_slice()),
@@ -845,14 +1022,14 @@ impl Worker {
         let phrase = emit::reason(status);
         let length = match text {
             Some(body) => body.len(),
-            None => phrase.len() + 1,
+            None => phrase.len().saturating_add(1),
         };
         let (size, overflow) = {
             let mut block = Writer::new(&mut self.block, 0);
             h2::respond::local(&mut block, status, length, &self.date, added);
             (block.length, block.full)
         };
-        if overflow {
+        if overflow || size > self.block.len() {
             self.close(c);
             return;
         }
@@ -879,7 +1056,7 @@ impl Worker {
             return;
         }
         conn.output.end = length;
-        conn.framed += framed - end;
+        conn.framed = conn.framed.saturating_add(framed - end);
         conn.response_done = true;
         conn.end_queued = !with_body;
         conn.state = FLUSH;
@@ -890,6 +1067,9 @@ impl Worker {
     /// One turn for an HTTP/2 connection: write what is queued, read, and
     /// handle the frames that are whole.
     pub fn h2_step(&mut self, shared: &Shared, p: usize) {
+        if p >= self.conns.len() {
+            return;
+        }
         if self.conns[p].state == LINGER {
             self.linger(p);
             return;
@@ -900,6 +1080,9 @@ impl Worker {
             return;
         }
         self.attach(p);
+        if p >= self.conns.len() || session >= self.sessions.len() {
+            return;
+        }
         if self.sessions[session].abusive {
             self.h2_fail(shared, p, frame::ENHANCE_YOUR_CALM);
         }
@@ -909,6 +1092,9 @@ impl Worker {
             rounds += 1;
             let mut progress = false;
             let wrote = self.flush(p);
+            if p >= self.conns.len() || session >= self.sessions.len() {
+                return;
+            }
             if wrote < 0 || self.sessions[session].broken {
                 self.h2_shut(shared, p);
                 return;
@@ -919,6 +1105,9 @@ impl Worker {
                 if self.sessions[session].need_space > 0 && self.h2_spare(p) {
                     self.h2_wake(p, FOR_SPACE);
                 }
+            }
+            if p >= self.conns.len() || session >= self.sessions.len() {
+                return;
             }
             let over = self.sessions[session].closing && self.sessions[session].streams == 0;
             if over {
@@ -933,7 +1122,7 @@ impl Worker {
                     self.conns[p].input.start = 0;
                     self.conns[p].input.end = 0;
                     let filled = self.fill(p);
-                    if filled < 0 || self.conns[p].eof {
+                    if p >= self.conns.len() || filled < 0 || self.conns[p].eof {
                         self.h2_shut(shared, p);
                         return;
                     }
@@ -946,7 +1135,7 @@ impl Worker {
                     self.conns[p].input.compact();
                 }
                 let filled = self.fill(p);
-                if filled < 0 || self.conns[p].eof {
+                if p >= self.conns.len() || filled < 0 || self.conns[p].eof {
                     // The client is gone, and with it anyone to answer.
                     self.h2_shut(shared, p);
                     return;
@@ -957,7 +1146,7 @@ impl Worker {
                 if self.h2_frames(shared, p) {
                     progress = true;
                 }
-                if self.sessions[session].broken {
+                if session >= self.sessions.len() || self.sessions[session].broken {
                     self.h2_shut(shared, p);
                     return;
                 }
@@ -977,9 +1166,24 @@ impl Worker {
     /// for: the client to read, the rest of a frame or of a header block,
     /// or a first stream.
     fn h2_deadline(&mut self, shared: &Shared, p: usize, wrote: bool) {
-        let session = &mut self.sessions[self.conns[p].session as usize];
+        if p >= self.conns.len() {
+            return;
+        }
+        let session_idx = self.conns[p].session as usize;
+        if session_idx >= self.sessions.len() {
+            return;
+        }
+        let listener = self.conns[p].listener as usize;
+        if listener >= shared.config.listeners.len() || shared.config.listeners[listener].servers.is_empty() {
+            return;
+        }
+        let server_idx = shared.config.listeners[listener].servers[0];
+        if server_idx >= shared.config.servers.len() {
+            return;
+        }
+        let session = &mut self.sessions[session_idx];
         let conn = &mut self.conns[p];
-        let server = &shared.config.servers[shared.config.listeners[conn.listener as usize].servers[0]];
+        let server = &shared.config.servers[server_idx];
         let sending = conn.unsent();
         let reading = session.partial || session.block_open || !session.prefaced;
         let idle = session.streams == 0 && !reading;
@@ -1002,6 +1206,9 @@ impl Worker {
 
     /// A connection has waited too long.
     pub fn h2_expire(&mut self, shared: &Shared, p: usize) {
+        if p >= self.conns.len() {
+            return;
+        }
         let session = self.conns[p].session as usize;
         if session >= self.sessions.len() {
             self.close(p);
@@ -1020,10 +1227,16 @@ impl Worker {
     /// Handles the whole frames in a connection's input. Returns whether
     /// any was handled.
     fn h2_frames(&mut self, shared: &Shared, p: usize) -> bool {
+        if p >= self.conns.len() {
+            return false;
+        }
         let session = self.conns[p].session as usize;
         let mut progress = false;
         let mut count = 0;
         loop {
+            if p >= self.conns.len() || session >= self.sessions.len() {
+                break;
+            }
             let state = &self.sessions[session];
             if state.failed || state.broken || state.blocked != NONE {
                 break;
@@ -1035,9 +1248,15 @@ impl Worker {
             if !self.h2_room(p, FRAME_RESERVE) {
                 break;
             }
+            if p >= self.conns.len() || session >= self.sessions.len() {
+                break;
+            }
             let conn = &self.conns[p];
             let start = conn.input.start;
             let end = conn.input.end;
+            if start > end || end > conn.input.mem.len() {
+                break;
+            }
             let header = match frame::header(&conn.input.mem[start..end]) {
                 Some(header) => header,
                 None => {
@@ -1053,7 +1272,7 @@ impl Worker {
                     error = Some(frame::PROTOCOL_ERROR);
                 } else if state.block_open != continues || (continues && header.stream != state.block_stream) {
                     error = Some(frame::PROTOCOL_ERROR);
-                } else if continues && state.block_len + header.length > MAX_BLOCK {
+                } else if continues && (header.length > MAX_BLOCK || state.block_len > MAX_BLOCK - header.length) {
                     error = Some(frame::ENHANCE_YOUR_CALM);
                 }
             }
@@ -1061,7 +1280,13 @@ impl Worker {
                 self.h2_fail(shared, p, code);
                 return true;
             }
-            let size = frame::HEADER + header.length;
+            let size = match frame::HEADER.checked_add(header.length) {
+                Some(size) => size,
+                None => {
+                    self.h2_fail(shared, p, frame::FRAME_SIZE_ERROR);
+                    return true;
+                }
+            };
             if end - start < size {
                 // The rest hasn't come. It fits once what is here starts
                 // the buffer.
@@ -1097,7 +1322,7 @@ impl Worker {
             if step == WAIT {
                 break;
             }
-            if step == STOP || self.sessions[session].failed {
+            if p >= self.conns.len() || session >= self.sessions.len() || step == STOP || self.sessions[session].failed {
                 return true;
             }
             self.conns[p].input.consume(size);
@@ -1119,18 +1344,24 @@ impl Worker {
     /// window back in large steps: each stream's own window is what bounds
     /// memory. Returns false if the connection failed.
     fn h2_counted(&mut self, shared: &Shared, p: usize, length: usize) -> bool {
+        if p >= self.conns.len() {
+            return false;
+        }
         let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            return false;
+        }
         let state = &mut self.sessions[session];
-        state.recv_window -= length as i64;
-        if state.recv_window < 0 {
+        if length > frame::MAX_PAYLOAD || state.recv_window < length as i64 {
             self.h2_fail(shared, p, frame::FLOW_CONTROL_ERROR);
             return false;
         }
-        state.credit += length as i64;
+        state.recv_window -= length as i64;
+        state.credit = state.credit.saturating_add(length as i64);
         if state.credit >= CREDIT_STEP {
-            let credit = state.credit;
+            let credit = state.credit.min(frame::MAX_WINDOW);
             state.credit = 0;
-            state.recv_window += credit;
+            state.recv_window = state.recv_window.saturating_add(credit);
             self.h2_window_update(p, 0, credit as u32);
         }
         true
@@ -1139,11 +1370,14 @@ impl Worker {
     /// Makes room in a stream's input for `count` more bytes of body, if
     /// that can be done by giving up the copy kept for a second try.
     fn stream_fits(&mut self, s: usize, count: usize) -> bool {
+        if s >= self.conns.len() {
+            return false;
+        }
         let conn = &mut self.conns[s];
         if conn.input.space() >= count {
             return true;
         }
-        if conn.cursor > conn.input.end {
+        if conn.cursor > conn.input.end || conn.input.end > conn.input.mem.len() {
             return false;
         }
         if conn.retained && conn.cursor <= conn.head_len {
@@ -1151,7 +1385,7 @@ impl Worker {
             return false;
         }
         let keep = conn.input.end - conn.cursor;
-        if keep + count > conn.input.mem.len() {
+        if keep > conn.input.mem.len() || count > conn.input.mem.len() - keep {
             return false;
         }
         conn.input.mem.copy_within(conn.cursor..conn.input.end, 0);
@@ -1165,6 +1399,9 @@ impl Worker {
 
     /// The request on a stream has ended, with or without a body.
     fn stream_ended(&mut self, shared: &Shared, p: usize, s: usize) -> u8 {
+        if s >= self.conns.len() {
+            return STOP;
+        }
         let conn = &mut self.conns[s];
         if conn.has_declared && conn.received != conn.declared {
             // Shorter than it said. The backend must not take it for whole.
@@ -1177,12 +1414,25 @@ impl Worker {
     }
 
     fn h2_data(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
+        if p >= self.conns.len() {
+            return STOP;
+        }
         let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            return STOP;
+        }
         let length = header.length;
-        let found = frame::content(&self.conns[p].input.mem[at..at + length], header.flags, false);
+        let payload_end = match at.checked_add(length) {
+            Some(end) if end <= self.conns[p].input.mem.len() => end,
+            _ => {
+                self.h2_fail(shared, p, frame::FRAME_SIZE_ERROR);
+                return STOP;
+            }
+        };
+        let found = frame::content(&self.conns[p].input.mem[at..payload_end], header.flags, false);
         let (from, to) = match found {
-            Some((start, end)) => (at + start, at + end),
-            None => {
+            Some((start, end)) if start <= end && end <= length => (at + start, at + end),
+            _ => {
                 self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
                 return STOP;
             }
@@ -1190,8 +1440,8 @@ impl Worker {
         let count = to - from;
         let ends = header.flags & frame::END_STREAM != 0;
         let s = match self.h2_find(p, header.stream) {
-            Some(s) => s,
-            None => {
+            Some(s) if s < self.conns.len() => s,
+            _ => {
                 let state = &self.sessions[session];
                 if header.stream > state.last_stream {
                     self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
@@ -1215,15 +1465,26 @@ impl Worker {
         // Until the client has read this server's settings, it may send
         // what the default window allows.
         let floor = if self.sessions[session].acked { 0 } else { STREAM_WINDOW - DEFAULT_WINDOW };
-        if self.conns[s].recv_window - (length as i64) < floor {
-            if !self.h2_counted(shared, p, length) {
-                return STOP;
+        let after_window = if length <= frame::MAX_PAYLOAD {
+            self.conns[s].recv_window.checked_sub(length as i64)
+        } else {
+            None
+        };
+        match after_window {
+            Some(next) if next >= floor => {}
+            _ => {
+                if !self.h2_counted(shared, p, length) {
+                    return STOP;
+                }
+                return self.stream_error(shared, p, s, frame::FLOW_CONTROL_ERROR);
             }
-            return self.stream_error(shared, p, s, frame::FLOW_CONTROL_ERROR);
         }
         // A stream that the proxy itself is answering has no use for a body.
         let wanted = self.conns[s].state == EXCHANGE && count > 0;
         if wanted && !self.stream_fits(s, count) {
+            if session >= self.sessions.len() || s >= self.conns.len() {
+                return STOP;
+            }
             // The frame waits here until the stream has moved its body on.
             self.sessions[session].blocked = s as u32;
             if self.conns[s].response_done {
@@ -1236,21 +1497,28 @@ impl Worker {
         if !self.h2_counted(shared, p, length) {
             return STOP;
         }
+        if p >= self.conns.len() || s >= self.conns.len() || session >= self.sessions.len() {
+            return STOP;
+        }
         let conn = &mut self.conns[s];
-        conn.recv_window -= length as i64;
+        conn.recv_window = conn.recv_window.saturating_sub(length as i64);
         conn.received = conn.received.saturating_add(count as u64);
         if conn.has_declared && conn.received > conn.declared {
             return self.stream_error(shared, p, s, frame::PROTOCOL_ERROR);
         }
         // Padding is used up as it comes.
-        conn.credit += (length - count) as i64;
+        conn.credit = conn.credit.saturating_add((length - count) as i64);
         if wanted {
-            let mut input = std::mem::replace(&mut self.conns[s].input, Buf::empty());
-            input.put(&self.conns[p].input.mem[from..to]);
-            self.conns[s].input = input;
-            self.conns[s].fed = true;
-            let state = &mut self.sessions[session];
-            state.useful = state.useful.saturating_add(count as u64);
+            if from <= to && to <= self.conns[p].input.mem.len() && self.conns[s].input.space() >= to - from {
+                let mut input = std::mem::replace(&mut self.conns[s].input, Buf::empty());
+                input.put(&self.conns[p].input.mem[from..to]);
+                self.conns[s].input = input;
+                self.conns[s].fed = true;
+                let state = &mut self.sessions[session];
+                state.useful = state.useful.saturating_add(count as u64);
+            } else {
+                return self.stream_error(shared, p, s, frame::INTERNAL_ERROR);
+            }
         }
         if ends {
             return self.stream_ended(shared, p, s);
@@ -1264,18 +1532,31 @@ impl Worker {
     }
 
     fn h2_headers(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
+        if p >= self.conns.len() {
+            return STOP;
+        }
         let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            return STOP;
+        }
+        let payload_end = match at.checked_add(header.length) {
+            Some(end) if end <= self.conns[p].input.mem.len() => end,
+            _ => {
+                self.h2_fail(shared, p, frame::FRAME_SIZE_ERROR);
+                return STOP;
+            }
+        };
         let found = {
-            let payload = &self.conns[p].input.mem[at..at + header.length];
+            let payload = &self.conns[p].input.mem[at..payload_end];
             match frame::content(payload, header.flags, true) {
-                Some((start, end)) => {
+                Some((start, end)) if start <= end && end <= header.length => {
                     // A stream that depends on itself is an error in it.
                     let depends = header.flags & frame::HAS_PRIORITY != 0
                         && start >= 5
                         && frame::word(payload, start - 5) & 0x7fff_ffff == header.stream;
                     Some((at + start, at + end, depends))
                 }
-                None => None,
+                _ => None,
             }
         };
         let (from, to, bad) = match found {
@@ -1294,7 +1575,7 @@ impl Worker {
         if state.block.len() != MAX_BLOCK {
             state.block.resize(MAX_BLOCK, 0u8);
         }
-        if length > state.block.len() {
+        if length > state.block.len() || from > to || to > self.conns[p].input.mem.len() {
             self.h2_fail(shared, p, frame::ENHANCE_YOUR_CALM);
             return STOP;
         }
@@ -1309,16 +1590,32 @@ impl Worker {
     }
 
     fn h2_continuation(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
+        if p >= self.conns.len() {
+            return STOP;
+        }
         let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            return STOP;
+        }
         let state = &mut self.sessions[session];
         let have = state.block_len;
         let length = header.length;
-        state.block_frames += 1;
-        if have + length > state.block.len() || state.block_frames > MAX_BLOCK_FRAMES {
+        state.block_frames = state.block_frames.saturating_add(1);
+        if have > state.block.len()
+            || length > state.block.len() - have
+            || state.block_frames > MAX_BLOCK_FRAMES
+        {
             self.h2_fail(shared, p, frame::ENHANCE_YOUR_CALM);
             return STOP;
         }
-        state.block[have..have + length].copy_from_slice(&self.conns[p].input.mem[at..at + length]);
+        let src_end = match at.checked_add(length) {
+            Some(end) if end <= self.conns[p].input.mem.len() => end,
+            _ => {
+                self.h2_fail(shared, p, frame::FRAME_SIZE_ERROR);
+                return STOP;
+            }
+        };
+        state.block[have..have + length].copy_from_slice(&self.conns[p].input.mem[at..src_end]);
         state.block_len = have + length;
         if header.flags & frame::END_HEADERS == 0 {
             return NEXT;
@@ -1331,15 +1628,29 @@ impl Worker {
     /// A whole header block: a new request, or the trailers of one. It is
     /// decoded whatever becomes of it, so that the table stays the client's.
     fn h2_block(&mut self, shared: &Shared, p: usize, stream: u32, ends: bool, bad: bool, range: Option<(usize, usize)>) -> u8 {
+        if p >= self.conns.len() {
+            return STOP;
+        }
         let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            return STOP;
+        }
         let (status, size) = {
             let state = &mut self.sessions[session];
             match range {
                 Some((from, to)) => {
+                    if from > to || to > self.conns[p].input.mem.len() {
+                        self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
+                        return STOP;
+                    }
                     (hpack::decode(&self.conns[p].input.mem[from..to], &mut state.table, &mut self.list), to - from)
                 }
                 None => {
                     let length = state.block_len;
+                    if length > state.block.len() {
+                        self.h2_fail(shared, p, frame::ENHANCE_YOUR_CALM);
+                        return STOP;
+                    }
                     (hpack::decode(&state.block[..length], &mut state.table, &mut self.list), length)
                 }
             }
@@ -1350,6 +1661,9 @@ impl Worker {
             return STOP;
         }
         if let Some(s) = self.h2_find(p, stream) {
+            if s >= self.conns.len() {
+                return STOP;
+            }
             // An open stream: these are trailers, which must end it.
             if self.conns[s].ended {
                 return self.stream_error(shared, p, s, frame::STREAM_CLOSED);
@@ -1357,9 +1671,15 @@ impl Worker {
             if !ends || bad || !h2::request::valid_trailers(&self.list) {
                 return self.stream_error(shared, p, s, frame::PROTOCOL_ERROR);
             }
+            if session >= self.sessions.len() {
+                return STOP;
+            }
             let state = &mut self.sessions[session];
             state.useful = state.useful.saturating_add(size as u64);
             return self.stream_ended(shared, p, s);
+        }
+        if session >= self.sessions.len() {
+            return STOP;
         }
         let state = &mut self.sessions[session];
         if stream <= state.last_stream {
@@ -1389,12 +1709,28 @@ impl Worker {
             self.evict_idle();
         }
         let s = match self.free.pop() {
-            Some(s) => s as usize,
-            None => {
+            Some(s) if (s as usize) < self.conns.len() => s as usize,
+            _ => {
                 self.h2_rst(p, stream, frame::REFUSED_STREAM);
                 return NEXT;
             }
         };
+        if p >= self.conns.len() || session >= self.sessions.len() {
+            self.free.push(s as u32);
+            return STOP;
+        }
+        let listener = self.conns[p].listener as usize;
+        if listener >= shared.config.listeners.len() || shared.config.listeners[listener].servers.is_empty() {
+            self.free.push(s as u32);
+            self.h2_rst(p, stream, frame::REFUSED_STREAM);
+            return NEXT;
+        }
+        let server_idx = shared.config.listeners[listener].servers[0];
+        if server_idx >= shared.config.servers.len() {
+            self.free.push(s as u32);
+            self.h2_rst(p, stream, frame::REFUSED_STREAM);
+            return NEXT;
+        }
 
         let generation = self.conns[s].generation;
         let mut conn = Conn::new();
@@ -1407,7 +1743,7 @@ impl Worker {
         conn.listener = self.conns[p].listener;
         conn.remote = self.conns[p].remote;
         conn.remote_len = self.conns[p].remote_len;
-        conn.server = shared.config.listeners[conn.listener as usize].servers[0] as u16;
+        conn.server = server_idx as u16;
         conn.parent = p as u32;
         conn.parent_generation = self.conns[p].generation;
         conn.stream = stream;
@@ -1416,7 +1752,10 @@ impl Worker {
         conn.ended = ends;
         conn.to_head = asks_head(&self.list);
         let first = self.sessions[session].first;
-        if first == NONE || (first as usize) >= self.conns.len() {
+        if first == NONE
+            || (first as usize) >= self.conns.len()
+            || (self.conns[first as usize].prev as usize) >= self.conns.len()
+        {
             conn.next = s as u32;
             conn.prev = s as u32;
             self.sessions[session].first = s as u32;
@@ -1428,14 +1767,17 @@ impl Worker {
             self.conns[first as usize].prev = s as u32;
         }
         self.conns[s] = conn;
-        self.clients += 1;
+        self.clients = self.clients.saturating_add(1);
         let state = &mut self.sessions[session];
         state.useful = state.useful.saturating_add(size as u64);
-        state.streams += 1;
+        state.streams = state.streams.saturating_add(1);
         state.opened = state.opened.saturating_add(1);
-        let limit = shared.config.servers[self.conns[s].server as usize].keepalive_requests;
+        let limit = shared.config.servers[server_idx].keepalive_requests;
         let last_one = state.opened >= limit;
         self.attach(s);
+        if s >= self.conns.len() {
+            return STOP;
+        }
 
         let (built, length) = {
             let conn = &mut self.conns[s];
@@ -1451,9 +1793,11 @@ impl Worker {
             step = self.stream_error(shared, p, s, frame::PROTOCOL_ERROR);
         } else if built.status != h2::request::READY {
             self.refuse(shared, s, built.status);
-        } else {
+        } else if length <= conn.input.mem.len() {
             conn.input.end = length;
             self.begin(shared, s, length);
+        } else {
+            step = self.stream_error(shared, p, s, frame::INTERNAL_ERROR);
         }
         if step == NEXT && last_one {
             // As many requests as one connection may carry.
@@ -1463,15 +1807,21 @@ impl Worker {
     }
 
     fn h2_reset(&mut self, shared: &Shared, p: usize, header: &Header) -> u8 {
+        if p >= self.conns.len() {
+            return STOP;
+        }
         let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            return STOP;
+        }
         match self.h2_find(p, header.stream) {
-            Some(s) => {
+            Some(s) if s < self.conns.len() => {
                 self.conns[s].reset = true;
                 self.release_backend(shared, s, false);
                 self.close(s);
                 self.h2_misuse(shared, p)
             }
-            None => {
+            _ => {
                 if header.stream > self.sessions[session].last_stream {
                     self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
                     return STOP;
@@ -1482,14 +1832,26 @@ impl Worker {
     }
 
     fn h2_priority(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
+        if p >= self.conns.len() {
+            return STOP;
+        }
         // Priorities are read and not used. A malformed one is still an
         // error in its stream.
         let code = if header.length != 5 {
             frame::FRAME_SIZE_ERROR
-        } else if frame::word(&self.conns[p].input.mem[at..at + 5], 0) & 0x7fff_ffff == header.stream {
-            frame::PROTOCOL_ERROR
         } else {
-            return NEXT;
+            let payload_end = match at.checked_add(5) {
+                Some(end) if end <= self.conns[p].input.mem.len() => end,
+                _ => {
+                    self.h2_fail(shared, p, frame::FRAME_SIZE_ERROR);
+                    return STOP;
+                }
+            };
+            if frame::word(&self.conns[p].input.mem[at..payload_end], 0) & 0x7fff_ffff == header.stream {
+                frame::PROTOCOL_ERROR
+            } else {
+                return NEXT;
+            }
         };
         match self.h2_find(p, header.stream) {
             Some(s) => self.stream_error(shared, p, s, code),
@@ -1520,15 +1882,31 @@ impl Worker {
                 break;
             }
         }
-        frame::MAX_WINDOW - (largest - base)
+        match largest.checked_sub(base) {
+            Some(delta) => frame::MAX_WINDOW.checked_sub(delta).unwrap_or(i64::MIN),
+            None => i64::MIN,
+        }
     }
 
     fn h2_settings(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
+        if p >= self.conns.len() {
+            return STOP;
+        }
         let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            return STOP;
+        }
         if header.flags & frame::ACK != 0 {
             self.sessions[session].acked = true;
             return NEXT;
         }
+        let payload_end = match at.checked_add(header.length) {
+            Some(end) if end <= self.conns[p].input.mem.len() => end,
+            _ => {
+                self.h2_fail(shared, p, frame::FRAME_SIZE_ERROR);
+                return STOP;
+            }
+        };
         self.sessions[session].prefaced = true;
         let base = self.sessions[session].peer_window;
         let first = self.sessions[session].first;
@@ -1537,7 +1915,7 @@ impl Worker {
         let count = header.length / 6;
         let mut i = 0;
         while i < count {
-            let (key, value) = frame::setting(&self.conns[p].input.mem[at..at + header.length], i);
+            let (key, value) = frame::setting(&self.conns[p].input.mem[at..payload_end], i);
             i += 1;
             if key == frame::SETTINGS_ENABLE_PUSH && value > 1 {
                 self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
@@ -1562,12 +1940,19 @@ impl Worker {
         }
         if window != base {
             self.sessions[session].peer_window = window;
+            let delta = match window.checked_sub(base) {
+                Some(delta) => delta,
+                None => {
+                    self.h2_fail(shared, p, frame::FLOW_CONTROL_ERROR);
+                    return STOP;
+                }
+            };
             let mut next = first;
             let mut seen = 0;
             while next != NONE && (next as usize) < self.conns.len() && seen < MAX_STREAMS {
                 let s = next as usize;
                 let conn = &mut self.conns[s];
-                conn.send_window += window - base;
+                conn.send_window = conn.send_window.saturating_add(delta);
                 next = conn.next;
                 if conn.stalled == FOR_STREAM && conn.send_window > 0 {
                     conn.stalled = RUNNING;
@@ -1585,48 +1970,70 @@ impl Worker {
             frame::settings_ack(&mut writer);
             writer.length
         };
-        self.h2_put(p, &bytes[..length]);
+        if length <= bytes.len() {
+            self.h2_put(p, &bytes[..length]);
+        }
         NEXT
     }
 
     fn h2_ping(&mut self, p: usize, header: &Header, at: usize) -> u8 {
+        if p >= self.conns.len() {
+            return STOP;
+        }
         if header.flags & frame::ACK != 0 {
             return NEXT;
         }
+        let payload_end = match at.checked_add(header.length) {
+            Some(end) if end <= self.conns[p].input.mem.len() => end,
+            _ => return STOP,
+        };
         let mut bytes = [0u8; 24];
         let (length, full) = {
             let mut writer = Writer::new(&mut bytes, 0);
-            frame::ping_ack(&mut writer, &self.conns[p].input.mem[at..at + header.length]);
+            frame::ping_ack(&mut writer, &self.conns[p].input.mem[at..payload_end]);
             (writer.length, writer.full)
         };
-        if !full {
+        if !full && length <= bytes.len() {
             self.h2_put(p, &bytes[..length]);
         }
         NEXT
     }
 
     fn h2_window(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
+        if p >= self.conns.len() {
+            return STOP;
+        }
         let session = self.conns[p].session as usize;
-        let increment = (frame::word(&self.conns[p].input.mem[at..at + header.length], 0) & 0x7fff_ffff) as i64;
+        if session >= self.sessions.len() {
+            return STOP;
+        }
+        let payload_end = match at.checked_add(header.length) {
+            Some(end) if end <= self.conns[p].input.mem.len() => end,
+            _ => {
+                self.h2_fail(shared, p, frame::FRAME_SIZE_ERROR);
+                return STOP;
+            }
+        };
+        let increment = (frame::word(&self.conns[p].input.mem[at..payload_end], 0) & 0x7fff_ffff) as i64;
         if header.stream == 0 {
             if increment == 0 {
                 self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
                 return STOP;
             }
             let state = &mut self.sessions[session];
-            state.send_window += increment;
-            if state.send_window > frame::MAX_WINDOW {
+            if increment > frame::MAX_WINDOW || state.send_window > frame::MAX_WINDOW - increment {
                 self.h2_fail(shared, p, frame::FLOW_CONTROL_ERROR);
                 return STOP;
             }
+            state.send_window += increment;
             if state.need_window > 0 && state.send_window > 0 {
                 self.h2_wake(p, FOR_CONNECTION);
             }
             return NEXT;
         }
         let s = match self.h2_find(p, header.stream) {
-            Some(s) => s,
-            None => {
+            Some(s) if s < self.conns.len() => s,
+            _ => {
                 if header.stream > self.sessions[session].last_stream {
                     self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
                     return STOP;
@@ -1638,10 +2045,10 @@ impl Worker {
             return self.stream_error(shared, p, s, frame::PROTOCOL_ERROR);
         }
         let conn = &mut self.conns[s];
-        conn.send_window += increment;
-        if conn.send_window > frame::MAX_WINDOW {
+        if increment > frame::MAX_WINDOW || conn.send_window > frame::MAX_WINDOW - increment {
             return self.stream_error(shared, p, s, frame::FLOW_CONTROL_ERROR);
         }
+        conn.send_window += increment;
         if conn.stalled == FOR_STREAM && conn.send_window > 0 {
             conn.stalled = RUNNING;
             self.enqueue(s);

@@ -129,21 +129,21 @@ impl Peer {
         let now = now.max(self.last);
         self.last = now;
         let length = self.window;
-        if probe || length == 0 || (self.count == length && now - self.failures[self.next] <= self.timeout) {
+        if probe || length == 0 || (self.count == length && self.next < self.failures.len() && now - self.failures[self.next] <= self.timeout) {
             self.marked_until = now.saturating_add(self.timeout);
             self.epoch = self.epoch.wrapping_add(1);
             self.next = 0;
             self.count = 0;
-        } else {
+        } else if length > 0 {
             if self.next == self.failures.len() {
                 // The window was reserved before the first accept.
                 self.failures.push(now);
-            } else {
+            } else if self.next < self.failures.len() {
                 self.failures[self.next] = now;
             }
-            self.next = if self.next + 1 == length { 0 } else { self.next + 1 };
+            self.next = if self.next.saturating_add(1) >= length { 0 } else { self.next.saturating_add(1) };
             if self.count < length {
-                self.count += 1;
+                self.count = self.count.saturating_add(1);
             }
         }
     }
@@ -178,11 +178,16 @@ impl Health {
     /// cannot erase failures that are still within the configured window.
     pub fn responded(&self, held: &mut Reservation) {
         if held.probe {
-            let mut peers = self.peers.lock().unwrap_or_else(|error| error.into_inner());
-            let peer = &mut peers[held.index];
-            if peer.epoch == held.epoch {
-                peer.probing = false;
-                peer.marked_until = 0;
+            let mut peers = match self.peers.lock() {
+                Ok(peers) => peers,
+                Err(error) => error.into_inner(),
+            };
+            if held.index < peers.len() {
+                let peer = &mut peers[held.index];
+                if peer.epoch == held.epoch {
+                    peer.probing = false;
+                    peer.marked_until = 0;
+                }
             }
             held.probe = false;
         }
@@ -191,9 +196,15 @@ impl Health {
     /// A client abort or local resource failure cancels a probe without
     /// penalizing the peer. The next request may probe immediately.
     pub fn finish(&self, held: Reservation, failure: Option<u64>) {
-        let mut peers = self.peers.lock().unwrap_or_else(|error| error.into_inner());
+        let mut peers = match self.peers.lock() {
+            Ok(peers) => peers,
+            Err(error) => error.into_inner(),
+        };
+        if held.index >= peers.len() {
+            return;
+        }
         let peer = &mut peers[held.index];
-        peer.active -= 1;
+        peer.active = peer.active.saturating_sub(1);
         if peer.epoch == held.epoch {
             if held.probe {
                 peer.probing = false;
@@ -217,7 +228,10 @@ pub struct Tier {
 }
 
 pub fn pick(tier: &mut Tier, health: &Health, tried: u64, now: u64) -> Option<Reservation> {
-    let mut peers = health.peers.lock().unwrap_or_else(|error| error.into_inner());
+    let mut peers = match health.peers.lock() {
+        Ok(peers) => peers,
+        Err(error) => error.into_inner(),
+    };
     let count = tier.weights.len();
     if count > MAX_BACKENDS || peers.len() != count {
         return None;
@@ -265,10 +279,13 @@ pub fn pick(tier: &mut Tier, health: &Health, tried: u64, now: u64) -> Option<Re
     } else {
         round_robin(&tier.weights, candidates, &mut tier.alternate)?
     };
+    if index >= peers.len() {
+        return None;
+    }
     let peer = &mut peers[index];
     let probe = peer.marked_until != 0;
     peer.probing = probe;
     // At most 64 workers with 32768 client slots can hold a reservation.
-    peer.active += 1;
+    peer.active = peer.active.saturating_add(1);
     Some(Reservation { index, epoch: peer.epoch, probe })
 }

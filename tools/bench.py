@@ -35,6 +35,7 @@ http {
     keepalive_timeout 3600s;
     client_max_body_size 0;
     client_body_buffer_size 2m;
+    client_body_temp_path "%(temp)s";
     server {
         listen 127.0.0.1:%(origin)d reuseport backlog=4096;
         root "%(root)s";
@@ -105,6 +106,7 @@ def wait_for(port, process):
 
 def start_nginx(binary, prefix, conf):
     os.makedirs(os.path.join(prefix, "logs"), exist_ok=True)
+    os.makedirs(os.path.join(prefix, "body"), exist_ok=True)
     path = os.path.join(prefix, "nginx.conf")
     with open(path, "w") as out:
         out.write(conf)
@@ -213,7 +215,8 @@ def main():
     results = {}
     with contextlib.ExitStack() as cleanup:
         origin_port = free_port()
-        origin = start_nginx(args.nginx, os.path.join(args.work, "origin"), ORIGIN_CONF % {"origin": origin_port, "root": root})
+        origin_prefix = os.path.join(args.work, "origin")
+        origin = start_nginx(args.nginx, origin_prefix, ORIGIN_CONF % {"origin": origin_port, "root": root, "temp": os.path.join(origin_prefix, "body")})
         cleanup.callback(stop, origin)
         wait_for(origin_port, origin)
 
@@ -224,8 +227,11 @@ def main():
             ("nginx, unbuffered", start_nginx, args.nginx, UNBUFFERED),
         ):
             port = free_port()
+            prefix = os.path.join(args.work, name.replace(", ", "-"))
+            if starter is start_nginx:
+                extra = extra + '\n            client_body_temp_path "%s";' % os.path.join(prefix, "body")
             conf = PROXY_CONF % {"workers": args.workers, "origin": origin_port, "port": port, "extra": extra}
-            process = starter(binary, os.path.join(args.work, name.replace(", ", "-")), conf)
+            process = starter(binary, prefix, conf)
             cleanup.callback(stop, process)
             wait_for(port, process)
             proxies[name] = (port, process)

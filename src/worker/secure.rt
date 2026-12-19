@@ -85,6 +85,9 @@ impl Secure {
 
 /// Whether a server has this name, by the rules that match a Host.
 pub fn named(shared: &Shared, server: usize, name: &[u8]) -> bool {
+    if server >= shared.config.servers.len() {
+        return false;
+    }
     let end = if name.len() > 1 && name[name.len() - 1] == b'.' { name.len() - 1 } else { name.len() };
     let host = &name[..end];
     for own in &shared.config.servers[server].names {
@@ -103,10 +106,17 @@ pub fn named(shared: &Shared, server: usize, name: &[u8]) -> bool {
 impl Worker {
     /// Gives a new client TLS state. False if none is left.
     pub fn tls_begin(&mut self, index: usize) -> bool {
+        if index >= self.conns.len() {
+            return false;
+        }
         let found = match self.secure_free.pop() {
             Some(found) => found,
             None => return false,
         };
+        if (found as usize) >= self.secures.len() {
+            self.secure_free.push(found);
+            return false;
+        }
         self.secures[found as usize].reset();
         let conn = &mut self.conns[index];
         conn.secure = found;
@@ -119,6 +129,9 @@ impl Worker {
     /// socket will take it at once, the client is told first that nothing
     /// more is coming.
     pub fn tls_end(&mut self, index: usize, polite: bool) {
+        if index >= self.conns.len() {
+            return;
+        }
         let found = self.conns[index].secure;
         if found == NONE {
             return;
@@ -126,8 +139,13 @@ impl Worker {
         if polite {
             self.tls_goodbye(index);
         }
-        self.secures[found as usize].reset();
-        self.secure_free.push(found);
+        if (found as usize) < self.secures.len() {
+            self.secures[found as usize].reset();
+            self.secure_free.push(found);
+        }
+        if index >= self.conns.len() {
+            return;
+        }
         let conn = &mut self.conns[index];
         conn.secure = NONE;
         conn.sealed = false;
@@ -139,8 +157,11 @@ impl Worker {
     /// would say that a cut response is whole. Whether it arrives is not
     /// awaited.
     pub fn tls_goodbye(&mut self, index: usize) {
+        if index >= self.conns.len() {
+            return;
+        }
         let found = self.conns[index].secure;
-        if found == NONE {
+        if found == NONE || (found as usize) >= self.secures.len() {
             return;
         }
         let conn = &self.conns[index];
@@ -168,17 +189,28 @@ impl Worker {
 
     /// Whether the handshake settled on HTTP/2.
     pub fn tls_chose_h2(&self, index: usize) -> bool {
+        if index >= self.conns.len() {
+            return false;
+        }
         let found = self.conns[index].secure;
-        found != NONE && self.secures[found as usize].session.flight.protocol == server::H2
+        found != NONE
+            && (found as usize) < self.secures.len()
+            && self.secures[found as usize].session.flight.protocol == server::H2
     }
 
     /// Writes what is sealed. Returns 1 if some went, 0 if none did, and
     /// -1 for an error.
     fn tls_push(&mut self, index: usize) -> i8 {
+        if index >= self.conns.len() {
+            return -1;
+        }
         let found = self.conns[index].secure as usize;
+        if found >= self.secures.len() {
+            return -1;
+        }
         let conn = &mut self.conns[index];
         let secure = &mut self.secures[found];
-        if secure.sent == secure.sealed.len() {
+        if secure.sent >= secure.sealed.len() {
             secure.sealed.clear();
             secure.sent = 0;
             conn.sealed = false;
@@ -190,8 +222,9 @@ impl Worker {
         }
         let wrote = sys::write(conn.fd, &secure.sealed[secure.sent..]);
         if wrote > 0 {
-            secure.sent += wrote as usize;
-            if secure.sent == secure.sealed.len() {
+            let room = secure.sealed.len() - secure.sent;
+            secure.sent += (wrote as usize).min(room);
+            if secure.sent >= secure.sealed.len() {
                 secure.sealed.clear();
                 secure.sent = 0;
                 conn.sealed = false;
@@ -221,10 +254,19 @@ impl Worker {
     /// Refuses the connection: the alert is written if the socket takes
     /// it, and the slot is marked for its caller to close.
     fn tls_refuse(&mut self, index: usize, alert: u8) -> i8 {
+        if index >= self.conns.len() {
+            return -1;
+        }
         let found = self.conns[index].secure as usize;
+        if found >= self.secures.len() {
+            return -1;
+        }
         let secure = &mut self.secures[found];
         if alert != 0 && secure.session.alert(alert, &mut secure.sealed) {
             let _ = self.tls_push(index);
+        }
+        if index >= self.conns.len() || found >= self.secures.len() {
+            return -1;
         }
         let conn = &mut self.conns[index];
         self.secures[found].said = true;
@@ -238,12 +280,21 @@ impl Worker {
     /// plaintext in the input. During the handshake the input's memory
     /// holds the messages being put together, and the input stays empty.
     pub fn tls_fill(&mut self, index: usize) -> i8 {
+        if index >= self.conns.len() {
+            return -1;
+        }
         let found = self.conns[index].secure as usize;
+        if found >= self.secures.len() {
+            return -1;
+        }
         if self.conns[index].eof {
             return 0;
         }
         if self.tls_push(index) < 0 {
             return self.tls_refuse(index, 0);
+        }
+        if index >= self.conns.len() || found >= self.secures.len() {
+            return -1;
         }
         let mut got = 0i8;
         // Whether the socket may have more, and whether bytes that have
@@ -251,9 +302,15 @@ impl Worker {
         let mut readable = self.conns[index].readable;
         let mut waiting = false;
         loop {
+            if index >= self.conns.len() || found >= self.secures.len() {
+                return -1;
+            }
             let conn = &mut self.conns[index];
             let secure = &mut self.secures[found];
             if secure.plain < secure.plain_end {
+                if secure.plain_end > secure.raw.len() {
+                    return self.tls_refuse(index, record::INTERNAL_ERROR);
+                }
                 let space = conn.input.space();
                 if space == 0 {
                     waiting = true;
@@ -291,7 +348,14 @@ impl Worker {
                     break;
                 }
             }
+            if secure.start > secure.end || secure.end > secure.raw.len() {
+                return self.tls_refuse(index, record::INTERNAL_ERROR);
+            }
+            let avail = secure.end - secure.start;
             let step = secure.session.receive(&mut secure.raw[secure.start..secure.end], &mut conn.input.mem, &mut secure.sealed);
+            if step.kind != server::MORE && step.used > avail {
+                return self.tls_refuse(index, record::INTERNAL_ERROR);
+            }
             match step.kind {
                 server::MORE => {
                     if !readable {
@@ -309,7 +373,8 @@ impl Worker {
                     let end = secure.end;
                     let count = sys::read(conn.fd, &mut secure.raw[end..]);
                     if count > 0 {
-                        secure.end += count as usize;
+                        let room = secure.raw.len() - end;
+                        secure.end = end + (count as usize).min(room);
                         if secure.end < secure.raw.len() {
                             // A short read drains the socket, unless its
                             // end is waiting.
@@ -346,6 +411,9 @@ impl Worker {
                     conn.handshaking = false;
                 }
                 server::DATA => {
+                    if step.start > avail || step.length > avail - step.start {
+                        return self.tls_refuse(index, record::INTERNAL_ERROR);
+                    }
                     secure.plain = secure.start + step.start;
                     secure.plain_end = secure.plain + step.length;
                     secure.next = secure.start + step.used;
@@ -364,6 +432,9 @@ impl Worker {
                 _ => return self.tls_refuse(index, step.alert),
             }
         }
+        if index >= self.conns.len() {
+            return -1;
+        }
         self.conns[index].readable = readable || waiting;
         // What the session wrote in answer goes out now if it can.
         if self.tls_push(index) < 0 {
@@ -376,7 +447,13 @@ impl Worker {
     /// asks for picks the server whose certificate is sent. False if the
     /// connection is to be closed.
     pub fn tls_answer(&mut self, shared: &Shared, index: usize) -> bool {
+        if index >= self.conns.len() {
+            return false;
+        }
         let found = self.conns[index].secure as usize;
+        if found >= self.secures.len() {
+            return false;
+        }
         if !self.secures[found].chosen {
             return true;
         }
@@ -388,6 +465,10 @@ impl Worker {
         let secure = &mut self.secures[found];
         secure.chosen = false;
         let listener = conn.listener as usize;
+        if listener >= shared.config.listeners.len() || shared.config.listeners[listener].servers.is_empty() {
+            self.tls_refuse(index, record::INTERNAL_ERROR);
+            return false;
+        }
         let fallback = shared.config.listeners[listener].servers[0];
         let name = secure.session.name(&conn.input.mem);
         let mut server = fallback;
@@ -395,6 +476,10 @@ impl Worker {
         if !name.is_empty() {
             server = select_server(&shared.config, listener, name);
             matched = named(shared, server, name);
+        }
+        if server >= shared.identities.len() || server >= shared.config.servers.len() {
+            self.tls_refuse(index, record::INTERNAL_ERROR);
+            return false;
         }
         let identity = match (&shared.identities[server], &shared.curve) {
             (Some(identity), Some(curve)) => Some((identity, curve)),
@@ -422,7 +507,13 @@ impl Worker {
     /// a time and writes the records. As after `flush`, either nothing is
     /// left to write or the socket would take no more.
     pub fn tls_flush(&mut self, index: usize) -> i8 {
+        if index >= self.conns.len() {
+            return -1;
+        }
         let found = self.conns[index].secure as usize;
+        if found >= self.secures.len() {
+            return -1;
+        }
         let mut wrote = 0i8;
         // Each turn takes some of the output or is the last.
         loop {
@@ -432,6 +523,9 @@ impl Worker {
             }
             if pushed > 0 {
                 wrote = 1;
+            }
+            if index >= self.conns.len() || found >= self.secures.len() {
+                return -1;
             }
             let conn = &mut self.conns[index];
             let secure = &mut self.secures[found];
@@ -448,6 +542,10 @@ impl Worker {
                 count = record::LARGEST;
             }
             let start = conn.output.start;
+            if start > conn.output.end || conn.output.end > conn.output.mem.len() || count > conn.output.end - start {
+                conn.failed = true;
+                return -1;
+            }
             if !secure.session.send(&conn.output.mem[start..start + count], &mut secure.sealed) {
                 conn.failed = true;
                 return -1;

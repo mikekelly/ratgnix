@@ -378,20 +378,35 @@ pub fn storage(config: &Config, chain: usize) -> (usize, usize, usize) {
         return (0, 0, 0);
     }
     let shakes = shake_count(config);
-    let packet = std::mem::size_of::<recovery::Item>() * recovery::ITEMS + 16;
-    let bytes = links * (std::mem::size_of::<Link>() + PACKETS * packet + 8)
-        + shakes * (std::mem::size_of::<Handshake>() + quic::shake::HELLO + 2 * quic::shake::PACKETS * packet + chain + 512 + 4)
-        + config.connections * std::mem::size_of::<Flow>()
-        + 4 * (WHEEL + 1) + 4 * shakes.next_power_of_two()
-        + 2048 + conn::DATAGRAM + h3::request::scratch(SECTION);
-    (links, shakes - 1, bytes)
+    let packet = std::mem::size_of::<recovery::Item>()
+        .saturating_mul(recovery::ITEMS)
+        .saturating_add(16);
+    let per_link = std::mem::size_of::<Link>()
+        .saturating_add(PACKETS.saturating_mul(packet))
+        .saturating_add(8);
+    let per_shake = std::mem::size_of::<Handshake>()
+        .saturating_add(quic::shake::HELLO)
+        .saturating_add(2usize.saturating_mul(quic::shake::PACKETS).saturating_mul(packet))
+        .saturating_add(chain)
+        .saturating_add(516);
+    let buckets = shakes.checked_next_power_of_two().unwrap_or(0);
+    let bytes = links
+        .saturating_mul(per_link)
+        .saturating_add(shakes.saturating_mul(per_shake))
+        .saturating_add(config.connections.saturating_mul(std::mem::size_of::<Flow>()))
+        .saturating_add(4usize.saturating_mul(WHEEL.saturating_add(1)))
+        .saturating_add(4usize.saturating_mul(buckets))
+        .saturating_add(2048)
+        .saturating_add(conn::DATAGRAM)
+        .saturating_add(h3::request::scratch(SECTION));
+    (links, shakes.saturating_sub(1), bytes)
 }
 
 impl State {
     pub fn reserved(shared: &Shared, listeners: &[u32]) -> Option<State> {
         // A request's head and a window of its content are to fit in one
         // relay buffer. Nothing is served if they ever do not.
-        if http::head::MAX_HEAD + WINDOW as usize > BUFFER {
+        if http::head::MAX_HEAD.saturating_add(WINDOW as usize) > BUFFER {
             return None;
         }
         let config = &shared.config;
@@ -405,17 +420,19 @@ impl State {
                 }
             }
         }
+        let shakes = shake_count(config);
+        let buckets = shakes.checked_next_power_of_two()?;
         let mut state = State {
             links: reserved(links)?,
             link_free: reserved(links)?,
-            shakes: reserved(shake_count(config))?,
-            shake_free: reserved(shake_count(config))?,
+            shakes: reserved(shakes)?,
+            shake_free: reserved(shakes)?,
             flows: reserved(if any { config.connections } else { 0 })?,
             sockets: reserved(listeners.len())?,
             wheel: reserved(if any { WHEEL + 1 } else { 0 })?,
             tick: 0,
             far_at: 0,
-            buckets: reserved(shake_count(config).next_power_of_two())?,
+            buckets: reserved(buckets)?,
             secret: [0u8; 32],
             seed: 0,
             mask: 0,
@@ -428,7 +445,7 @@ impl State {
         while i < listeners.len() {
             let quic = i < config.listeners.len() && config.listeners[i].transport == Transport::Quic;
             state.sockets.push(if quic { listeners[i] } else { NONE });
-            i += 1;
+            i = i.saturating_add(1);
         }
         if !any {
             return Some(state);
@@ -437,25 +454,23 @@ impl State {
         while i < links {
             state.links.push(Link::reserved()?);
             state.link_free.push((links - 1 - i) as u32);
-            i += 1;
+            i = i.saturating_add(1);
         }
-        let shakes = shake_count(config);
         i = 0;
         while i < shakes {
             state.shakes.push(Handshake::reserved(chain)?);
             // The first is never begun.
-            if i + 1 < shakes {
+            if i.saturating_add(1) < shakes {
                 state.shake_free.push((shakes - 1 - i) as u32);
             }
-            i += 1;
+            i = i.saturating_add(1);
         }
         i = 0;
         while i < config.connections {
             state.flows.push(Flow::new(0, 0));
-            i += 1;
+            i = i.saturating_add(1);
         }
         state.wheel.resize(WHEEL + 1, NONE);
-        let buckets = shakes.next_power_of_two();
         state.buckets.resize(buckets, NONE);
         state.datagram.resize(2048, 0u8);
         state.out.resize(conn::DATAGRAM, 0u8);
@@ -505,7 +520,7 @@ pub fn frame_open(out: &mut Buf) -> usize {
     // What is written after this must not move what is written here.
     out.compact();
     let start = out.end;
-    if out.space() < h3::frame::OPENING + super::ROOM {
+    if out.space() < h3::frame::OPENING.saturating_add(super::ROOM) {
         return usize::MAX;
     }
     let mut writer = Writer::new(&mut out.mem, start);
@@ -521,16 +536,20 @@ pub fn frame_open(out: &mut Buf) -> usize {
 /// Ends the frame that `frame_open` started at `start`, or takes it back
 /// if nothing came to be in it.
 pub fn frame_close(out: &mut Buf, start: usize) {
-    if start == usize::MAX || out.end < start + h3::frame::OPENING {
+    let body_start = match start.checked_add(h3::frame::OPENING) {
+        Some(body_start) => body_start,
+        None => return,
+    };
+    if start == usize::MAX || out.end < body_start {
         return;
     }
-    if out.end == start + h3::frame::OPENING {
+    if out.end == body_start {
         out.end = start;
         return;
     }
     let end = out.end;
     let mut writer = Writer::new(&mut out.mem, end);
-    h3::frame::close(&mut writer, start + h3::frame::OPENING);
+    h3::frame::close(&mut writer, body_start);
 }
 
 /// Encodes an HTTP/3 GOAWAY frame into `frame` and returns its length (or 0 on overflow).
@@ -541,6 +560,9 @@ fn goaway_frame(beyond: u64, frame: &mut [u8; 12]) -> usize {
         h3::frame::put_number(&mut writer, beyond);
         writer.length
     };
+    if digits > number.len() {
+        return 0;
+    }
     let mut writer = Writer::new(frame, 0);
     h3::frame::put_header(&mut writer, h3::frame::GOAWAY, digits as u64);
     writer.put(&number[..digits]);
@@ -561,6 +583,9 @@ pub fn response_frames(out: &mut Writer, head: &[u8], response: &Response, added
 impl Worker {
     /// The QUIC connection a slot is a stream of, if it is one's.
     pub fn quic_parent(&self, s: usize) -> Option<usize> {
+        if s >= self.conns.len() {
+            return None;
+        }
         let conn = &self.conns[s];
         if conn.kind != STREAM {
             return None;
@@ -629,6 +654,9 @@ impl Worker {
     }
 
     fn quic_disarm(&mut self, l: usize) {
+        if l >= self.quic.links.len() {
+            return;
+        }
         let link = &self.quic.links[l];
         if !link.timed {
             return;
@@ -651,7 +679,13 @@ impl Worker {
 
     /// Asks to be woken when a connection next wants the time.
     fn quic_arm(&mut self, l: usize) {
+        if l >= self.quic.links.len() {
+            return;
+        }
         let shake = self.quic.links[l].shake as usize;
+        if shake >= self.quic.shakes.len() {
+            return;
+        }
         let mut due = self.quic.links[l].conn.due(&self.quic.shakes[shake]);
         if self.quic.links[l].quiet_at < due {
             due = self.quic.links[l].quiet_at;
@@ -667,7 +701,7 @@ impl Worker {
             return;
         }
         self.quic_disarm(l);
-        if bucket >= self.quic.wheel.len() {
+        if l >= self.quic.links.len() || bucket >= self.quic.wheel.len() {
             return;
         }
         let after = self.quic.wheel[bucket];
@@ -687,10 +721,13 @@ impl Worker {
     /// asked for it by now. In the last list, those whose time has come
     /// within the wheel's reach are moved to where it will find them.
     fn quic_turn(&mut self, shared: &Shared, bucket: usize) {
+        if bucket >= self.quic.wheel.len() {
+            return;
+        }
         let now = self.now;
         let mut next = self.quic.wheel[bucket];
         let mut count = 0;
-        while next != NONE && (next as usize) < self.quic.links.len() && count <= self.quic.links.len() {
+        while next != NONE && (next as usize) < self.quic.links.len() && count < self.quic.links.len() {
             let l = next as usize;
             next = self.quic.links[l].after;
             count += 1;
@@ -722,6 +759,9 @@ impl Worker {
         }
         while at <= now {
             self.quic_turn(shared, (at as usize) & (WHEEL - 1));
+            if at == now {
+                break;
+            }
             at += 1;
         }
         self.quic.tick = now;
@@ -732,11 +772,17 @@ impl Worker {
     }
 
     fn quic_expired(&mut self, shared: &Shared, l: usize) {
+        if l >= self.quic.links.len() {
+            return;
+        }
         let p = self.quic.links[l].slot as usize;
         if p >= self.conns.len() || self.conns[p].kind != QUIC || self.conns[p].session as usize != l {
             return;
         }
         let shake = self.quic.links[l].shake as usize;
+        if shake >= self.quic.shakes.len() {
+            return;
+        }
         self.quic.links[l].conn.expire(&mut self.quic.shakes[shake], self.now);
         self.quic.links[l].conn.take(&mut self.quic.shakes[shake], 0);
         let mut nothing = [0u8; 0];
@@ -748,7 +794,7 @@ impl Worker {
 
     /// Reads what has come by a listener's socket.
     pub fn quic_receive(&mut self, shared: &Shared, listener: usize) {
-        if !self.quic_listens(listener) {
+        if listener >= self.quic.sockets.len() || self.quic.sockets[listener] == NONE {
             return;
         }
         let fd = self.quic.sockets[listener];
@@ -805,9 +851,9 @@ impl Worker {
         let bucket = (mix(self.quic.seed, id, peer) as usize) & (self.quic.buckets.len() - 1);
         let mut at = self.quic.buckets[bucket];
         let mut count = 0;
-        while at != NONE && (at as usize) < self.quic.links.len() && count <= self.quic.links.len() {
+        while at != NONE && (at as usize) < self.quic.links.len() && count < self.quic.links.len() {
             let link = &self.quic.links[at as usize];
-            if link.listed && link.first[..link.first_len] == *id && link.peer.same(peer) {
+            if link.listed && link.first_len <= link.first.len() && link.first[..link.first_len] == *id && link.peer.same(peer) {
                 return Some(link.slot as usize);
             }
             at = link.chain;
@@ -817,10 +863,13 @@ impl Worker {
     }
 
     fn quic_list(&mut self, l: usize) {
-        if self.quic.buckets.is_empty() {
+        if self.quic.buckets.is_empty() || l >= self.quic.links.len() {
             return;
         }
         let link = &self.quic.links[l];
+        if link.first_len > link.first.len() {
+            return;
+        }
         let bucket = (mix(self.quic.seed, &link.first[..link.first_len], &link.peer) as usize) & (self.quic.buckets.len() - 1);
         let head = self.quic.buckets[bucket];
         let link = &mut self.quic.links[l];
@@ -830,10 +879,13 @@ impl Worker {
     }
 
     fn quic_unlist(&mut self, l: usize) {
-        if !self.quic.links[l].listed || self.quic.buckets.is_empty() {
+        if l >= self.quic.links.len() || !self.quic.links[l].listed || self.quic.buckets.is_empty() {
             return;
         }
         let link = &self.quic.links[l];
+        if link.first_len > link.first.len() {
+            return;
+        }
         let bucket = (mix(self.quic.seed, &link.first[..link.first_len], &link.peer) as usize) & (self.quic.buckets.len() - 1);
         let chain = link.chain;
         let mut at = self.quic.buckets[bucket];
@@ -841,7 +893,7 @@ impl Worker {
             self.quic.buckets[bucket] = chain;
         } else {
             let mut count = 0;
-            while at != NONE && (at as usize) < self.quic.links.len() && count <= self.quic.links.len() {
+            while at != NONE && (at as usize) < self.quic.links.len() && count < self.quic.links.len() {
                 let next = self.quic.links[at as usize].chain;
                 if next == l as u32 {
                     self.quic.links[at as usize].chain = chain;
@@ -876,18 +928,21 @@ impl Worker {
                     packet::negotiate(&mut writer, &datagram[from..to], &datagram[header.source..header.source_end], self.now as u8);
                     (writer.length, writer.full)
                 };
-                if !full {
+                if !full && length <= out.len() {
                     let _ = sys::send_to(fd, &out[..length], peer);
                 }
             }
             return;
         }
         if let Some(p) = self.quic_find(&datagram[from..to]) {
+            if p >= self.conns.len() {
+                return;
+            }
             let l = self.conns[p].session as usize;
             // A connection stays where its handshake found it. What claims
             // to be its client from elsewhere is not listened to, so that
             // no one can turn its answers towards another address.
-            if self.quic.links[l].peer.same(peer) {
+            if l < self.quic.links.len() && self.quic.links[l].peer.same(peer) {
                 self.quic_take(shared, p, datagram);
             }
             return;
@@ -907,10 +962,17 @@ impl Worker {
     /// A client's first datagram: a new connection, if there is room.
     fn quic_accept(&mut self, shared: &Shared, listener: usize, fd: u32, peer: &Address, datagram: &mut [u8], header: &packet::Header) {
         let (from, to) = (header.destination, header.destination_end);
-        if datagram.len() < packet::SMALLEST || to - from < 8 || self.stopping {
+        if from > to
+            || to > datagram.len()
+            || header.source > header.source_end
+            || header.source_end > datagram.len()
+            || header.token > header.token_end
+            || header.token_end > datagram.len()
+        {
             return;
         }
-        if header.token > header.token_end || header.token_end > datagram.len() {
+        let dcid_len = to - from;
+        if datagram.len() < packet::SMALLEST || dcid_len < 8 || dcid_len > packet::MAX_ID || self.stopping {
             return;
         }
         let mut random = [0u8; 64];
@@ -920,10 +982,10 @@ impl Worker {
         // A token is this server's own, from a Retry, or it is nothing: it
         // may be another server's, which a client is free to try.
         let mut original = [0u8; packet::MAX_ID];
-        let mut original_len = to - from;
+        let mut original_len = dcid_len;
         original[..original_len].copy_from_slice(&datagram[from..to]);
         let mut retried = false;
-        if header.token_end > header.token && to - from == conn::ID {
+        if header.token_end > header.token && dcid_len == conn::ID {
             let sent = &datagram[header.token..header.token_end];
             if let Some((first, length)) = token::read(&self.quic.secret, place(peer), &datagram[from..to], self.now, TOKEN_MS, sent) {
                 original = first;
@@ -935,23 +997,27 @@ impl Worker {
         // that have shown where they are. The others are sent away for a
         // token, which costs this server nothing to keep.
         let spare = self.quic.shake_free.len();
-        if !retried && 2 * spare <= self.quic.shakes.len() {
+        if !retried && spare <= self.quic.shakes.len() / 2 {
             let mut made = [0u8; token::MOST];
             let mut local = [0u8; conn::ID];
             local.copy_from_slice(&random[..conn::ID]);
             let length = token::write(&self.quic.secret, place(peer), &datagram[from..to], &local, self.now, &mut made);
+            if length == 0 || length > made.len() {
+                return;
+            }
             let mut out = [0u8; 160];
             let (end, full) = {
                 let mut writer = quic::wire::Writer::new(&mut out, 0);
                 packet::retry(&mut writer, &datagram[header.source..header.source_end], &local, &made[..length], random[8]);
                 (writer.length, writer.full)
             };
-            if length == 0 || full || end + 16 > out.len() {
-                return;
-            }
+            let tagged = match end.checked_add(16) {
+                Some(tagged) if !full && tagged <= out.len() => tagged,
+                _ => return,
+            };
             if let Some(tag) = quic::keys::Retry::new().tag(&datagram[from..to], &out[..end]) {
-                out[end..end + 16].copy_from_slice(&tag);
-                let _ = sys::send_to(fd, &out[..end + 16], peer);
+                out[end..tagged].copy_from_slice(&tag);
+                let _ = sys::send_to(fd, &out[..tagged], peer);
             }
             return;
         }
@@ -959,21 +1025,38 @@ impl Worker {
             // Full. The client will ask again.
             return;
         }
+        if listener >= shared.config.listeners.len() || shared.config.listeners[listener].servers.is_empty() {
+            return;
+        }
+        let server = shared.config.listeners[listener].servers[0];
+        if server >= shared.config.servers.len() || listener > u16::MAX as usize || server > u16::MAX as usize {
+            return;
+        }
         if self.free.is_empty() {
             self.evict_idle();
         }
         let p = match self.free.pop() {
-            Some(p) => p as usize,
-            None => return,
+            Some(p) if (p as usize) < self.conns.len() => p as usize,
+            _ => return,
         };
         let (l, shake) = match (self.quic.link_free.pop(), self.quic.shake_free.pop()) {
-            (Some(l), Some(shake)) => (l as usize, shake as usize),
+            (Some(l), Some(shake))
+                if (l as usize) < self.quic.links.len() && (shake as usize) < self.quic.shakes.len() =>
+            {
+                (l as usize, shake as usize)
+            }
             (Some(l), None) => {
                 self.quic.link_free.push(l);
                 self.free.push(p as u32);
                 return;
             }
             (None, Some(shake)) => {
+                self.quic.shake_free.push(shake);
+                self.free.push(p as u32);
+                return;
+            }
+            (Some(l), Some(shake)) => {
+                self.quic.link_free.push(l);
                 self.quic.shake_free.push(shake);
                 self.free.push(p as u32);
                 return;
@@ -988,7 +1071,6 @@ impl Worker {
         let mut local = [0u8; conn::ID];
         local[..4].copy_from_slice(&((p as u32) ^ self.quic.mask).to_le_bytes());
         local[4..].copy_from_slice(&random[16..20]);
-        let server = shared.config.listeners[listener].servers[0];
         let idle = shared.config.servers[server].keepalive_timeout_ms.max(1000);
         let config = conn::Config {
             idle,
@@ -1002,7 +1084,7 @@ impl Worker {
         self.quic.shakes[shake].begin(&original[..original_len], &datagram[from..to], retried);
         let link = &mut self.quic.links[l];
         link.conn.accept(self.now, &config, &local, &datagram[header.source..header.source_end], PACKETS);
-        if retried {
+        if retried && dcid_len == link.conn.retry.len() {
             link.conn.retry.copy_from_slice(&datagram[from..to]);
         }
         link.begin(p, shake, peer, &datagram[from..to]);
@@ -1022,14 +1104,23 @@ impl Worker {
         slot.session = l as u32;
         slot.deadline = NEVER;
         self.conns[p] = slot;
-        self.clients += 1;
+        self.clients = self.clients.saturating_add(1);
         self.quic_take(shared, p, datagram);
     }
 
     /// Gives a connection a datagram that is its own.
     fn quic_take(&mut self, shared: &Shared, p: usize, datagram: &mut [u8]) {
+        if p >= self.conns.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() {
+            return;
+        }
         let shake = self.quic.links[l].shake as usize;
+        if shake >= self.quic.shakes.len() {
+            return;
+        }
         self.quic.links[l].conn.take(&mut self.quic.shakes[shake], datagram.len());
         self.quic_events(shared, p, datagram);
         self.enqueue(p);
@@ -1037,9 +1128,18 @@ impl Worker {
 
     /// Reads what a connection has to tell of, until that is nothing.
     fn quic_events(&mut self, shared: &Shared, p: usize, datagram: &mut [u8]) {
+        if p >= self.conns.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
         loop {
+            if l >= self.quic.links.len() {
+                break;
+            }
             let shake = self.quic.links[l].shake as usize;
+            if shake >= self.quic.shakes.len() {
+                break;
+            }
             let found = self.quic.links[l].conn.next(&mut self.quic.shakes[shake], self.now, datagram);
             match found.kind {
                 conn::NONE => break,
@@ -1057,9 +1157,22 @@ impl Worker {
     /// The client's hello is whole. The name it asks for picks the server
     /// whose certificate answers it.
     fn quic_hello(&mut self, shared: &Shared, p: usize) {
+        if p >= self.conns.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() {
+            return;
+        }
         let shake = self.quic.links[l].shake as usize;
+        if shake >= self.quic.shakes.len() {
+            return;
+        }
         let listener = self.conns[p].listener as usize;
+        if listener >= shared.config.listeners.len() || shared.config.listeners[listener].servers.is_empty() {
+            self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
+            return;
+        }
         let mut server = shared.config.listeners[listener].servers[0];
         let mut matched = false;
         {
@@ -1068,6 +1181,10 @@ impl Worker {
                 server = select_server(&shared.config, listener, name);
                 matched = named(shared, server, name);
             }
+        }
+        if server >= shared.identities.len() {
+            self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
+            return;
         }
         let mut random = [0u8; 64];
         let identity = match (&shared.identities[server], &shared.curve) {
@@ -1085,8 +1202,17 @@ impl Worker {
     /// The handshake is done: its memory goes back, and the server's
     /// control stream begins.
     fn quic_opened(&mut self, p: usize) {
+        if p >= self.conns.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() {
+            return;
+        }
         self.quic_unlist(l);
+        if l >= self.quic.links.len() {
+            return;
+        }
         let shake = self.quic.links[l].shake as usize;
         if shake != 0 && shake < self.quic.shakes.len() {
             self.quic.shakes[shake].end();
@@ -1095,7 +1221,7 @@ impl Worker {
         let link = &mut self.quic.links[l];
         link.shake = 0;
         link.quiet_at = self.now.saturating_add(link.idle);
-        if link.conn.peer_one_ways > 0 {
+        if link.conn.peer_one_ways > 0 && SETTINGS.len() <= link.words.len() {
             link.words[..SETTINGS.len()].copy_from_slice(&SETTINGS);
             link.words_len = SETTINGS.len();
             link.words_open = true;
@@ -1104,8 +1230,8 @@ impl Worker {
             if link.closing {
                 let mut frame = [0u8; 12];
                 let size = goaway_frame(link.beyond, &mut frame);
-                if size != 0 && link.words_len + size <= WORDS {
-                    let at = link.words_len;
+                let at = link.words_len;
+                if size != 0 && size <= frame.len() && at <= WORDS && size <= WORDS - at {
                     link.words[at..at + size].copy_from_slice(&frame[..size]);
                     link.words_len = at + size;
                 } else if !link.conn.over() {
@@ -1119,6 +1245,9 @@ impl Worker {
 
     /// The slot of a request stream, if it has one.
     fn h3_find(&mut self, p: usize, l: usize, id: u64) -> Option<usize> {
+        if p >= self.conns.len() || l >= self.quic.links.len() {
+            return None;
+        }
         let cached = self.quic.links[l].last_stream;
         if cached != NONE
             && (cached as usize) < self.conns.len()
@@ -1149,7 +1278,13 @@ impl Worker {
 
     /// A frame about a stream.
     fn h3_frame(&mut self, shared: &Shared, p: usize, event: &Event, datagram: &[u8]) {
+        if p >= self.conns.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() {
+            return;
+        }
         let found = &event.frame;
         let id = found.id;
         if !conn::by_client(id) {
@@ -1171,7 +1306,8 @@ impl Worker {
             return;
         }
         let s = match self.h3_find(p, l, id) {
-            Some(s) => s,
+            Some(s) if s < self.conns.len() && s < self.quic.flows.len() => s,
+            Some(_) => return,
             None => {
                 if !event.fresh {
                     // A stream that is over and forgotten.
@@ -1179,19 +1315,26 @@ impl Worker {
                 }
                 if found.kind != frame::STREAM && found.kind != frame::RESET_STREAM {
                     // About a stream whose first bytes are still to come.
-                    self.quic.links[l].conn.refuse();
+                    if l < self.quic.links.len() {
+                        self.quic.links[l].conn.refuse();
+                    }
                     return;
                 }
                 match self.h3_open(shared, p, id) {
-                    Some(s) => s,
-                    None => {
+                    Some(s) if s < self.conns.len() && s < self.quic.flows.len() => s,
+                    _ => {
                         // No room for it now. The client sends it again.
-                        self.quic.links[l].conn.refuse();
+                        if l < self.quic.links.len() {
+                            self.quic.links[l].conn.refuse();
+                        }
                         return;
                     }
                 }
             }
         };
+        if l >= self.quic.links.len() || s >= self.conns.len() || s >= self.quic.flows.len() {
+            return;
+        }
         match found.kind {
             frame::STREAM => {
                 if found.start > found.end || found.end > datagram.len() {
@@ -1215,7 +1358,12 @@ impl Worker {
                 }
                 let count = length - take.skip;
                 if !self.h3_fits(s, count) {
-                    self.quic.links[l].conn.refuse();
+                    if l < self.quic.links.len() {
+                        self.quic.links[l].conn.refuse();
+                    }
+                    return;
+                }
+                if l >= self.quic.links.len() || s >= self.quic.flows.len() {
                     return;
                 }
                 self.quic.flows[s].recv.took(count);
@@ -1268,14 +1416,25 @@ impl Worker {
 
     /// Forgets a stream that was given up, once it is over both ways.
     fn h3_after(&mut self, s: usize) {
-        if s < self.conns.len() && self.conns[s].kind == STREAM && self.conns[s].state == GONE && self.quic.flows[s].over() {
+        if s < self.conns.len()
+            && s < self.quic.flows.len()
+            && self.conns[s].kind == STREAM
+            && self.conns[s].state == GONE
+            && self.quic.flows[s].over()
+        {
             self.close(s);
         }
     }
 
     /// A frame about one of the client's streams of one way.
     fn h3_way(&mut self, p: usize, event: &Event, datagram: &[u8]) {
+        if p >= self.conns.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() {
+            return;
+        }
         let found = &event.frame;
         let index = (found.id >> 2) as usize;
         let link = &mut self.quic.links[l];
@@ -1334,7 +1493,7 @@ impl Worker {
                         }
                     }
                 }
-                if !link.ways[index].typed {
+                if !link.ways[index].typed || from > data.len() {
                     return;
                 }
                 let rest = &data[from..];
@@ -1357,8 +1516,8 @@ impl Worker {
                     return;
                 }
                 let way = &mut link.ways[index];
-                if kind < 4 && !way.recv.ended && way.recv.limit - way.recv.next < ONE_WAY_WINDOW / 2 {
-                    way.recv.limit = way.recv.next + ONE_WAY_WINDOW;
+                if kind < 4 && !way.recv.ended && way.recv.limit.saturating_sub(way.recv.next) < ONE_WAY_WINDOW / 2 {
+                    way.recv.limit = way.recv.next.saturating_add(ONE_WAY_WINDOW);
                     way.window_owed = true;
                 }
             }
@@ -1379,7 +1538,13 @@ impl Worker {
 
     /// A slot for a request stream that the client has just opened.
     fn h3_open(&mut self, shared: &Shared, p: usize, id: u64) -> Option<usize> {
+        if p >= self.conns.len() {
+            return None;
+        }
         let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() {
+            return None;
+        }
         if self.quic.links[l].closing && id >= self.quic.links[l].beyond {
             // The client was told that this one is not taken, and what is
             // not answered here may be asked again elsewhere.
@@ -1388,11 +1553,23 @@ impl Worker {
         if self.quic.links[l].streams as u64 >= STREAMS || !self.has_room() {
             return None;
         }
+        let listener = self.conns[p].listener as usize;
+        if listener >= shared.config.listeners.len() || shared.config.listeners[listener].servers.is_empty() {
+            return None;
+        }
+        let server = shared.config.listeners[listener].servers[0];
+        if server >= shared.config.servers.len() || server > u16::MAX as usize {
+            return None;
+        }
         if self.free.is_empty() {
             self.evict_idle();
         }
         let s = self.free.pop()? as usize;
-        if s >= self.quic.flows.len() {
+        if s >= self.conns.len() || s >= self.quic.flows.len() {
+            self.free.push(s as u32);
+            return None;
+        }
+        if p >= self.conns.len() || l >= self.quic.links.len() {
             self.free.push(s as u32);
             return None;
         }
@@ -1408,12 +1585,15 @@ impl Worker {
         conn.listener = self.conns[p].listener;
         conn.remote = self.conns[p].remote;
         conn.remote_len = self.conns[p].remote_len;
-        conn.server = shared.config.listeners[conn.listener as usize].servers[0] as u16;
+        conn.server = server as u16;
         conn.parent = p as u32;
         conn.parent_generation = self.conns[p].generation;
-        conn.deadline = self.now.saturating_add(shared.config.servers[conn.server as usize].header_timeout_ms);
+        conn.deadline = self.now.saturating_add(shared.config.servers[server].header_timeout_ms);
         let first = self.quic.links[l].first_stream;
-        if first == NONE || (first as usize) >= self.conns.len() {
+        if first == NONE
+            || (first as usize) >= self.conns.len()
+            || (self.conns[first as usize].prev as usize) >= self.conns.len()
+        {
             conn.next = s as u32;
             conn.prev = s as u32;
             self.quic.links[l].first_stream = s as u32;
@@ -1425,17 +1605,17 @@ impl Worker {
             self.conns[first as usize].prev = s as u32;
         }
         self.conns[s] = conn;
-        self.clients += 1;
+        self.clients = self.clients.saturating_add(1);
         let link = &mut self.quic.links[l];
         self.quic.flows[s] = Flow::new(id, link.conn.peer_stream);
         link.conn.open(id);
-        link.streams += 1;
+        link.streams = link.streams.saturating_add(1);
         link.quiet_at = NEVER;
         link.opened = link.opened.saturating_add(1);
         if id >= link.beyond {
-            link.beyond = id + 4;
+            link.beyond = id.saturating_add(4);
         }
-        let limit = shared.config.servers[self.conns[s].server as usize].keepalive_requests;
+        let limit = shared.config.servers[server].keepalive_requests;
         let last_one = link.opened >= limit;
         self.attach(s);
         if last_one {
@@ -1449,6 +1629,9 @@ impl Worker {
     /// making it if that can be done by giving up the copy of the request
     /// that is kept for a second try.
     fn h3_fits(&mut self, s: usize, count: usize) -> bool {
+        if s >= self.conns.len() || s >= self.quic.flows.len() {
+            return false;
+        }
         let conn = &mut self.conns[s];
         let flow = &mut self.quic.flows[s];
         if conn.state != EXCHANGE || flow.deaf {
@@ -1470,13 +1653,17 @@ impl Worker {
             return false;
         }
         let keep = conn.input.end - conn.cursor;
-        if keep + section + count > size || (flow.tailing && used > size) {
+        if keep > size || section > size - keep || count > size - keep - section {
             return false;
         }
+        let tail_end = match flow.tail.checked_add(section) {
+            Some(tail_end) if !flow.tailing || tail_end <= size => tail_end,
+            _ => return false,
+        };
         conn.input.mem.copy_within(conn.cursor..conn.input.end, 0);
         if flow.tailing {
             // What there is of a trailer section follows the content.
-            conn.input.mem.copy_within(flow.tail..flow.tail + section, keep);
+            conn.input.mem.copy_within(flow.tail..tail_end, keep);
             flow.tail = keep;
         }
         conn.input.start = 0;
@@ -1490,16 +1677,25 @@ impl Worker {
     /// Bytes of a request stream that came in order, and whether they end
     /// it.
     fn h3_bytes(&mut self, shared: &Shared, p: usize, s: usize, data: &[u8], ends: bool) {
+        if p >= self.conns.len() || s >= self.conns.len() || s >= self.quic.flows.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() {
+            return;
+        }
         let generation = self.conns[s].generation;
         let mut from = 0;
         while from < data.len() {
+            if l >= self.quic.links.len() || s >= self.conns.len() || s >= self.quic.flows.len() {
+                return;
+            }
             if self.conns[s].kind != STREAM || self.conns[s].generation != generation {
                 return;
             }
             if self.conns[s].state == GONE || self.quic.flows[s].deaf {
                 // No more of it is read. What comes is done with at once.
-                self.quic.flows[s].consumed += (data.len() - from) as u64;
+                self.quic.flows[s].consumed = self.quic.flows[s].consumed.saturating_add((data.len() - from) as u64);
                 break;
             }
             let step = self.quic.flows[s].frames.next(&data[from..], SECTION);
@@ -1507,21 +1703,38 @@ impl Worker {
                 self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
                 return;
             }
-            let part = &data[from + step.from..from + step.used];
-            from += step.used;
+            let part_start = match from.checked_add(step.from) {
+                Some(v) => v,
+                None => {
+                    self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
+                    return;
+                }
+            };
+            let part_end = match from.checked_add(step.used) {
+                Some(v) if v <= data.len() && part_start <= v => v,
+                _ => {
+                    self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
+                    return;
+                }
+            };
+            let part = &data[part_start..part_end];
+            from = part_end;
             // The start of a frame is done with as it is read.
-            self.quic.flows[s].consumed += step.from as u64;
+            self.quic.flows[s].consumed = self.quic.flows[s].consumed.saturating_add(step.from as u64);
             match step.kind {
                 h3::frame::HEAD => {
                     let conn = &mut self.conns[s];
                     let flow = &mut self.quic.flows[s];
                     let at = flow.gathered;
-                    if at + part.len() > conn.output.mem.len() || conn.output.len() != 0 {
-                        self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
-                        return;
-                    }
-                    conn.output.mem[at..at + part.len()].copy_from_slice(part);
-                    flow.gathered = at + part.len();
+                    let next = match at.checked_add(part.len()) {
+                        Some(next) if next <= conn.output.mem.len() && conn.output.len() == 0 => next,
+                        _ => {
+                            self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
+                            return;
+                        }
+                    };
+                    conn.output.mem[at..next].copy_from_slice(part);
+                    flow.gathered = next;
                     if step.last {
                         self.h3_head(shared, p, s, ends && from == data.len());
                     }
@@ -1532,7 +1745,7 @@ impl Worker {
                     let flow = &mut self.quic.flows[s];
                     if conn.state != EXCHANGE {
                         // The request is answered already.
-                        flow.consumed += part.len() as u64;
+                        flow.consumed = flow.consumed.saturating_add(part.len() as u64);
                         continue;
                     }
                     if !flow.tailing {
@@ -1540,13 +1753,22 @@ impl Worker {
                         flow.tail = conn.input.end;
                         flow.gathered = 0;
                     }
-                    let at = flow.tail + flow.gathered;
-                    if at + part.len() > conn.input.mem.len() {
-                        self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
-                        return;
-                    }
-                    conn.input.mem[at..at + part.len()].copy_from_slice(part);
-                    flow.gathered += part.len();
+                    let at = match flow.tail.checked_add(flow.gathered) {
+                        Some(at) => at,
+                        None => {
+                            self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
+                            return;
+                        }
+                    };
+                    let next = match at.checked_add(part.len()) {
+                        Some(next) if next <= conn.input.mem.len() => next,
+                        _ => {
+                            self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
+                            return;
+                        }
+                    };
+                    conn.input.mem[at..next].copy_from_slice(part);
+                    flow.gathered = flow.gathered.saturating_add(part.len());
                     if step.last {
                         self.h3_trailers(shared, p, s);
                     }
@@ -1565,9 +1787,12 @@ impl Worker {
                 }
                 _ => {
                     // A frame of a kind unknown, which is passed over.
-                    self.quic.flows[s].consumed += part.len() as u64;
+                    self.quic.flows[s].consumed = self.quic.flows[s].consumed.saturating_add(part.len() as u64);
                 }
             }
+        }
+        if l >= self.quic.links.len() || s >= self.conns.len() || s >= self.quic.flows.len() {
+            return;
         }
         if self.conns[s].kind != STREAM || self.conns[s].generation != generation {
             return;
@@ -1583,7 +1808,7 @@ impl Worker {
                 self.h3_reject(shared, s, error);
             }
         }
-        if self.conns[s].kind == STREAM && self.conns[s].generation == generation {
+        if s < self.conns.len() && self.conns[s].kind == STREAM && self.conns[s].generation == generation {
             self.h3_credit(p, s);
         }
     }
@@ -1591,6 +1816,9 @@ impl Worker {
     /// Reads no more of a request, and says so to a client that is still
     /// sending it.
     fn h3_deafen(&mut self, s: usize, error: u64) {
+        if s >= self.conns.len() || s >= self.quic.flows.len() {
+            return;
+        }
         if self.conns[s].kind != STREAM || self.conns[s].state == GONE {
             return;
         }
@@ -1610,7 +1838,13 @@ impl Worker {
     /// such stream may have cost a backend a request.
     fn h3_misuse(&mut self, s: usize) {
         if let Some(p) = self.quic_parent(s) {
+            if p >= self.conns.len() {
+                return;
+            }
             let l = self.conns[p].session as usize;
+            if l >= self.quic.links.len() {
+                return;
+            }
             let link = &mut self.quic.links[l];
             link.faults = link.faults.saturating_add(1);
             if link.faults > FAULTS.saturating_add(link.completed.saturating_mul(2)) {
@@ -1621,6 +1855,9 @@ impl Worker {
 
     /// Gives a stream up both ways, for what the request was.
     fn h3_reject(&mut self, shared: &Shared, s: usize, error: u64) {
+        if s >= self.conns.len() || s >= self.quic.flows.len() {
+            return;
+        }
         if self.conns[s].kind != STREAM || self.conns[s].state == GONE {
             return;
         }
@@ -1633,13 +1870,23 @@ impl Worker {
     /// A request's field section is all there. `alone` says that the
     /// stream ended with it.
     fn h3_head(&mut self, shared: &Shared, p: usize, s: usize, alone: bool) {
+        if p >= self.conns.len() || s >= self.conns.len() || s >= self.quic.flows.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() {
+            return;
+        }
         let size = self.quic.flows[s].gathered;
         {
             let flow = &mut self.quic.flows[s];
             flow.gathered = 0;
             flow.begun = true;
-            flow.consumed += size as u64;
+            flow.consumed = flow.consumed.saturating_add(size as u64);
+        }
+        if size > self.conns[s].output.mem.len() {
+            self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
+            return;
         }
         let mut scratch = std::mem::take(&mut self.quic.scratch);
         let (built, length) = {
@@ -1664,18 +1911,24 @@ impl Worker {
         }
         if built.status != h3::request::READY {
             self.refuse(shared, s, built.status);
-        } else {
+        } else if length <= conn.input.mem.len() {
             conn.input.end = length;
             self.begin(shared, s, length);
+        } else {
+            self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
+            return;
         }
         // A request that is answered here has no use for what follows it.
-        if self.conns[s].kind == STREAM && self.conns[s].state != EXCHANGE && !alone {
+        if s < self.conns.len() && self.conns[s].kind == STREAM && self.conns[s].state != EXCHANGE && !alone {
             self.h3_deafen(s, h3::frame::NO_ERROR);
         }
     }
 
     /// Some of a request's content.
     fn h3_body(&mut self, shared: &Shared, s: usize, part: &[u8]) {
+        if s >= self.conns.len() || s >= self.quic.flows.len() {
+            return;
+        }
         let conn = &mut self.conns[s];
         conn.received = conn.received.saturating_add(part.len() as u64);
         if conn.has_declared && conn.received > conn.declared {
@@ -1684,7 +1937,7 @@ impl Worker {
         }
         if conn.state != EXCHANGE {
             // The proxy itself is answering, or the backend has.
-            self.quic.flows[s].consumed += part.len() as u64;
+            self.quic.flows[s].consumed = self.quic.flows[s].consumed.saturating_add(part.len() as u64);
             self.h3_deafen(s, h3::frame::NO_ERROR);
             return;
         }
@@ -1702,19 +1955,25 @@ impl Worker {
 
     /// A trailer section is all there. It is checked and dropped.
     fn h3_trailers(&mut self, shared: &Shared, p: usize, s: usize) {
+        if p >= self.conns.len() || s >= self.conns.len() || s >= self.quic.flows.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() {
+            return;
+        }
         let (at, size) = {
             let flow = &mut self.quic.flows[s];
             let found = (flow.tail, flow.gathered);
             flow.tailing = false;
             flow.gathered = 0;
-            flow.consumed += found.1 as u64;
+            flow.consumed = flow.consumed.saturating_add(found.1 as u64);
             found
         };
         let mut scratch = std::mem::take(&mut self.quic.scratch);
         let status = {
             let conn = &self.conns[s];
-            if at + size > conn.input.mem.len() {
+            if at > conn.input.mem.len() || size > conn.input.mem.len() - at {
                 h3::request::BROKEN
             } else {
                 h3::request::trailers(&conn.input.mem[at..at + size], &mut scratch, &mut self.quic.table, &mut self.list)
@@ -1730,6 +1989,9 @@ impl Worker {
 
     /// The request on a stream has ended.
     fn h3_ended(&mut self, shared: &Shared, s: usize) {
+        if s >= self.conns.len() {
+            return;
+        }
         let conn = &mut self.conns[s];
         if conn.has_declared && conn.received != conn.declared {
             // Shorter than it said. The backend must not take it for whole.
@@ -1747,6 +2009,9 @@ impl Worker {
     /// move anything. A field section is waited for whole, and may be as
     /// long as the window.
     fn h3_credit(&mut self, p: usize, s: usize) {
+        if s >= self.conns.len() || s >= self.quic.flows.len() {
+            return;
+        }
         let flow = &mut self.quic.flows[s];
         if flow.deaf || flow.recv.ended || flow.recv.reset || self.conns[s].state == GONE {
             return;
@@ -1766,7 +2031,13 @@ impl Worker {
 
     /// What became of something that was sent.
     fn h3_item(&mut self, p: usize, event: &Event) {
+        if p >= self.conns.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() {
+            return;
+        }
         let item = event.item;
         let acked = event.kind == conn::ACKED;
         let length = item.length as usize;
@@ -1811,13 +2082,13 @@ impl Worker {
                     if base > flow.kept && conn.state != GONE {
                         let gone = ((base - flow.kept) as usize).min(conn.output.len());
                         conn.output.consume(gone);
-                        flow.kept += gone as u64;
+                        flow.kept = flow.kept.saturating_add(gone as u64);
                         flow.moved = true;
                     }
                     if flow.send.done() {
                         flow.moved = true;
                     }
-                    let room = conn.output.start + conn.output.space();
+                    let room = conn.output.start.saturating_add(conn.output.space());
                     if flow.moved && conn.state != GONE && (room >= WAKE_ROOM || conn.output.len() == 0 || flow.send.done()) {
                         // Its exchange has room to write in, or is done.
                         self.enqueue(s);
@@ -1856,8 +2127,11 @@ impl Worker {
     /// more since the last time, 0 if not and -1 if the connection is
     /// gone.
     pub fn h3_flush(&mut self, p: usize, c: usize) -> i8 {
+        if p >= self.conns.len() || c >= self.conns.len() || c >= self.quic.flows.len() {
+            return -1;
+        }
         let l = self.conns[p].session as usize;
-        if self.quic.links[l].dead || self.quic.links[l].conn.over() {
+        if l >= self.quic.links.len() || self.quic.links[l].dead || self.quic.links[l].conn.over() {
             return -1;
         }
         let flow = &mut self.quic.flows[c];
@@ -1869,8 +2143,8 @@ impl Worker {
         flow.moved = false;
         conn.sent = flow.send.sent;
         conn.end_queued = flow.send.done();
-        conn.writable = conn.output.start + conn.output.space() >= ROOMY;
-        let end = flow.kept + conn.output.len() as u64;
+        conn.writable = conn.output.start.saturating_add(conn.output.space()) >= ROOMY;
+        let end = flow.kept.saturating_add(conn.output.len() as u64);
         if flow.send.next(end, conn.response_done, usize::MAX, u64::MAX).is_some() {
             self.enqueue(p);
         }
@@ -1884,6 +2158,9 @@ impl Worker {
     /// Notes how much of a stream's request body has been sent on, which
     /// is what its window follows.
     pub fn h3_consumed(&mut self, p: usize, c: usize) {
+        if c >= self.conns.len() || c >= self.quic.flows.len() {
+            return;
+        }
         let conn = &mut self.conns[c];
         let total = conn.request_body.total;
         if total <= conn.credited {
@@ -1898,7 +2175,13 @@ impl Worker {
     /// Stages the head that tells a client to send the body it is holding
     /// back. Returns its length.
     pub fn h3_proceed(&mut self, c: usize) -> u64 {
+        if c >= self.conns.len() {
+            return 0;
+        }
         self.attach(c);
+        if c >= self.conns.len() {
+            return 0;
+        }
         let conn = &mut self.conns[c];
         let end = conn.output.end;
         let (length, full) = {
@@ -1917,12 +2200,15 @@ impl Worker {
     /// not give after all. An interim head that the client may have some
     /// of is kept whole, and nothing else can have gone.
     pub fn h3_rewind(&mut self, c: usize) {
+        if c >= self.conns.len() || c >= self.quic.flows.len() {
+            return;
+        }
         let flow = &mut self.quic.flows[c];
         let conn = &mut self.conns[c];
         let sent = flow.send.sent;
         let upto = if sent == 0 { 0 } else { sent.max(conn.interim_len) };
         let keep = (upto.saturating_sub(flow.kept) as usize).min(conn.output.len());
-        conn.output.end = conn.output.start + keep;
+        conn.output.end = conn.output.start.saturating_add(keep).min(conn.output.mem.len());
         if keep == 0 {
             conn.output.start = 0;
             conn.output.end = 0;
@@ -1933,7 +2219,7 @@ impl Worker {
     /// Whether what the exchange writes of a stream's response is to be
     /// put in frames as it is written.
     pub fn h3_wraps(&self, c: usize) -> bool {
-        self.conns[c].kind == STREAM && c < self.quic.flows.len() && self.quic.flows[c].wraps && self.quic_parent(c).is_some()
+        c < self.conns.len() && self.conns[c].kind == STREAM && c < self.quic.flows.len() && self.quic.flows[c].wraps && self.quic_parent(c).is_some()
     }
 
     /// Notes whether the response a stream has begun has content of a
@@ -1946,13 +2232,16 @@ impl Worker {
 
     /// A stream's request has not come in the time there is for one.
     pub fn h3_late(&mut self, shared: &Shared, s: usize) {
+        if s >= self.conns.len() {
+            return;
+        }
         if self.quic_parent(s).is_none() {
             self.close(s);
             return;
         }
         let generation = self.conns[s].generation;
         self.refuse(shared, s, 408);
-        if self.conns[s].kind == STREAM && self.conns[s].generation == generation {
+        if s < self.conns.len() && self.conns[s].kind == STREAM && self.conns[s].generation == generation {
             self.h3_deafen(s, h3::frame::NO_ERROR);
         }
     }
@@ -1960,10 +2249,25 @@ impl Worker {
     /// Stages a response of the proxy's own for a stream: a head, and a
     /// body unless the status or the method has none.
     pub fn h3_local(&mut self, shared: &Shared, c: usize, status: u16, location: usize) {
+        if c >= self.conns.len() {
+            return;
+        }
         self.attach(c);
-        let server = &shared.config.servers[self.conns[c].server as usize];
+        if c >= self.conns.len() {
+            return;
+        }
+        let server_idx = self.conns[c].server as usize;
+        if server_idx >= shared.config.servers.len() {
+            self.close(c);
+            return;
+        }
+        let server = &shared.config.servers[server_idx];
         let none: &[Set] = &[];
         let (text, added) = if location != usize::MAX {
+            if location >= server.locations.len() {
+                self.close(c);
+                return;
+            }
             let found = &server.locations[location];
             let text = match &found.text {
                 Some(text) => Some(text.as_slice()),
@@ -1976,7 +2280,7 @@ impl Worker {
         let phrase = emit::reason(status);
         let length = match text {
             Some(body) => body.len(),
-            None => phrase.len() + 1,
+            None => phrase.len().saturating_add(1),
         };
         let conn = &mut self.conns[c];
         let with_body = !conn.to_head && status != 204 && status != 205 && status != 304 && length > 0;
@@ -2017,7 +2321,13 @@ impl Worker {
             Some(p) => p,
             None => return false,
         };
+        if p >= self.conns.len() || s >= self.conns.len() || s >= self.quic.flows.len() {
+            return false;
+        }
         let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() {
+            return false;
+        }
         if self.quic.links[l].dead {
             self.h3_unlink(l, s);
             return false;
@@ -2055,6 +2365,9 @@ impl Worker {
         }
         flow.deaf = true;
         self.detach(s);
+        if s >= self.conns.len() {
+            return false;
+        }
         let conn = &mut self.conns[s];
         conn.state = GONE;
         conn.peer = NONE;
@@ -2066,6 +2379,9 @@ impl Worker {
 
     /// Takes a stream out of its connection's ring.
     fn h3_unlink(&mut self, l: usize, s: usize) {
+        if l >= self.quic.links.len() || s >= self.conns.len() {
+            return;
+        }
         let (next, prev) = (self.conns[s].next, self.conns[s].prev);
         let alone = next == s as u32
             || next == NONE
@@ -2095,6 +2411,9 @@ impl Worker {
     /// One turn for a QUIC connection: write what there is to write, end
     /// it if it is over, and ask for the time it next wants.
     pub fn quic_step(&mut self, shared: &Shared, p: usize) {
+        if p >= self.conns.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
         if l >= self.quic.links.len() || self.quic.links[l].dead {
             return;
@@ -2117,15 +2436,20 @@ impl Worker {
         if !self.quic.links[l].conn.over() {
             self.quic_send(p);
         }
+        if p >= self.conns.len() || l >= self.quic.links.len() {
+            return;
+        }
         if self.quic.links[l].conn.over() {
             let fd = self.conns[p].fd;
             let shake = self.quic.links[l].shake as usize;
-            let mut out = std::mem::take(&mut self.quic.out);
-            let length = self.quic.links[l].conn.farewell(&mut self.quic.shakes[shake], &mut out);
-            if length > 0 && length <= out.len() {
-                let _ = sys::send_to(fd, &out[..length], &self.quic.links[l].peer);
+            if shake < self.quic.shakes.len() {
+                let mut out = std::mem::take(&mut self.quic.out);
+                let length = self.quic.links[l].conn.farewell(&mut self.quic.shakes[shake], &mut out);
+                if length > 0 && length <= out.len() {
+                    let _ = sys::send_to(fd, &out[..length], &self.quic.links[l].peer);
+                }
+                self.quic.out = out;
             }
-            self.quic.out = out;
             self.quic_end(shared, p);
             return;
         }
@@ -2134,6 +2458,9 @@ impl Worker {
 
     /// Whether a connection has frames of its streams to write.
     fn quic_wants(&self, l: usize) -> bool {
+        if l >= self.quic.links.len() {
+            return false;
+        }
         let link = &self.quic.links[l];
         let credit = link.conn.credit();
         if link.words_open && link.told.next(link.words_len as u64, false, usize::MAX, credit).is_some() {
@@ -2155,7 +2482,7 @@ impl Worker {
                 return true;
             }
             if !flow.reset_sent && conn.state != GONE {
-                let end = flow.kept + conn.output.len() as u64;
+                let end = flow.kept.saturating_add(conn.output.len() as u64);
                 if flow.send.next(end, conn.response_done, usize::MAX, credit).is_some() {
                     return true;
                 }
@@ -2172,7 +2499,13 @@ impl Worker {
     /// Writes datagrams for a connection: as many as it may send now, or
     /// as one turn allows.
     fn quic_send(&mut self, p: usize) {
+        if p >= self.conns.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() {
+            return;
+        }
         let fd = self.conns[p].fd;
         let mut out = std::mem::take(&mut self.quic.out);
         let mut wanted = self.quic_wants(l);
@@ -2184,7 +2517,13 @@ impl Worker {
                 break;
             }
             rounds += 1;
+            if l >= self.quic.links.len() {
+                break;
+            }
             let shake = self.quic.links[l].shake as usize;
+            if shake >= self.quic.shakes.len() {
+                break;
+            }
             let link = &mut self.quic.links[l];
             let mut made = match link.conn.begin(&mut self.quic.shakes[shake], self.now, &mut out, wanted) {
                 Some(made) => made,
@@ -2207,7 +2546,14 @@ impl Worker {
                     }
                 };
                 let from = offset as usize;
-                if from + length > link.words_len || !link.conn.stream(&mut made, &mut out, OURS, 3, offset, &link.words[from..from + length], false) {
+                let to = match from.checked_add(length) {
+                    Some(to) if to <= link.words_len && to <= link.words.len() => to,
+                    _ => {
+                        more_wanted = true;
+                        break;
+                    }
+                };
+                if !link.conn.stream(&mut made, &mut out, OURS, 3, offset, &link.words[from..to], false) {
                     more_wanted = true;
                     break;
                 }
@@ -2271,7 +2617,7 @@ impl Worker {
                 }
                 if !(flow.reset_sent || flow.reset_owed || conn.state == GONE) {
                     loop {
-                        let end = flow.kept + conn.output.len() as u64;
+                        let end = flow.kept.saturating_add(conn.output.len() as u64);
                         let ends = conn.response_done;
                         let offset = match flow.send.peek(end, ends, link.conn.credit()) {
                             Some(offset) => offset,
@@ -2288,11 +2634,16 @@ impl Worker {
                         if offset < flow.kept {
                             break;
                         }
-                        let from = conn.output.start + (offset - flow.kept) as usize;
-                        if from + length > conn.output.end {
-                            break;
-                        }
-                        if !link.conn.stream(&mut made, &mut out, key, id, offset, &conn.output.mem[from..from + length], last) {
+                        let delta = (offset - flow.kept) as usize;
+                        let from = match conn.output.start.checked_add(delta) {
+                            Some(from) => from,
+                            None => break,
+                        };
+                        let stop = match from.checked_add(length) {
+                            Some(stop) if from <= stop && stop <= conn.output.end && conn.output.end <= conn.output.mem.len() => stop,
+                            _ => break,
+                        };
+                        if !link.conn.stream(&mut made, &mut out, key, id, offset, &conn.output.mem[from..stop], last) {
                             more_wanted = true;
                             break;
                         }
@@ -2328,6 +2679,9 @@ impl Worker {
     /// Tells the client that no new request is taken, and which was the
     /// last that may be. The connection ends with its last stream.
     pub fn quic_stop(&mut self, p: usize) {
+        if p >= self.conns.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
         if l >= self.quic.links.len() {
             return;
@@ -2340,8 +2694,8 @@ impl Worker {
         if link.words_open {
             let mut frame = [0u8; 12];
             let size = goaway_frame(link.beyond, &mut frame);
-            if size != 0 && link.words_len + size <= WORDS {
-                let at = link.words_len;
+            let at = link.words_len;
+            if size != 0 && size <= frame.len() && at <= WORDS && size <= WORDS - at {
                 link.words[at..at + size].copy_from_slice(&frame[..size]);
                 link.words_len = at + size;
             } else if !link.conn.over() {
@@ -2353,10 +2707,20 @@ impl Worker {
 
     /// A connection is over: its streams end, and it is forgotten.
     fn quic_end(&mut self, shared: &Shared, p: usize) {
+        if p >= self.conns.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
+        if l >= self.quic.links.len() {
+            self.close(p);
+            return;
+        }
         self.quic.links[l].dead = true;
         let mut count = 0u64;
         loop {
+            if l >= self.quic.links.len() {
+                break;
+            }
             let first = self.quic.links[l].first_stream;
             if first == NONE || (first as usize) >= self.conns.len() || count > STREAMS {
                 break;
@@ -2366,13 +2730,18 @@ impl Worker {
             self.close(s);
             count += 1;
         }
-        self.quic.links[l].first_stream = NONE;
-        self.quic.links[l].streams = 0;
+        if l < self.quic.links.len() {
+            self.quic.links[l].first_stream = NONE;
+            self.quic.links[l].streams = 0;
+        }
         self.close(p);
     }
 
     /// Gives back what a connection's slot held, as the slot closes.
     pub fn quic_release(&mut self, p: usize) {
+        if p >= self.conns.len() {
+            return;
+        }
         let l = self.conns[p].session as usize;
         self.conns[p].session = NONE;
         if l >= self.quic.links.len() {
@@ -2380,6 +2749,9 @@ impl Worker {
         }
         self.quic_disarm(l);
         self.quic_unlist(l);
+        if l >= self.quic.links.len() {
+            return;
+        }
         let shake = self.quic.links[l].shake as usize;
         if shake != 0 && shake < self.quic.shakes.len() {
             self.quic.shakes[shake].end();

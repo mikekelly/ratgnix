@@ -1,6 +1,7 @@
 //! ratgnix: a minimal nginx-like HTTP reverse proxy. See docs/design.md.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
+#![never_panics]
 
 mod balance;
 mod config;
@@ -25,27 +26,30 @@ fn say(text: &str) {
 }
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
+    let args: Vec<String> = std::env::args().collect();
     let mut config = String::from("ratgnix.conf");
     let mut check_only = false;
-    while let Some(arg) = args.next() {
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = &args[i];
         if arg == "-v" {
             say(VERSION);
             return ExitCode::SUCCESS;
         } else if arg == "-t" {
             check_only = true;
         } else if arg == "-c" {
-            match args.next() {
-                Some(path) => config = path,
-                None => {
-                    say(USAGE);
-                    return ExitCode::FAILURE;
-                }
+            i = i.saturating_add(1);
+            if i < args.len() {
+                config = args[i].clone();
+            } else {
+                say(USAGE);
+                return ExitCode::FAILURE;
             }
         } else {
             say(USAGE);
             return ExitCode::FAILURE;
         }
+        i = i.saturating_add(1);
     }
     let source = match std::fs::read(&config) {
         Ok(bytes) => bytes,
@@ -107,8 +111,8 @@ fn beside(config: &str, name: &[u8]) -> String {
         return name;
     }
     match config.rfind('/') {
-        Some(at) => format!("{}/{}", &config[..at], name),
-        None => name,
+        Some(at) if at <= config.len() => format!("{}/{}", &config[..at], name),
+        _ => name,
     }
 }
 
@@ -161,24 +165,24 @@ fn identities(parsed: &config::Config, config: &str) -> Result<(Option<Table>, V
 /// These are the configured payload sizes, not the resident set. The
 /// runtime, stacks, allocator, configuration and kernel use more memory.
 fn resources(parsed: &config::Config, workers: usize, identities: &[Option<Identity>]) {
-    let buffers = workers * parsed.connections * (2 * config::BUFFER);
+    let buffers = workers.saturating_mul(parsed.connections).saturating_mul(2 * config::BUFFER);
     let mut history = 0usize;
-    let idle = idle::bytes(parsed) * workers;
+    let idle = idle::bytes(parsed).saturating_mul(workers);
     for group in &parsed.groups {
         for backend in &group.backends {
-            history += balance::window_slots(backend) * 8;
+            history = history.saturating_add(balance::window_slots(backend).saturating_mul(8));
         }
     }
     // Standard descriptors, signalfd, one poller per worker and its
     // listeners plus all of its connection slots.
-    let fds = 4 + workers * (1 + parsed.listeners.len() + parsed.connections);
+    let fds = 4usize.saturating_add(workers.saturating_mul(1usize.saturating_add(parsed.listeners.len()).saturating_add(parsed.connections)));
     say(&format!("ratgnix: workers={} buffers_bytes={} failure_history_bytes={} idle_index_bytes={} descriptors={}\n",
         workers, buffers, history, idle, fds));
     let (slots, sessions, http2) = worker::storage(parsed);
     say(&format!("ratgnix: slot_arrays_bytes={} http2_sessions={} http2_bytes={}\n",
-        workers * slots, workers * sessions, workers * http2));
+        workers.saturating_mul(slots), workers.saturating_mul(sessions), workers.saturating_mul(http2)));
     let (states, bytes) = worker::secure_storage(parsed);
-    say(&format!("ratgnix: tls_states={} tls_bytes={}\n", workers * states, workers * bytes));
+    say(&format!("ratgnix: tls_states={} tls_bytes={}\n", workers.saturating_mul(states), workers.saturating_mul(bytes)));
     let mut chain = 0;
     for identity in identities {
         if let Some(identity) = identity {
@@ -187,7 +191,7 @@ fn resources(parsed: &config::Config, workers: usize, identities: &[Option<Ident
     }
     let (connections, handshakes, bytes) = worker::quic_storage(parsed, chain);
     say(&format!("ratgnix: quic_connections={} quic_handshakes={} quic_bytes={}\n",
-        workers * connections, workers * handshakes, workers * bytes));
+        workers.saturating_mul(connections), workers.saturating_mul(handshakes), workers.saturating_mul(bytes)));
 }
 
 /// Open and register every listener and allocate every worker before
