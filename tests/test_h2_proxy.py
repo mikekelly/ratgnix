@@ -729,25 +729,36 @@ class Fuzz(Live):
         fuzz = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(fuzz)
         self.start(slots=64, server="client_header_timeout 2s; client_body_timeout 2s; send_timeout 2s; keepalive_timeout 2s;")
+
+        def capacity():
+            """How many of 40 streams at once the worker has slots for."""
+            connection = Connection(self.port)
+            streams = [connection.get(b"/slow/300") for _ in range(40)]
+            results = [connection.wait(stream) for stream in streams]
+            connection.close()
+            served = [result for result in results if result.reset is None]
+            self.assertEqual([result.body for result in served], [b"slow\n"] * len(served))
+            self.assertEqual({result.reset for result in results} - {None}, {REFUSED_STREAM})
+            return len(served)
+
+        before = capacity()
+        self.assertGreater(before, 20)
+        self.assertLess(before, 40)
         rng = random.Random(int(os.environ.get("H2FUZZ_SEED", "7")))
         for index in range(int(os.environ.get("H2FUZZ_ROUNDS", "300"))):
             fuzz.one(self.port, rng)
             self.assertTrue(self.proxy.alive(), "the proxy died at round %d" % index)
-        # Whatever was left half done is given up within the timeouts, and
-        # every slot comes back.
+        # Whatever was left half done is given up within the timeouts. A
+        # slot that never came back would leave room for one stream fewer.
         deadline = time.time() + 20
-        while True:
-            try:
-                connection = Connection(self.port)
-                streams = [connection.get(b"/slow/50") for _ in range(20)]
-                bodies = [connection.wait(stream).body for stream in streams]
-                connection.close()
-                if bodies == [b"slow\n"] * 20:
-                    break
-            except (Closed, OSError, TimeoutError, AssertionError):
-                pass
-            self.assertLess(time.time(), deadline, "the proxy never recovered its slots")
+        after = None
+        while after != before:
+            self.assertLess(time.time(), deadline, "%s streams fit where %d did" % (after, before))
             time.sleep(0.2)
+            try:
+                after = capacity()
+            except (Closed, OSError, TimeoutError, AssertionError):
+                after = None
 
 
 if __name__ == "__main__":

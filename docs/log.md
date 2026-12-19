@@ -190,7 +190,7 @@ The cost of this shape is that each stream takes a slot and two 32 KiB buffers w
 ### Evidence
 
 - 40 tests drive the listener with a client that sends exactly the frames a test names: bodies of both framings up to 300 KB, 120 concurrent streams, flow control in both directions, 25 connection errors, stream errors that leave the connection usable, failing backends, each flood limit, timeouts and `SIGTERM`. curl uploads and downloads through it with `--http2-prior-knowledge`.
-- [`tools/h2fuzz.py`](../tools/h2fuzz.py) sends frame sequences that are mostly well formed with faults mixed in. 1,800 connections over three seeds left the proxy answering and every slot recovered. This shows no crash was found, not that none exists.
+- [`tools/h2fuzz.py`](../tools/h2fuzz.py) sends frame sequences that are mostly well formed with faults mixed in. The test measures how many streams fit at once before the run and requires the same number afterwards, so one slot that never came back fails it. 1,800 connections over three seeds, at the commit that includes the reviewed reset and `SETTINGS` changes, left the proxy answering with its capacity unchanged. This shows no crash or leak was found, not that none exists.
 - The proof build passed with the listener linked in ([run 50422587202](https://github.com/mikolalysenko/ratgnix/actions/runs/50422587202)). The worker and the HTTP/2 crate do not yet carry a no-panic contract, so for them that run is a build and a test run on checked executables, nothing more.
 
 ### Known gaps
