@@ -200,10 +200,13 @@ impl Session {
     /// a client may send between two of them.
     fn before(&mut self, record: &mut [u8], scratch: &mut [u8], out: &mut Vec<u8>) -> Step {
         let used = record.len();
+        if used < record::HEADER {
+            return self.fail(record::DECODE_ERROR);
+        }
         match record[0] {
             record::HANDSHAKE => {
                 let body = &record[record::HEADER..];
-                if self.held + body.len() > MESSAGE || scratch.len() < self.held + body.len() {
+                if self.held > MESSAGE || body.len() > MESSAGE - self.held || scratch.len() < self.held + body.len() {
                     return self.fail(record::DECODE_ERROR);
                 }
                 scratch[self.held..self.held + body.len()].copy_from_slice(body);
@@ -258,7 +261,7 @@ impl Session {
         if retry > 0 {
             // A HelloRetryRequest, and for a middlebox that expects TLS
             // 1.2 what would follow a ServerHello there.
-            if record::room(out) < retry + 16 || !record::plain(record::HANDSHAKE, &message[..retry], out) || !record::plain(record::CHANGE, &[1], out) {
+            if retry > message.len() || record::room(out) < retry.saturating_add(16) || !record::plain(record::HANDSHAKE, &message[..retry], out) || !record::plain(record::CHANGE, &[1], out) {
                 return self.fail(record::INTERNAL_ERROR);
             }
             self.state = AGAIN;
@@ -312,7 +315,7 @@ impl Session {
             Ok(found) => found,
             Err(alert) => return alert,
         };
-        if !record::plain(record::HANDSHAKE, &message[..end], out) {
+        if end > message.len() || !record::plain(record::HANDSHAKE, &message[..end], out) {
             return record::INTERNAL_ERROR;
         }
         // A middlebox that expects TLS 1.2 wants to see this once.
@@ -347,6 +350,9 @@ impl Session {
     /// A record while the client's Finished is awaited.
     fn finishing(&mut self, record: &mut [u8], scratch: &mut [u8]) -> Step {
         let used = record.len();
+        if used < record::HEADER {
+            return self.fail(record::DECODE_ERROR);
+        }
         match record[0] {
             record::CHANGE => self.change(record),
             record::DATA => {
@@ -365,6 +371,9 @@ impl Session {
                 }
                 if opened.kind != record::HANDSHAKE || opened.length == 0 {
                     return self.fail(record::UNEXPECTED_MESSAGE);
+                }
+                if opened.length > record.len() - record::HEADER {
+                    return self.fail(record::DECODE_ERROR);
                 }
                 let body = &record[record::HEADER..record::HEADER + opened.length];
                 if self.held > 36 || body.len() > 36 - self.held || scratch.len() < 36 {
@@ -407,6 +416,9 @@ impl Session {
     /// A record on an open connection.
     fn opened(&mut self, record: &mut [u8], out: &mut Vec<u8>) -> Step {
         let used = record.len();
+        if used < record::HEADER {
+            return self.fail(record::DECODE_ERROR);
+        }
         if record[0] != record::DATA {
             return self.fail(record::UNEXPECTED_MESSAGE);
         }
@@ -429,7 +441,7 @@ impl Session {
                 Step { kind: DATA, used, start: record::HEADER, length: opened.length, alert: 0 }
             }
             record::ALERT => {
-                if opened.length != 2 {
+                if opened.length != 2 || record.len() - record::HEADER < 2 {
                     return self.fail(record::DECODE_ERROR);
                 }
                 if record[record::HEADER] == 1 && record[record::HEADER + 1] == record::CLOSE_NOTIFY {
@@ -440,6 +452,9 @@ impl Session {
             }
             record::HANDSHAKE => {
                 // Only a KeyUpdate, whole and alone (section 4.6.3).
+                if opened.length > record.len() - record::HEADER {
+                    return self.fail(record::DECODE_ERROR);
+                }
                 let body = &record[record::HEADER..record::HEADER + opened.length];
                 if body.len() != 5 || body[0] != 24 || body[1] != 0 || body[2] != 0 || body[3] != 1 {
                     return self.fail(record::UNEXPECTED_MESSAGE);

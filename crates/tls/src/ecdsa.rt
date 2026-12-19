@@ -51,8 +51,12 @@ fn integer(out: &mut [u8; LONGEST], at: usize, value: &[u8; 32]) -> usize {
     while skip < 31 && value[skip] == 0 {
         skip += 1;
     }
+    let skip = if skip < 32 { skip } else { 31 };
     let pad = if value[skip] & 0x80 != 0 { 1 } else { 0 };
     let length = 32 - skip + pad;
+    if at > LONGEST || LONGEST - at < 2 || LONGEST - at - 2 < length {
+        return at;
+    }
     out[at] = 2;
     out[at + 1] = length as u8;
     out[at + 2] = 0;
@@ -106,6 +110,9 @@ pub fn sign(table: &Table, key: &Key, digest: &[u8; 32], out: &mut [u8; LONGEST]
         let mut body = [0u8; LONGEST];
         let middle = integer(&mut body, 2, &p256::to_bytes(&r));
         let end = integer(&mut body, middle, &p256::to_bytes(&s));
+        if end < 2 || end > LONGEST {
+            continue;
+        }
         body[0] = 0x30;
         body[1] = (end - 2) as u8;
         *out = body;

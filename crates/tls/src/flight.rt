@@ -150,6 +150,9 @@ impl Flight {
             self.transcript.update(&first);
             let marker = sha256::digest(b"HelloRetryRequest");
             let end = server_hello(message, &marker, &scratch[found.session..found.session_end], None);
+            if end > message.len() {
+                return (record::INTERNAL_ERROR, 0);
+            }
             self.transcript.update(&message[..end]);
             self.early = found.early;
             self.retried = true;
@@ -203,6 +206,9 @@ impl Flight {
             None => return Err(record::ILLEGAL_PARAMETER),
         };
         let end = server_hello(message, &server_random, &scratch[self.hello.session..self.hello.session_end], Some(&public));
+        if end > message.len() {
+            return Err(record::INTERNAL_ERROR);
+        }
         self.transcript.update(&message[..end]);
         self.secret = schedule::handshake(&shared);
         let hash = self.transcript.finish();

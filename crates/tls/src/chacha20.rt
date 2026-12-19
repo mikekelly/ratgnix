@@ -11,6 +11,9 @@ const LANES: usize = 8;
 const WIDE: usize = LANES * 64;
 
 fn word(bytes: &[u8], at: usize) -> u32 {
+    if bytes.len() < 4 || at > bytes.len() - 4 {
+        return 0;
+    }
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
@@ -143,6 +146,9 @@ fn permute(start: &[u32; 16]) -> [u32; 16] {
 
 /// Every lane turned left by `count` bits, which is from 1 to 31.
 fn left(x: u32x8, count: u32) -> u32x8 {
+    if count == 0 || count >= 32 {
+        return x;
+    }
     (x << u32x8::splat(count)) | (x >> u32x8::splat(32 - count))
 }
 
@@ -322,7 +328,7 @@ pub fn apply(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
         number += 1;
     }
     let mut at = 0;
-    while data.len() - at >= 64 {
+    while at < data.len() && data.len() - at >= 64 {
         let words = permute(&start);
         start[12] = start[12].wrapping_add(1);
         let chunk = &mut data[at..at + 64];
@@ -336,8 +342,9 @@ pub fn apply(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
     }
     if at < data.len() {
         let words = permute(&start);
+        let rest = data.len() - at;
         let mut i = 0;
-        while at + i < data.len() {
+        while i < rest && i < 64 {
             data[at + i] ^= (words[i / 4] >> (8 * (i % 4) as u32)) as u8;
             i += 1;
         }

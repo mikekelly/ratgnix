@@ -12,6 +12,9 @@ type Field = [u64; 5];
 const MASK: u64 = (1 << 51) - 1;
 
 fn load(bytes: &[u8; 32], at: usize) -> u64 {
+    if at > 24 {
+        return 0;
+    }
     let mut value = 0u64;
     let mut i = 0;
     while i < 8 {
@@ -231,7 +234,7 @@ pub fn multiply(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
     let mut z3: Field = [1, 0, 0, 0, 0];
     let mut swapped = 0u64;
     let mut t = 255usize;
-    while t > 0 {
+    while t > 0 && t <= 255 {
         t -= 1;
         let bit = ((k[t >> 3] >> ((t & 7) as u32)) & 1) as u64;
         swapped ^= bit;

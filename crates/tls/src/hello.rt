@@ -96,7 +96,7 @@ fn listed(data: &[u8], at: usize, end: usize, wanted: usize) -> Option<bool> {
     }
     let mut found = false;
     let mut i = at;
-    while i < end {
+    while i + 1 < end {
         if (data[i] as usize) << 8 | data[i + 1] as usize == wanted {
             found = true;
         }
@@ -128,7 +128,7 @@ fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello,
                 Some(length) => length,
                 None => return DECODE_ERROR,
             };
-            if length != end - at || length == 0 {
+            if at > end || length != end - at || length == 0 {
                 return DECODE_ERROR;
             }
             let mut named = false;
@@ -148,7 +148,7 @@ fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello,
                 };
                 if name_type == 0 {
                     // One name of a type at most.
-                    if named || !host(&data[start..stop]) {
+                    if named || start > stop || stop > data.len() || !host(&data[start..stop]) {
                         return ILLEGAL_PARAMETER;
                     }
                     named = true;
@@ -163,7 +163,7 @@ fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello,
                 Some(length) => length,
                 None => return DECODE_ERROR,
             };
-            if length != end - at {
+            if at > end || length != end - at {
                 return DECODE_ERROR;
             }
             match listed(data, at, end, X25519) {
@@ -178,7 +178,7 @@ fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello,
                 Some(length) => length,
                 None => return DECODE_ERROR,
             };
-            if length != end - at {
+            if at > end || length != end - at {
                 return DECODE_ERROR;
             }
             match listed(data, at, end, SCHEME) {
@@ -193,7 +193,7 @@ fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello,
                 Some(length) => length,
                 None => return DECODE_ERROR,
             };
-            if length != end - at || length == 0 {
+            if at > end || length != end - at || length == 0 {
                 return DECODE_ERROR;
             }
             while at < end {
@@ -206,7 +206,7 @@ fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello,
                     Some(stop) => stop,
                     None => return DECODE_ERROR,
                 };
-                if length == 0 {
+                if length == 0 || start > stop || stop > data.len() {
                     return DECODE_ERROR;
                 }
                 if &data[start..stop] == b"h2" {
@@ -234,7 +234,7 @@ fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello,
                 Some(length) => length,
                 None => return DECODE_ERROR,
             };
-            if length != end - at {
+            if at > end || length != end - at {
                 return DECODE_ERROR;
             }
             match listed(data, at, end, TLS13) {
@@ -248,7 +248,7 @@ fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello,
                 Some(length) => length,
                 None => return DECODE_ERROR,
             };
-            if length != end - at {
+            if at > end || length != end - at {
                 return DECODE_ERROR;
             }
             while at < end {
@@ -267,7 +267,7 @@ fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello,
                 };
                 if group == X25519 {
                     // One share for a group, and of the group's size.
-                    if hello.has_share || length != 32 {
+                    if hello.has_share || length != 32 || start > stop || stop > data.len() || stop - start != 32 {
                         return ILLEGAL_PARAMETER;
                     }
                     hello.share.copy_from_slice(&data[start..stop]);
@@ -345,7 +345,7 @@ pub fn parse(message: &[u8], hello: &mut Hello) -> u8 {
     if length == 0 || skip(&mut at, end, length).is_none() {
         return DECODE_ERROR;
     }
-    let uncompressed = length == 1 && message[methods] == 0;
+    let uncompressed = length == 1 && methods < message.len() && message[methods] == 0;
     let mut found = Found { version: false, groups: false, group: false, schemes: false, scheme: false, shares: false };
     // A hello with no extensions is from before TLS 1.3.
     if at < end {
@@ -353,7 +353,7 @@ pub fn parse(message: &[u8], hello: &mut Hello) -> u8 {
             Some(length) => length,
             None => return DECODE_ERROR,
         };
-        if length != end - at {
+        if at > end || length != end - at {
             return DECODE_ERROR;
         }
         let mut seen = [0usize; EXTENSIONS];
@@ -373,11 +373,11 @@ pub fn parse(message: &[u8], hello: &mut Hello) -> u8 {
                 Some(stop) => stop,
                 None => return DECODE_ERROR,
             };
-            if count == EXTENSIONS {
+            if count >= EXTENSIONS {
                 return HANDSHAKE_FAILURE;
             }
             let mut i = 0;
-            while i < count {
+            while i < count && i < EXTENSIONS {
                 if seen[i] == kind {
                     return ILLEGAL_PARAMETER;
                 }
@@ -393,7 +393,7 @@ pub fn parse(message: &[u8], hello: &mut Hello) -> u8 {
         }
         // pre_shared_key must come last (RFC 8446 section 4.2.11).
         let mut i = 0;
-        while i < count {
+        while i < count && i < EXTENSIONS {
             if seen[i] == 41 && last != 41 {
                 return ILLEGAL_PARAMETER;
             }

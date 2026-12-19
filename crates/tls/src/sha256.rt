@@ -30,7 +30,7 @@ fn compress(state: &mut [u32; 8], block: &[u8]) {
         w[i] = (block[at] as u32) << 24 | (block[at + 1] as u32) << 16 | (block[at + 2] as u32) << 8 | block[at + 3] as u32;
         i += 1;
     }
-    while i < 64 {
+    while i >= 16 && i < 64 {
         let x = w[i - 15];
         let y = w[i - 2];
         let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
@@ -107,7 +107,7 @@ impl Sha256 {
             compress(&mut self.state, &block);
             self.held = 0;
         }
-        while data.len() - at >= BLOCK {
+        while at <= data.len() && data.len() - at >= BLOCK {
             compress(&mut self.state, &data[at..at + BLOCK]);
             at += BLOCK;
         }

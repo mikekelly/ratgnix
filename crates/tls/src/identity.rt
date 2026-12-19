@@ -38,6 +38,9 @@ pub fn base64(text: &[u8], out: &mut Vec<u8>) -> bool {
             continue;
         }
         if b == b'=' {
+            if padding >= 2 {
+                return false;
+            }
             padding += 1;
             continue;
         }
@@ -58,15 +61,18 @@ pub fn base64(text: &[u8], out: &mut Vec<u8>) -> bool {
             return false;
         };
         bits = (bits << 6) | value as u32;
-        held += 6;
-        count += 1;
+        held = held.saturating_add(6);
+        count = count.saturating_add(1);
         if held >= 8 {
             held -= 8;
+            if held >= 32 {
+                return false;
+            }
             out.push((bits >> held) as u8);
             bits &= (1 << held) - 1;
         }
     }
-    padding <= 2 && (count + padding) % 4 == 0 && bits == 0 && count % 4 != 1
+    padding <= 2 && count.checked_add(padding).map_or(false, |total| total % 4 == 0) && bits == 0 && count % 4 != 1
 }
 
 /// The next PEM block at or after `from`: where its label and its body
@@ -81,10 +87,19 @@ struct Block {
 
 fn block(text: &[u8], from: usize) -> Option<Block> {
     let begin = find(text, from, b"-----BEGIN ")?;
+    if text.len() < begin || text.len() - begin < 11 {
+        return None;
+    }
     let label = begin + 11;
     let label_end = find(text, label, b"-----")?;
+    if label_end < label || text.len() < label_end || text.len() - label_end < 5 {
+        return None;
+    }
     let body = label_end + 5;
     let body_end = find(text, body, b"-----END ")?;
+    if text.len() < body_end || text.len() - body_end < 9 {
+        return None;
+    }
     let closing = body_end + 9;
     let length = label_end - label;
     if length == 0 || text.len() < closing || text.len() - closing < 5 || text.len() - closing - 5 < length
@@ -145,10 +160,13 @@ fn sec1(der: &[u8], at: usize, end: usize, curve_known: bool) -> Result<[u8; 32]
         return Err(NOT_A_KEY);
     }
     let (tag, version, version_end) = element(der, start, stop).ok_or(NOT_A_KEY)?;
-    if tag != 0x02 || version_end - version != 1 || der[version] != 1 {
+    if tag != 0x02 || version >= version_end || version_end > der.len() || version_end - version != 1 || der[version] != 1 {
         return Err(NOT_A_KEY);
     }
     let (tag, number, number_end) = element(der, version_end, stop).ok_or(NOT_A_KEY)?;
+    if number > number_end || number_end > der.len() {
+        return Err(NOT_A_KEY);
+    }
     let length = number_end - number;
     if tag != 0x04 || length == 0 {
         return Err(NOT_A_KEY);
@@ -159,6 +177,9 @@ fn sec1(der: &[u8], at: usize, end: usize, curve_known: bool) -> Result<[u8; 32]
     let mut known = curve_known;
     if number_end < stop {
         let (tag, parameters, parameters_end) = element(der, number_end, stop).ok_or(NOT_A_KEY)?;
+        if parameters > parameters_end || parameters_end > der.len() {
+            return Err(NOT_A_KEY);
+        }
         if tag == 0xa0 {
             if &der[parameters..parameters_end] != CURVE {
                 return Err(NOT_P256);
@@ -181,11 +202,11 @@ fn pkcs8(der: &[u8]) -> Result<[u8; 32], &'static str> {
         return Err(NOT_A_KEY);
     }
     let (tag, version, version_end) = element(der, start, stop).ok_or(NOT_A_KEY)?;
-    if tag != 0x02 || version_end - version != 1 || der[version] > 1 {
+    if tag != 0x02 || version >= version_end || version_end > der.len() || version_end - version != 1 || der[version] > 1 {
         return Err(NOT_A_KEY);
     }
     let (tag, algorithm, algorithm_end) = element(der, version_end, stop).ok_or(NOT_A_KEY)?;
-    if tag != 0x30 {
+    if tag != 0x30 || algorithm > algorithm_end || algorithm_end > der.len() {
         return Err(NOT_A_KEY);
     }
     if algorithm_end - algorithm != EC_KEY.len() + CURVE.len() || &der[algorithm..algorithm + EC_KEY.len()] != EC_KEY {
@@ -210,6 +231,9 @@ pub fn private(text: &[u8]) -> Result<[u8; 32], &'static str> {
     loop {
         let found = block(text, from).ok_or(NOT_A_KEY)?;
         from = found.next;
+        if found.label > found.label_end || found.label_end > text.len() || found.body > found.body_end || found.body_end > text.len() {
+            return Err(NOT_A_KEY);
+        }
         let label = &text[found.label..found.label_end];
         // OpenSSL writes the curve's parameters as a block of their own.
         if label == b"EC PARAMETERS" {
@@ -251,7 +275,7 @@ pub fn chain(text: &[u8]) -> Result<(Vec<u8>, usize, usize), &'static str> {
     let mut list: Vec<u8> = Vec::new();
     let mut first = (0usize, 0usize);
     let mut from = 0;
-    let mut count = 0;
+    let mut count = 0usize;
     loop {
         let found = match block(text, from) {
             Some(found) => found,
@@ -263,6 +287,9 @@ pub fn chain(text: &[u8]) -> Result<(Vec<u8>, usize, usize), &'static str> {
             }
         };
         from = found.next;
+        if found.label > found.label_end || found.label_end > text.len() || found.body > found.body_end || found.body_end > text.len() {
+            return Err(NOT_A_CERTIFICATE);
+        }
         if &text[found.label..found.label_end] != b"CERTIFICATE" {
             return Err(NOT_A_CERTIFICATE);
         }
@@ -285,7 +312,7 @@ pub fn chain(text: &[u8]) -> Result<(Vec<u8>, usize, usize), &'static str> {
         // No extensions for this certificate.
         list.push(0);
         list.push(0);
-        count += 1;
+        count = count.saturating_add(1);
     }
     if count == 0 {
         return Err(NOT_A_CERTIFICATE);
@@ -298,7 +325,9 @@ pub fn chain(text: &[u8]) -> Result<(Vec<u8>, usize, usize), &'static str> {
     push24(&mut message, list.len());
     let offset = message.len();
     message.extend_from_slice(&list);
-    Ok((message, first.0 + offset, first.1 + offset))
+    let first_start = first.0.saturating_add(offset);
+    let first_end = first.1.saturating_add(offset);
+    Ok((message, first_start, first_end))
 }
 
 /// A chain and its key, checked to belong together: the first certificate

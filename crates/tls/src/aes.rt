@@ -150,6 +150,9 @@ fn sbox(q: &Planes) -> Planes {
 /// Exchanges the bits of `a` above those of `low` with the bits of `b` in
 /// `low`.
 fn swap(a: u64, b: u64, low: u64, shift: u32) -> (u64, u64) {
+    if shift >= 64 {
+        return (a, b);
+    }
     let high = low << shift;
     ((a & low) | ((b & low) << shift), ((a & high) >> shift) | (b & high))
 }
@@ -159,14 +162,14 @@ fn swap(a: u64, b: u64, low: u64, shift: u32) -> (u64, u64) {
 /// twice, it undoes itself.
 fn turn(q: &mut Planes) {
     let mut i = 0;
-    while i < 8 {
+    while i + 1 < 8 {
         let (a, b) = swap(q[i], q[i + 1], 0x5555555555555555, 1);
         q[i] = a;
         q[i + 1] = b;
         i += 2;
     }
     i = 0;
-    while i < 8 {
+    while i + 2 < 8 {
         let (a, b) = swap(q[i], q[i + 2], 0x3333333333333333, 2);
         q[i] = a;
         q[i + 2] = b;
@@ -174,7 +177,7 @@ fn turn(q: &mut Planes) {
         i += if i & 1 == 0 { 1 } else { 3 };
     }
     i = 0;
-    while i < 4 {
+    while i + 4 < 8 {
         let (a, b) = swap(q[i], q[i + 4], 0x0f0f0f0f0f0f0f0f, 4);
         q[i] = a;
         q[i + 4] = b;
@@ -185,6 +188,8 @@ fn turn(q: &mut Planes) {
 /// Where byte m of word i comes from, so that `turn` leaves each byte of
 /// the four blocks at its bit.
 fn place(i: usize, m: usize) -> usize {
+    let i = i & 7;
+    let m = m & 7;
     16 * (m >> 1) + 4 * (2 * (m & 1) + (i >> 2)) + (i & 3)
 }
 
@@ -195,7 +200,7 @@ fn load(blocks: &[u8; 64]) -> Planes {
         let mut word = 0u64;
         let mut m = 0;
         while m < 8 {
-            word |= (blocks[place(i, m)] as u64) << (8 * m as u32);
+            word |= (blocks[place(i, m) & 63] as u64) << (8 * m as u32);
             m += 1;
         }
         q[i] = word;
@@ -212,7 +217,7 @@ fn store(planes: &Planes, blocks: &mut [u8; 64]) {
     while i < 8 {
         let mut m = 0;
         while m < 8 {
-            blocks[place(i, m)] = (q[i] >> (8 * m as u32)) as u8;
+            blocks[place(i, m) & 63] = (q[i] >> (8 * m as u32)) as u8;
             m += 1;
         }
         i += 1;
@@ -277,7 +282,7 @@ impl Aes128 {
         round.copy_from_slice(key);
         let mut constant = 1u8;
         let mut number = 0;
-        loop {
+        while number < 11 {
             let mut four = [0u8; 64];
             let mut at = 0;
             while at < 64 {

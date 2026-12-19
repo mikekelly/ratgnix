@@ -167,7 +167,7 @@ pub fn next(payload: &[u8], at: &mut usize) -> Result<Frame, u64> {
         0x06 => {
             frame.offset = int(payload, at)?;
             let length = int(payload, at)?;
-            if length > wire::MAX - frame.offset {
+            if frame.offset > wire::MAX || length > wire::MAX - frame.offset {
                 return Err(FRAME_ENCODING_ERROR);
             }
             bytes(payload, at, length, &mut frame)?;
@@ -186,8 +186,8 @@ pub fn next(payload: &[u8], at: &mut usize) -> Result<Frame, u64> {
             if kind & 4 != 0 {
                 frame.offset = int(payload, at)?;
             }
-            let length = if kind & 2 != 0 { int(payload, at)? } else { (payload.len() - *at) as u64 };
-            if length > wire::MAX - frame.offset {
+            let length = if kind & 2 != 0 { int(payload, at)? } else { (payload.len().saturating_sub(*at)) as u64 };
+            if frame.offset > wire::MAX || length > wire::MAX - frame.offset {
                 return Err(FRAME_ENCODING_ERROR);
             }
             bytes(payload, at, length, &mut frame)?;
@@ -257,7 +257,7 @@ pub fn handshake_done(out: &mut Writer) {
 /// How many bytes a CRYPTO frame of `length` bytes at `offset` takes
 /// before its data.
 pub fn crypto_head(offset: u64, length: usize) -> usize {
-    1 + wire::size(offset) + wire::size(length as u64)
+    1usize.saturating_add(wire::size(offset)).saturating_add(wire::size(length as u64))
 }
 
 pub fn crypto(out: &mut Writer, offset: u64, data: &[u8]) {
@@ -270,7 +270,7 @@ pub fn crypto(out: &mut Writer, offset: u64, data: &[u8]) {
 /// How many bytes a STREAM frame takes before its data, when the length
 /// is written in two bytes.
 pub fn stream_head(id: u64, offset: u64) -> usize {
-    1 + wire::size(id) + (if offset > 0 { wire::size(offset) } else { 0 }) + 2
+    1usize.saturating_add(wire::size(id)).saturating_add(if offset > 0 { wire::size(offset) } else { 0 }).saturating_add(2)
 }
 
 /// A STREAM frame's head, for up to 16383 bytes of data that the caller

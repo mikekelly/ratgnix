@@ -247,6 +247,9 @@ impl Handshake {
             return Ok(LATER);
         }
         let fresh = &data[(held - offset) as usize..];
+        if self.finished_len >= self.finished.len() {
+            return Err(frame::CRYPTO_ERROR + record::UNEXPECTED_MESSAGE as u64);
+        }
         if fresh.len() > self.finished.len() - self.finished_len {
             return Err(frame::CRYPTO_ERROR + record::UNEXPECTED_MESSAGE as u64);
         }
@@ -292,7 +295,7 @@ impl Handshake {
         // client sent first is more likely its own (RFC 9000 13.3 lets
         // either be kept).
         let mut i = from;
-        while i < to {
+        while i >= from && i < to && i < self.hello.len() && i / 64 < WORDS {
             let bit = 1u64 << (i % 64);
             if self.have[i / 64] & bit == 0 {
                 self.hello[i] = fresh[i - from];
@@ -303,11 +306,11 @@ impl Handshake {
         if to > self.top {
             self.top = to;
         }
-        while self.whole < HELLO && self.have[self.whole / 64] & 1u64 << (self.whole % 64) != 0 {
+        while self.whole < HELLO && self.whole / 64 < WORDS && self.have[self.whole / 64] & 1u64 << (self.whole % 64) != 0 {
             self.whole += 1;
         }
         if self.need == 0 && self.whole >= 4 {
-            if self.hello[0] != 1 {
+            if self.hello.len() < 4 || self.hello[0] != 1 {
                 return Err(frame::CRYPTO_ERROR + record::UNEXPECTED_MESSAGE as u64);
             }
             let length = (self.hello[1] as usize) << 16 | (self.hello[2] as usize) << 8 | self.hello[3] as usize;
@@ -323,9 +326,12 @@ impl Handshake {
             // Nothing may follow a ClientHello in the same flight.
             return Err(frame::CRYPTO_ERROR + record::UNEXPECTED_MESSAGE as u64);
         }
+        if self.need > self.hello.len() {
+            return Err(frame::INTERNAL_ERROR);
+        }
         // A session ID asks for the compatibility mode of TLS, which QUIC
         // has no use for (RFC 9001 section 8.4).
-        if self.need > 38 && self.hello[38] != 0 {
+        if self.need > 38 && self.hello.len() > 38 && self.hello[38] != 0 {
             return Err(frame::PROTOCOL_VIOLATION);
         }
         let mut message = [0u8; flight::HELLO];
@@ -380,7 +386,7 @@ impl Handshake {
         };
         // The client must say which connection ID it sent from, and say
         // the one it did (RFC 9000 section 7.3).
-        if !peer.has_source || peer.source_len != remote.len() || peer.source[..peer.source_len] != *remote {
+        if !peer.has_source || peer.source_len > peer.source.len() || peer.source_len != remote.len() || peer.source[..peer.source_len] != *remote {
             return Err(frame::TRANSPORT_PARAMETER_ERROR);
         }
         let alert = self.tls.choose(false, true);
@@ -407,6 +413,9 @@ impl Handshake {
             }
             writer.length
         };
+        if length < 4 || length > extension.len() {
+            return Err(frame::INTERNAL_ERROR);
+        }
         extension[0] = (params::EXTENSION >> 8) as u8;
         extension[1] = params::EXTENSION as u8;
         extension[2] = ((length - 4) >> 8) as u8;

@@ -127,7 +127,7 @@ pub fn parse(datagram: &[u8], at: usize, local: usize) -> Option<Header> {
             Some(length) => length,
             None => return None,
         };
-        if length > (total - next) as u64 {
+        if next > total || length > (total - next) as u64 {
             return None;
         }
         header.token = next;
@@ -138,7 +138,7 @@ pub fn parse(datagram: &[u8], at: usize, local: usize) -> Option<Header> {
         Some(length) => length,
         None => return None,
     };
-    if length > (total - next) as u64 {
+    if next > total || length > (total - next) as u64 {
         return None;
     }
     header.number = next;

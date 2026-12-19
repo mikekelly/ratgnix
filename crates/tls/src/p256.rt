@@ -211,7 +211,7 @@ impl Modulus {
             let mut table = [self.one; 16];
             table[1] = *a;
             let mut i = 2usize;
-            while i < 16 {
+            while i >= 1 && i < 16 {
                 table[i] = self.mul(&table[i - 1], a);
                 i += 1;
             }
@@ -226,7 +226,7 @@ impl Modulus {
             // Bottom 128 bits: exponent limbs 1 and 0.
             let mut shift = 60isize;
             while shift >= 0 {
-                let nib = ((self.m[1] >> (shift as u32)) & 15) as usize;
+                let nib = ((self.m[1] >> ((shift as u32) & 63)) & 15) as usize;
                 r = self.sqn(&r, 4);
                 if nib != 0 {
                     r = self.mul(&r, &table[nib]);
@@ -236,7 +236,7 @@ impl Modulus {
             let low = self.m[0].wrapping_sub(2);
             shift = 60;
             while shift >= 0 {
-                let nib = ((low >> (shift as u32)) & 15) as usize;
+                let nib = ((low >> ((shift as u32) & 63)) & 15) as usize;
                 r = self.sqn(&r, 4);
                 if nib != 0 {
                     r = self.mul(&r, &table[nib]);
@@ -251,7 +251,8 @@ impl Modulus {
         while bit > 0 {
             bit -= 1;
             out = self.mul(&out, &out);
-            if (exponent[bit / 64] >> ((bit % 64) as u32)) & 1 == 1 {
+            let idx = bit / 64;
+            if idx < 4 && (exponent[idx] >> ((bit % 64) as u32)) & 1 == 1 {
                 out = self.mul(&out, a);
             }
         }

@@ -446,7 +446,7 @@ impl Conn {
                 self.opened[word] = self.opened[word] >> 1 | above << 63;
                 word += 1;
             }
-            self.opened_below += 1;
+            self.opened_below = self.opened_below.saturating_add(1);
         }
     }
 
@@ -549,7 +549,7 @@ impl Conn {
 
     /// Opens the next packet of the datagram, if it is one to open.
     fn packet(&mut self, shake: &mut Handshake, now: u64, datagram: &mut [u8]) {
-        let length = self.reader.length;
+        let length = self.reader.length.min(datagram.len());
         let header = match packet::parse(&datagram[..length], self.reader.next, ID) {
             Some(header) => header,
             None => {
@@ -557,6 +557,12 @@ impl Conn {
                 return;
             }
         };
+        if header.start > header.end || header.end > length || header.destination > header.destination_end
+            || header.destination_end > length || header.source > header.source_end || header.source_end > length
+            || self.remote_len > self.remote.len()
+        {
+            return;
+        }
         self.reader.next = header.end;
         let level = match header.kind {
             packet::INITIAL => shake::INITIAL,
@@ -606,9 +612,12 @@ impl Conn {
         };
         let expected = if level == ONE { self.received.expected() } else { shake.received[level].expected() };
         let number = packet::number(expected, truncated, size);
+        if header.start >= length || header.number > length || size > length - header.number {
+            return;
+        }
         let first = datagram[header.start];
         let body = header.number + size;
-        if body + TAG > header.end {
+        if body < header.start || header.end - body < TAG {
             return;
         }
         let mut changed = false;
@@ -774,7 +783,7 @@ impl Conn {
     /// Reads one frame of the open packet. Returns what the caller has to
     /// know of it, if anything.
     fn frame(&mut self, shake: &mut Handshake, now: u64, datagram: &mut [u8]) -> Option<Event> {
-        let end = self.reader.end;
+        let end = self.reader.end.min(datagram.len());
         let level = self.reader.level;
         let mut at = self.reader.at;
         let found = match frame::next(&datagram[..end], &mut at) {
@@ -784,6 +793,10 @@ impl Conn {
                 return None;
             }
         };
+        if found.start > found.end || found.end > end {
+            self.fail(frame::FRAME_ENCODING_ERROR, false);
+            return None;
+        }
         self.reader.at = at;
         let kind = found.kind;
         if level < ONE && kind != frame::PADDING && kind != frame::PING && kind != frame::ACK && kind != frame::CRYPTO && (kind != frame::CLOSE || found.flag) {
@@ -844,9 +857,14 @@ impl Conn {
             // packet came to, and that one can't be retired by it.
             frame::RETIRE_CONNECTION_ID => Err(frame::PROTOCOL_VIOLATION),
             frame::PATH_CHALLENGE => {
-                self.answer.copy_from_slice(&datagram[found.start..found.end]);
-                self.answer_owed = true;
-                Ok(NONE)
+                let slice = &datagram[found.start..found.end];
+                if slice.len() != self.answer.len() {
+                    Err(frame::FRAME_ENCODING_ERROR)
+                } else {
+                    self.answer.copy_from_slice(slice);
+                    self.answer_owed = true;
+                    Ok(NONE)
+                }
             }
             frame::CLOSE => {
                 self.state = CLOSED;
@@ -874,7 +892,8 @@ impl Conn {
             return Ok(NONE);
         }
         // The delay is in microseconds, scaled as the peer said.
-        let scaled = if found.value > u64::MAX >> self.peer_exponent { u64::MAX } else { found.value << self.peer_exponent };
+        let shift = self.peer_exponent.min(63);
+        let scaled = if found.value > u64::MAX >> shift { u64::MAX } else { found.value << shift };
         let delay = (scaled / 1000).min(self.peer_delay);
         let _ = self.sent.ack(payload, found, now, delay, &mut self.rtt, &mut self.control)?;
         Ok(NONE)
@@ -885,7 +904,7 @@ impl Conn {
         if data.len() < 17 || data.len() > MAX_ID + 16 {
             return Err(frame::FRAME_ENCODING_ERROR);
         }
-        if self.remote_len == 0 {
+        if self.remote_len == 0 || self.remote_len > self.remote.len() || self.spare_len > self.spare.len() {
             // A peer that goes by no connection ID has none to offer.
             return Err(frame::PROTOCOL_VIOLATION);
         }
@@ -1000,6 +1019,9 @@ impl Conn {
             streams_bidi: self.config.streams,
             streams_uni: ONE_WAY,
         };
+        if self.remote_len > self.remote.len() {
+            return false;
+        }
         let open = match shake.answer(identity, table, named, random, &own, &self.remote[..self.remote_len]) {
             Ok(open) => open,
             Err(error) => {
@@ -1063,7 +1085,7 @@ impl Conn {
     pub fn stream_over(&mut self) {
         let next = self.streams_limit.saturating_add(1).min(frame::MOST_STREAMS);
         self.streams_limit = next;
-        if self.streams_limit - self.streams_told >= (self.config.streams / 2).max(1) {
+        if self.streams_limit.saturating_sub(self.streams_told) >= (self.config.streams / 2).max(1) {
             self.streams_owed = true;
         }
     }
@@ -1075,7 +1097,9 @@ impl Conn {
         let total = shake.outgoing(level).len() as u64;
         let waiting = !shake.sent[level].full() && shake.crypto[level].next(total, false, usize::MAX, u64::MAX).is_some();
         let probe = self.probes[level] > 0;
-        if shake.sent[level].full() || !(must || shake.owed[level] || waiting || probe) || cap > out.len() || cap < start + 96 {
+        if level >= 2 || shake.sent[level].full() || !(must || shake.owed[level] || waiting || probe)
+            || cap > out.len() || start > cap || cap - start < 96 || self.remote_len > self.remote.len()
+        {
             return start;
         }
         let number = shake.sent[level].next;
@@ -1091,7 +1115,7 @@ impl Conn {
             let draft = packet::long(&mut writer, kind, &self.remote[..self.remote_len], &self.local, number, size);
             let _ = shake.received[level].ack(&mut writer, 0);
             while waiting && count < ITEMS && writer.room() > 32 {
-                let room = writer.room() - 16;
+                let room = writer.room().saturating_sub(16);
                 let (offset, length) = match shake.crypto[level].next(total, false, room, u64::MAX) {
                     Some((offset, length, _)) => (offset, length),
                     None => break,
@@ -1124,8 +1148,9 @@ impl Conn {
         // A datagram with a first packet that asks for an acknowledgment
         // is filled (RFC 9000 section 14.1). So is this packet if another
         // is to follow it for that, unless there is room for one.
-        let follows = level == shake::INITIAL && shake.write.set && !shake.sent[shake::HANDSHAKE].full() && cap - (end + TAG) >= 128;
-        let mut least = draft.payload + packet::least(&draft);
+        let follows = level == shake::INITIAL && shake.write.set && !shake.sent[shake::HANDSHAKE].full()
+            && cap >= end.saturating_add(TAG) && cap - end.saturating_add(TAG) >= 128;
+        let mut least = draft.payload.saturating_add(packet::least(&draft));
         if *padded && !follows && cap >= DATAGRAM {
             least = least.max(DATAGRAM - TAG);
         }
@@ -1136,10 +1161,16 @@ impl Conn {
         if end == draft.payload || !packet::finish(out, &draft, end) {
             return start;
         }
+        if draft.start > draft.payload || draft.payload > end || end > out.len() {
+            return start;
+        }
         let tag = {
             let (head, body) = out[draft.start..end].split_at_mut(draft.payload - draft.start);
             if level == shake::INITIAL { shake.server.seal(number, head, body) } else { shake.write.seal(number, head, body) }
         };
+        if out.len() - end < TAG {
+            return start;
+        }
         out[end..end + TAG].copy_from_slice(&tag);
         let sample = match packet::written_sample(out, &draft, end) {
             Some(sample) => sample,
@@ -1147,7 +1178,7 @@ impl Conn {
         };
         let mask = if level == shake::INITIAL { shake.server.mask(&sample) } else { shake.write.mask(&sample) };
         packet::protect(out, &draft, &mask);
-        if shake.sent[level].record(now, end + TAG - start, flags, &items, &mut self.control).is_none() {
+        if shake.sent[level].record(now, end.saturating_add(TAG).saturating_sub(start), flags, &items, &mut self.control).is_none() {
             self.fail(frame::INTERNAL_ERROR, false);
             return start;
         }
@@ -1165,7 +1196,7 @@ impl Conn {
     /// The caller writes its frames with `stream` and `control`, and
     /// then `end` gives the datagram's length.
     pub fn begin(&mut self, shake: &mut Handshake, now: u64, out: &mut [u8], wanted: bool) -> Option<Out> {
-        if self.over() || out.len() < DATAGRAM {
+        if self.over() || out.len() < DATAGRAM || self.remote_len > self.remote.len() {
             return None;
         }
         let draft = Draft { start: 0, long: false, length: 0, number: 0, size: 1, payload: 0 };
@@ -1377,7 +1408,7 @@ impl Conn {
         let mut end = made.at;
         let mut flags = made.flags;
         let probe = self.probes[ONE] > 0;
-        if probe && flags & recovery::ELICITING == 0 && end < made.limit {
+        if probe && flags & recovery::ELICITING == 0 && end < made.limit && end < out.len() {
             out[end] = frame::PING;
             end += 1;
             flags |= recovery::ELICITING;
@@ -1385,12 +1416,15 @@ impl Conn {
         if end == made.draft.payload {
             return made.length;
         }
-        let least = if made.pad { made.limit } else { made.draft.payload + packet::least(&made.draft) };
+        let least = if made.pad { made.limit } else { made.draft.payload.saturating_add(packet::least(&made.draft)) };
         if end < least && least <= made.limit && made.limit <= out.len() {
             out[end..least].fill(0);
             end = least;
         }
         if !packet::finish(out, &made.draft, end) {
+            return made.length;
+        }
+        if made.draft.start > made.draft.payload || made.draft.payload > end || end > out.len() || out.len() - end < TAG {
             return made.length;
         }
         let tag = {
@@ -1417,7 +1451,7 @@ impl Conn {
     /// why. Its length is zero if nothing is to be said: the peer ended
     /// it, or it idled out, or the peer may not be sent that much.
     pub fn farewell(&mut self, shake: &mut Handshake, out: &mut [u8]) -> usize {
-        let silent = self.state == CLOSED || !self.ending || self.by_peer || out.len() < DATAGRAM;
+        let silent = self.state == CLOSED || !self.ending || self.by_peer || out.len() < DATAGRAM || self.remote_len > self.remote.len();
         let opening = self.state == OPENING;
         self.state = CLOSED;
         if silent {
@@ -1457,12 +1491,12 @@ impl Conn {
             if full {
                 continue;
             }
-            let least = draft.payload + packet::least(&draft);
-            if end < least {
+            let least = draft.payload.saturating_add(packet::least(&draft));
+            if end < least && least <= limit {
                 out[end..least].fill(0);
                 end = least;
             }
-            if !packet::finish(out, &draft, end) {
+            if !packet::finish(out, &draft, end) || draft.start > draft.payload || draft.payload > end || end > out.len() || out.len() - end < TAG {
                 continue;
             }
             let sealed = level - 1;

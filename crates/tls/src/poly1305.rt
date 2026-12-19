@@ -10,6 +10,9 @@
 #![dialect(Rust)]
 
 fn word(bytes: &[u8], at: usize) -> u64 {
+    if bytes.len() < 8 || at > bytes.len() - 8 {
+        return 0;
+    }
     u64::from_le_bytes([
         bytes[at],
         bytes[at + 1],
@@ -138,7 +141,7 @@ impl Poly1305 {
             let r2 = Factor::new(self.powers[0]);
             let r3 = Factor::new(self.powers[1]);
             let r4 = Factor::new(self.powers[2]);
-            while whole.len() - at >= 4 {
+            while at < whole.len() && whole.len() - at >= 4 {
                 let a = limbs(&whole[at], high);
                 let first = [h[0].wrapping_add(a[0]), h[1].wrapping_add(a[1]), h[2].wrapping_add(a[2])];
                 let b = limbs(&whole[at + 1], high);

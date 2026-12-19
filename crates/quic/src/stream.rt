@@ -187,7 +187,7 @@ fn add(runs: &mut [(u64, u64); RUNS], count: &mut usize, low: u64, high: u64) ->
     let mut high = high;
     // Take out every run that touches the new one.
     let mut i = 0;
-    while i < *count {
+    while i < *count && i < RUNS {
         if runs[i].1 < low {
             i += 1;
         } else if runs[i].0 > high {
@@ -209,38 +209,45 @@ fn add(runs: &mut [(u64, u64); RUNS], count: &mut usize, low: u64, high: u64) ->
         let mut least = u64::MAX;
         let mut j = 0;
         while j + 1 < RUNS {
-            let between = runs[j + 1].0 - runs[j].1;
+            let between = runs[j + 1].0.saturating_sub(runs[j].1);
             if between < least {
                 least = between;
                 best = j;
             }
             j += 1;
         }
-        runs[best].1 = runs[best + 1].1;
-        remove(runs, count, best + 1);
-        joined = true;
-        // The new run may now touch the joined one.
-        if runs[best].0 <= high && runs[best].1 >= low {
-            if runs[best].0 < low {
-                low = runs[best].0;
+        if best + 1 < RUNS {
+            runs[best].1 = runs[best + 1].1;
+            remove(runs, count, best + 1);
+            joined = true;
+            // The new run may now touch the joined one.
+            if runs[best].0 <= high && runs[best].1 >= low {
+                if runs[best].0 < low {
+                    low = runs[best].0;
+                }
+                if runs[best].1 > high {
+                    high = runs[best].1;
+                }
+                remove(runs, count, best);
             }
-            if runs[best].1 > high {
-                high = runs[best].1;
-            }
-            remove(runs, count, best);
         }
     }
+    if *count >= RUNS {
+        return joined;
+    }
     let mut at = 0;
-    while at < *count && runs[at].0 < low {
+    while at < *count && at < RUNS && runs[at].0 < low {
         at += 1;
     }
     let mut j = *count;
-    while j > at {
+    while j > at && j < RUNS {
         runs[j] = runs[j - 1];
         j -= 1;
     }
-    runs[at] = (low, high);
-    *count += 1;
+    if at < RUNS {
+        runs[at] = (low, high);
+        *count += 1;
+    }
     joined
 }
 
@@ -253,7 +260,7 @@ fn cut(runs: &mut [(u64, u64); RUNS], count: &mut usize, low: u64, high: u64) {
         *count = RUNS;
     }
     let mut i = 0;
-    while i < *count {
+    while i < *count && i < RUNS {
         let (from, to) = runs[i];
         if to <= low {
             i += 1;
@@ -265,12 +272,14 @@ fn cut(runs: &mut [(u64, u64); RUNS], count: &mut usize, low: u64, high: u64) {
             if *count < RUNS {
                 runs[i] = (from, low);
                 let mut j = *count;
-                while j > i + 1 {
+                while j > i + 1 && j < RUNS {
                     runs[j] = runs[j - 1];
                     j -= 1;
                 }
-                runs[i + 1] = (high, to);
-                *count += 1;
+                if i + 1 < RUNS {
+                    runs[i + 1] = (high, to);
+                    *count += 1;
+                }
             }
             break;
         } else if from < low {
@@ -303,7 +312,7 @@ impl Send {
         let last = ends && self.end == OPEN;
         if self.losts > 0 {
             let (low, high) = self.lost[0];
-            let length = ((high - low).min(room as u64)) as usize;
+            let length = (high.saturating_sub(low).min(room as u64)) as usize;
             if length > 0 {
                 return Some((low, length, last && low + length as u64 == end));
             }

@@ -77,12 +77,12 @@ impl Received {
         }
         // The number lies between range `i - 1`, which is above it, and
         // range `i`, which is below.
-        let joins_above = i > 0 && number < u64::MAX && self.low[i - 1] == number + 1;
+        let joins_above = i > 0 && i <= RANGES && number < u64::MAX && self.low[i - 1] == number + 1;
         let joins_below = i < self.count && number > 0 && self.high[i] == number - 1;
         if joins_above && joins_below {
             self.low[i - 1] = self.low[i];
             let mut j = i;
-            while j + 1 < self.count {
+            while j + 1 < self.count && j + 1 < RANGES {
                 self.low[j] = self.low[j + 1];
                 self.high[j] = self.high[j + 1];
                 j += 1;
@@ -108,14 +108,16 @@ impl Received {
                 self.count -= 1;
             }
             let mut j = self.count;
-            while j > i {
+            while j > i && j < RANGES {
                 self.low[j] = self.low[j - 1];
                 self.high[j] = self.high[j - 1];
                 j -= 1;
             }
-            self.low[i] = number;
-            self.high[i] = number;
-            self.count += 1;
+            if i < RANGES {
+                self.low[i] = number;
+                self.high[i] = number;
+                self.count += 1;
+            }
         }
     }
 
@@ -144,21 +146,21 @@ impl Received {
         out.int(delay);
         let count_at = out.length;
         out.byte(0);
-        out.int(self.high[0] - self.low[0]);
+        out.int(self.high[0].saturating_sub(self.low[0]));
         let mut written = 0u8;
         let mut i = 1;
-        while i < self.count {
+        while i >= 1 && i < self.count && i < RANGES {
             if out.room() < 16 {
                 break;
             }
             // Ranges are apart by at least one number that has not come.
-            let gap = self.low[i - 1] - self.high[i];
+            let gap = self.low[i - 1].saturating_sub(self.high[i]);
             if gap < 2 {
                 break;
             }
             out.int(gap - 2);
-            out.int(self.high[i] - self.low[i]);
-            written += 1;
+            out.int(self.high[i].saturating_sub(self.low[i]));
+            written = written.saturating_add(1);
             i += 1;
         }
         if out.full || count_at >= out.buffer.len() {

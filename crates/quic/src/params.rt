@@ -100,7 +100,7 @@ pub fn read(data: &[u8]) -> Option<Params> {
     while at < data.len() {
         let id = wire::read(data, &mut at)?;
         let length = wire::read(data, &mut at)?;
-        if length > (data.len() - at) as u64 {
+        if at > data.len() || length > (data.len() - at) as u64 {
             return None;
         }
         let value = &data[at..at + length as usize];

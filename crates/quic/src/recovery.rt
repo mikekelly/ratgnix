@@ -174,7 +174,7 @@ impl Control {
         if self.window < self.threshold {
             self.window = self.window.saturating_add(size);
         } else {
-            self.window = self.window.saturating_add((DATAGRAM * size / self.window.max(1)).max(1));
+            self.window = self.window.saturating_add((DATAGRAM.saturating_mul(size) / self.window.max(1)).max(1));
         }
         if self.window > self.most {
             self.window = self.most;
@@ -277,10 +277,13 @@ impl Sent {
 
     /// What is told at the front of the ring makes room.
     fn trim(&mut self) {
-        while self.count > 0 && self.packets[self.slot(0)].state == TOLD {
+        while self.count > 0 {
+            let slot = self.slot(0);
+            if slot >= self.packets.len() || self.packets[slot].state != TOLD {
+                break;
+            }
             let size = self.packets.len();
-            let next = self.head + 1;
-            self.head = if next >= size { 0 } else { next };
+            self.head = if self.head + 1 >= size { 0 } else { self.head + 1 };
             self.count -= 1;
             self.first = self.first.saturating_add(1);
             if self.report_at > 0 {
@@ -294,14 +297,9 @@ impl Sent {
         if size == 0 {
             return 0;
         }
-        let sum = self.head + index;
-        if sum < size {
-            sum
-        } else if sum - size < size {
-            sum - size
-        } else {
-            sum % size
-        }
+        let head = if self.head < size { self.head } else { self.head % size };
+        let offset = if index < size { index } else { index % size };
+        if offset < size - head { head + offset } else { offset - (size - head) }
     }
 
     /// Keeps a packet that is being sent and returns its number, which
@@ -330,11 +328,14 @@ impl Sent {
             i += 1;
         }
         let at = self.slot(self.count);
+        if at >= self.packets.len() {
+            return None;
+        }
         let kept = size.min(65535);
         self.packets[at] = Packet { sent_at: now, size: kept as u16, flags, state, items: *items };
-        self.count += 1;
+        self.count = self.count.saturating_add(1);
         if flags & ELICITING != 0 {
-            self.flying += 1;
+            self.flying = self.flying.saturating_add(1);
             self.last_eliciting = now;
             control.sent(kept as u64);
         }
@@ -342,6 +343,9 @@ impl Sent {
     }
 
     fn settle(&mut self, at: usize, state: u8, control: &mut Control) {
+        if at >= self.packets.len() {
+            return;
+        }
         let packet = &mut self.packets[at];
         if packet.flags & ELICITING != 0 {
             self.flying = self.flying.saturating_sub(1);
@@ -363,7 +367,7 @@ impl Sent {
             packet.state = TOLD;
         } else {
             packet.state = state;
-            self.untold += 1;
+            self.untold = self.untold.saturating_add(1);
         }
     }
 
@@ -388,18 +392,18 @@ impl Sent {
             // The packets from `low` to `high` that are still kept.
             if self.count > 0 && high >= self.first {
                 let from = if low > self.first { low - self.first } else { 0 };
-                let last = self.first + (self.count as u64 - 1);
+                let last = self.first.saturating_add(self.count as u64 - 1);
                 let to = if high < last { high - self.first } else { self.count as u64 - 1 };
                 let mut index = from;
                 while index <= to && index < self.count as u64 {
                     let slot = self.slot(index as usize);
-                    if self.packets[slot].state == FLYING {
+                    if slot < self.packets.len() && self.packets[slot].state == FLYING {
                         let packet = self.packets[slot];
                         news = true;
                         if packet.flags & ELICITING != 0 {
                             eliciting = true;
                         }
-                        if self.first + index == largest {
+                        if self.first.saturating_add(index) == largest {
                             largest_new = true;
                             largest_at = packet.sent_at;
                         }
@@ -455,12 +459,12 @@ impl Sent {
         let mut any = false;
         let mut index = 0;
         while index < self.count {
-            let number = self.first + index as u64;
+            let number = self.first.saturating_add(index as u64);
             if number >= self.largest_acked {
                 break;
             }
             let slot = self.slot(index);
-            if self.packets[slot].state == FLYING {
+            if slot < self.packets.len() && self.packets[slot].state == FLYING {
                 let sent_at = self.packets[slot].sent_at;
                 if self.largest_acked - number >= THRESHOLD || sent_at.saturating_add(wait) <= now {
                     if self.packets[slot].flags & ELICITING != 0 {
@@ -496,7 +500,7 @@ impl Sent {
         let mut index = 0;
         while index < self.count && given < packets {
             let slot = self.slot(index);
-            if self.packets[slot].state == FLYING && self.packets[slot].flags & ELICITING != 0 {
+            if slot < self.packets.len() && self.packets[slot].state == FLYING && self.packets[slot].flags & ELICITING != 0 {
                 self.settle(slot, LOST, control);
                 if index < self.report_at {
                     self.report_at = index;
@@ -514,6 +518,9 @@ impl Sent {
         let mut index = 0;
         while index < self.count {
             let slot = self.slot(index);
+            if slot >= self.packets.len() {
+                break;
+            }
             if self.packets[slot].state == FLYING && self.packets[slot].flags & ELICITING != 0 {
                 control.gone(self.packets[slot].size as u64);
             }
@@ -533,6 +540,9 @@ impl Sent {
         let mut index = self.report_at;
         while self.untold > 0 && index < self.count {
             let slot = self.slot(index);
+            if slot >= self.packets.len() {
+                break;
+            }
             let state = self.packets[slot].state;
             if state == ACKED || state == LOST {
                 let acked = state == ACKED;
