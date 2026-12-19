@@ -83,16 +83,17 @@ fn gap(old: u64, now: u64, timeout: u64, wanted: bool, moved: bool) -> u64
     }
 }
 
-/// An initial attempt is always allowed. Every subsequent attempt spends
-/// one place in both the configured budget and the set of untried peers.
+/// A solo peer can close a cached socket just after checkout. Allow one
+/// fresh attempt in that case, still subject to the configured budget.
 #[total]
-fn can_attempt(enabled: bool, tries: u32, attempts: u32, peers: usize) -> bool
+fn can_attempt(enabled: bool, tries: u32, attempts: u32, peers: usize, fresh: bool) -> bool
     ensures {
-        result ≡ (ltb attempts peers &&
+        result ≡ ((ltb attempts peers || (fresh && eqb peers 1 && eqb attempts 1)) &&
           (eqb attempts 0 || (enabled && (eqb tries 0 || ltb attempts tries))))
     }
 {
-    (attempts as usize) < peers && (attempts == 0 || (enabled && (tries == 0 || attempts < tries)))
+    let available = (attempts as usize) < peers || (fresh && peers == 1 && attempts == 1);
+    available && (attempts == 0 || (enabled && (tries == 0 || attempts < tries)))
 }
 
 /// A request with a body cannot be replayed after even the first byte of
@@ -1165,7 +1166,7 @@ impl Worker {
             self.attach(c);
             self.conns[c].output.put(CONTINUE);
         }
-        self.connect(shared, c);
+        self.connect(shared, c, false);
         if self.conns[c].kind == CLIENT && self.conns[c].state == EXCHANGE {
             self.pump(shared, c);
         }
@@ -1180,19 +1181,20 @@ impl Worker {
 
     /// Finds a backend for the client's request and writes the request head
     /// to it. Ends the exchange with a local response if none can be had.
-    fn connect(&mut self, shared: &Shared, c: usize) {
+    fn connect(&mut self, shared: &Shared, c: usize, stale: bool) {
         let group_index = self.conns[c].group as usize;
         let group = &shared.config.groups[group_index];
         let location_index = self.conns[c].location as usize;
         let server_index = self.conns[c].server as usize;
         let location = &shared.config.servers[server_index].locations[location_index];
+        let fresh = stale && group.backends.len() == 1;
         loop {
-            if !can_attempt(location.next_upstream, location.tries, self.conns[c].attempts, group.backends.len()) {
+            if !can_attempt(location.next_upstream, location.tries, self.conns[c].attempts, group.backends.len(), fresh) {
                 let status = if self.conns[c].timed_out { 504 } else { 502 };
                 self.fail_exchange(shared, c, status);
                 return;
             }
-            let tried = self.conns[c].tried;
+            let tried = if fresh { 0 } else { self.conns[c].tried };
             let pool = &mut self.pools[group_index];
             let health = &shared.health[group_index];
             let held = match balance::pick(&mut pool.tier, health, tried, self.now) {
@@ -1210,7 +1212,11 @@ impl Worker {
             // Prefer an idle connection to the chosen backend.
             let mut b = NONE;
             let mut reused = false;
-            while let Some(candidate) = self.pools[group_index].idle[chosen].pop() {
+            while !fresh {
+                let candidate = match self.pools[group_index].idle[chosen].pop() {
+                    Some(candidate) => candidate,
+                    None => break,
+                };
                 self.pools[group_index].idle_count -= 1;
                 let index = candidate as usize;
                 // The read edge may be in a later epoll batch. Only an
@@ -1422,7 +1428,7 @@ impl Worker {
             return;
         }
         if can_replay(conn.retained, sent, conn.idempotent) {
-            self.connect(shared, c);
+            self.connect(shared, c, stale);
             if self.conns[c].kind == CLIENT && self.conns[c].state == EXCHANGE {
                 self.enqueue(c);
             }

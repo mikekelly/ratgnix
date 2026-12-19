@@ -100,6 +100,35 @@ class Balancing(unittest.TestCase):
         self.assertEqual([o.requests for o in self.origins], [2, 1])
         self.assertEqual(self.origin(), "a")
 
+    def test_solo_origin_reconnects_once_on_a_new_socket(self):
+        self.start([("a", "")], first=DropReusedReply, keepalive=2, retry=True)
+        self.assertEqual(self.origin(), "a")
+        self.assertEqual(self.origin(), "a")
+        self.assertEqual((self.origins[0].connections, self.origins[0].requests), (2, 3))
+        # Even if the new connection fails, there is no third attempt.
+        self.assertEqual(self.ask("/drop").status, 502)
+        self.assertEqual((self.origins[0].connections, self.origins[0].requests), (3, 5))
+
+    def test_solo_origin_never_replays_a_post(self):
+        self.start([("a", "")], first=DropReusedReply, keepalive=2, retry=True)
+        self.assertEqual(self.origin(), "a")
+        with Client(self.port) as client:
+            client.send(request("POST", body=b"once"))
+            self.assertEqual(client.response().status, 502)
+        self.assertEqual((self.origins[0].connections, self.origins[0].requests), (1, 2))
+
+    def test_solo_origin_honors_off(self):
+        self.start([("a", "")], first=DropReusedReply, keepalive=2, retry=False)
+        self.assertEqual(self.origin(), "a")
+        self.assertEqual(self.ask().status, 502)
+        self.assertEqual(self.origins[0].requests, 2)
+
+    def test_solo_origin_honors_one_attempt(self):
+        self.start([("a", "")], first=DropReusedReply, keepalive=2, retry=True, tries=1)
+        self.assertEqual(self.origin(), "a")
+        self.assertEqual(self.ask().status, 502)
+        self.assertEqual(self.origins[0].requests, 2)
+
     def test_interim_response_excludes_a_stale_connection(self):
         self.start([("a", "max_fails=1"), ("b", "backup")], first=DropReusedReply,
                    keepalive=2)
