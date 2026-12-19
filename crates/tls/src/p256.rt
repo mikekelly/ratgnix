@@ -176,10 +176,75 @@ impl Modulus {
         self.mul(a, &[1, 0, 0, 0])
     }
 
+    fn sqn(&self, a: &Limbs, count: usize) -> Limbs {
+        let mut out = *a;
+        let mut i = 0;
+        while i < count {
+            out = self.mul(&out, &out);
+            i += 1;
+        }
+        out
+    }
+
     /// The inverse of a number in Montgomery form, in that form: the power
     /// modulus - 2. Zero gives zero. The exponent is public, so the steps
     /// depend on nothing secret.
     pub fn invert(&self, a: &Limbs) -> Limbs {
+        if self.m[0] == FIELD.m[0] && self.m[1] == FIELD.m[1] && self.m[2] == FIELD.m[2] && self.m[3] == FIELD.m[3] {
+            // p - 2 = 0xffffffff_00000001_00000000_00000000_00000000_ffffffff_ffffffff_fffffffd
+            let x2 = self.mul(&self.mul(a, a), a);
+            let x3 = self.mul(&self.mul(&x2, &x2), a);
+            let x6 = self.mul(&self.sqn(&x3, 3), &x3);
+            let x12 = self.mul(&self.sqn(&x6, 6), &x6);
+            let x15 = self.mul(&self.sqn(&x12, 3), &x3);
+            let x30 = self.mul(&self.sqn(&x15, 15), &x15);
+            let x32 = self.mul(&self.sqn(&x30, 2), &x2);
+            let r = self.mul(&self.sqn(&x32, 32), a);
+            let r = self.sqn(&r, 96);
+            let r = self.mul(&self.sqn(&r, 32), &x32);
+            let r = self.mul(&self.sqn(&r, 32), &x32);
+            let r = self.mul(&self.sqn(&r, 30), &x30);
+            return self.mul(&self.sqn(&r, 2), a);
+        }
+        if self.m[0] == ORDER.m[0] && self.m[1] == ORDER.m[1] && self.m[2] == ORDER.m[2] && self.m[3] == ORDER.m[3] {
+            // Fixed 4-bit window on the public exponent n - 2.
+            let mut table = [self.one; 16];
+            table[1] = *a;
+            let mut i = 2usize;
+            while i < 16 {
+                table[i] = self.mul(&table[i - 1], a);
+                i += 1;
+            }
+            let x4 = table[15];
+            let x8 = self.mul(&self.sqn(&x4, 4), &x4);
+            let x16 = self.mul(&self.sqn(&x8, 8), &x8);
+            let x32 = self.mul(&self.sqn(&x16, 16), &x16);
+            // Top 128 bits: 0xffffffff_00000000_ffffffff_ffffffff
+            let mut r = self.sqn(&x32, 32);
+            r = self.mul(&self.sqn(&r, 32), &x32);
+            r = self.mul(&self.sqn(&r, 32), &x32);
+            // Bottom 128 bits: exponent limbs 1 and 0.
+            let mut shift = 60isize;
+            while shift >= 0 {
+                let nib = ((self.m[1] >> (shift as u32)) & 15) as usize;
+                r = self.sqn(&r, 4);
+                if nib != 0 {
+                    r = self.mul(&r, &table[nib]);
+                }
+                shift -= 4;
+            }
+            let low = self.m[0].wrapping_sub(2);
+            shift = 60;
+            while shift >= 0 {
+                let nib = ((low >> (shift as u32)) & 15) as usize;
+                r = self.sqn(&r, 4);
+                if nib != 0 {
+                    r = self.mul(&r, &table[nib]);
+                }
+                shift -= 4;
+            }
+            return r;
+        }
         let exponent = [self.m[0].wrapping_sub(2), self.m[1], self.m[2], self.m[3]];
         let mut out = self.one;
         let mut bit = 256usize;
@@ -194,8 +259,9 @@ impl Modulus {
     }
 }
 
-/// The curve's b in Montgomery form, and its base point.
+/// The curve's b and 3*b in Montgomery form, and its base point.
 const B: Limbs = [0xd89cdf6229c4bddf, 0xacf005cd78843090, 0xe5a220abf7212ed6, 0xdc30061d04874834];
+const B3: Limbs = [0x89d69e267d4e399f, 0x06d01166698c91b2, 0xb0e66203e5638c84, 0x949012590d95d89c];
 const BASE_X: Limbs = [0x79e730d418a9143c, 0x75ba95fc5fedb601, 0x79fb732b77622510, 0x18905f76a53755c6];
 const BASE_Y: Limbs = [0xddf25357ce95560a, 0x8b4ab8e4ba19e45c, 0xd2e88688dd21f325, 0x8571ff1825885d85];
 
@@ -228,6 +294,32 @@ fn add(p: &Point, q: &Point) -> Point {
     let bzz3 = triple(&f.mul(&B, &zz));
     let bxz3 = triple(&f.mul(&B, &xz));
     // yy + 3xz - 3b zz, -3xx + 3b xz - 9zz, 3xx - 3zz, yy - 3xz + 3b zz.
+    let a = f.sub(&f.add(&yy, &xz3), &bzz3);
+    let b = f.sub(&f.sub(&bxz3, &xx3), &triple(&zz3));
+    let c = f.sub(&xx3, &zz3);
+    let d = f.add(&f.sub(&yy, &xz3), &bzz3);
+    Point {
+        x: f.sub(&f.mul(&xy, &a), &f.mul(&yz, &b)),
+        y: f.add(&f.mul(&c, &b), &f.mul(&d, &a)),
+        z: f.add(&f.mul(&yz, &d), &f.mul(&xy, &c)),
+    }
+}
+
+/// Mixed complete addition for q.z = 1 (Renes, Costello and Batina 2016,
+/// Algorithm 5 for a = -3).
+fn add_mixed(p: &Point, qx: &Limbs, qy: &Limbs) -> Point {
+    let f = &FIELD;
+    let xx = f.mul(&p.x, qx);
+    let yy = f.mul(&p.y, qy);
+    let zz = p.z;
+    let xy = f.sub(&f.sub(&f.mul(&f.add(&p.x, &p.y), &f.add(qx, qy)), &xx), &yy);
+    let xz = f.add(&p.x, &f.mul(qx, &p.z));
+    let yz = f.add(&p.y, &f.mul(qy, &p.z));
+    let xz3 = triple(&xz);
+    let xx3 = triple(&xx);
+    let zz3 = triple(&zz);
+    let bzz3 = f.mul(&B3, &zz);
+    let bxz3 = f.mul(&B3, &xz);
     let a = f.sub(&f.add(&yy, &xz3), &bzz3);
     let b = f.sub(&f.sub(&bxz3, &xx3), &triple(&zz3));
     let c = f.sub(&xx3, &zz3);
@@ -306,7 +398,7 @@ impl Table {
                 }
                 entry += 1;
             }
-            let next = add(&sum, &Point { x, y, z: FIELD.one });
+            let next = add_mixed(&sum, &x, &y);
             // A digit of zero adds nothing: keep the sum as it was.
             let keep = is_zero(&[digit, 0, 0, 0]) ^ 1;
             sum = Point { x: choose(&sum.x, &next.x, keep), y: choose(&sum.y, &next.y, keep), z: choose(&sum.z, &next.z, keep) };

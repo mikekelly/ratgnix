@@ -1657,9 +1657,10 @@ impl Worker {
 
             // Write the request head from the retained bytes.
             let head_len = self.conns[c].head_len;
+            let mut status = 0u16;
             if needs_parse {
                 let client = &self.conns[c];
-                let _ = request::parse(&client.input.mem[..head_len], &mut self.request);
+                status = request::parse(&client.input.mem[..head_len], &mut self.request);
                 needs_parse = false;
             }
             let full = {

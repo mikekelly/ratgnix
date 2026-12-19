@@ -12,6 +12,7 @@ pub const LONGEST: usize = 72;
 
 pub struct Key {
     private: Limbs,
+    private_mont: Limbs,
     /// The public point as certificates hold it: 4, then x, then y.
     pub public: [u8; 65],
 }
@@ -29,7 +30,7 @@ impl Key {
         public[0] = 4;
         public[1..33].copy_from_slice(&p256::to_bytes(&x));
         public[33..65].copy_from_slice(&p256::to_bytes(&y));
-        Some(Key { private: number, public })
+        Some(Key { private: number, private_mont: ORDER.enter(&number), public })
     }
 }
 
@@ -95,7 +96,7 @@ pub fn sign(table: &Table, key: &Key, digest: &[u8; 32], out: &mut [u8; LONGEST]
             continue;
         }
         // s = (z + r * private) / nonce, worked in Montgomery form.
-        let product = ORDER.mul(&ORDER.enter(&r), &ORDER.enter(&key.private));
+        let product = ORDER.mul(&ORDER.enter(&r), &key.private_mont);
         let total = ORDER.add(&ORDER.enter(&z), &product);
         let inverse = ORDER.invert(&ORDER.enter(&nonce));
         let s = ORDER.leave(&ORDER.mul(&inverse, &total));
