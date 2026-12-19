@@ -1,0 +1,537 @@
+//! Which packets were sent and what became of them: loss detection and
+//! congestion control (RFC 9002), for one space of packet numbers.
+//!
+//! Every packet sent is kept, in order, in a ring of fixed size, with
+//! what it carried that would have to be sent again. When the ring is
+//! full nothing more is sent, so the ring's size bounds what is in
+//! flight. An acknowledgment or a loss is told to the caller one item at
+//! a time by `report`.
+//!
+//! Times are in milliseconds, which is as fine as the clock of the
+//! caller is.
+#![dialect(Rust)]
+
+use crate::frame::{self, Frame};
+
+/// How many things to send again one packet can carry.
+pub const ITEMS: usize = 3;
+
+// Kinds of item.
+pub const NOTHING: u8 = 0;
+/// Bytes of the handshake: an offset and a length.
+pub const CRYPTO: u8 = 1;
+/// Bytes of a stream: the caller's key for it, an offset, a length, and
+/// whether they end it.
+pub const STREAM: u8 = 2;
+/// A stream's RESET_STREAM, STOP_SENDING or MAX_STREAM_DATA frame.
+pub const RESET: u8 = 3;
+pub const STOP: u8 = 4;
+pub const WINDOW: u8 = 5;
+
+#[derive(Clone, Copy)]
+pub struct Item {
+    pub kind: u8,
+    pub ends: bool,
+    pub length: u16,
+    pub key: u64,
+    pub offset: u64,
+}
+
+pub const NO_ITEM: Item = Item { kind: NOTHING, ends: false, length: 0, key: 0, offset: 0 };
+
+// What else a packet carried, as bits.
+/// A frame the peer must acknowledge.
+pub const ELICITING: u8 = 1;
+pub const HANDSHAKE_DONE: u8 = 2;
+pub const MAX_DATA: u8 = 4;
+pub const MAX_STREAMS: u8 = 8;
+pub const RETIRE: u8 = 16;
+
+// What became of a packet.
+const FLYING: u8 = 1;
+const ACKED: u8 = 2;
+const LOST: u8 = 3;
+const TOLD: u8 = 4;
+
+#[derive(Clone, Copy)]
+struct Packet {
+    sent_at: u64,
+    size: u16,
+    flags: u8,
+    state: u8,
+    items: [Item; ITEMS],
+}
+
+/// One thing `report` tells: a packet's flags, once for each packet that
+/// had any but `ELICITING`, or one of its items.
+pub struct Report {
+    pub acked: bool,
+    pub flags: u8,
+    pub item: Item,
+}
+
+/// The size of datagram all the reckoning is done in.
+pub const DATAGRAM: u64 = 1200;
+const INITIAL_WINDOW: u64 = 10 * DATAGRAM;
+const MINIMUM_WINDOW: u64 = 2 * DATAGRAM;
+/// How many places in the ring are kept back from packets with data.
+const SPARE: usize = 4;
+/// How many later packets must be acknowledged before one is lost, and
+/// the least time that counts as a wait.
+const THRESHOLD: u64 = 3;
+const GRANULARITY: u64 = 1;
+
+/// How long a packet and its acknowledgment take (RFC 9002 section 5).
+pub struct Rtt {
+    pub latest: u64,
+    pub smoothed: u64,
+    pub variance: u64,
+    pub least: u64,
+    pub sampled: bool,
+}
+
+impl Rtt {
+    pub fn new() -> Rtt {
+        Rtt { latest: 0, smoothed: 333, variance: 166, least: 0, sampled: false }
+    }
+
+    /// Takes a sample. `delay` is how long the peer says it held its
+    /// acknowledgment back.
+    fn sample(&mut self, latest: u64, delay: u64) {
+        self.latest = latest;
+        if !self.sampled {
+            self.sampled = true;
+            self.least = latest;
+            self.smoothed = latest;
+            self.variance = latest / 2;
+            return;
+        }
+        if latest < self.least {
+            self.least = latest;
+        }
+        let adjusted = if latest >= self.least.saturating_add(delay) { latest - delay } else { latest };
+        let apart = if self.smoothed > adjusted { self.smoothed - adjusted } else { adjusted - self.smoothed };
+        self.variance = (3 * self.variance.min(1 << 40) + apart.min(1 << 40)) / 4;
+        self.smoothed = (7 * self.smoothed.min(1 << 40) + adjusted.min(1 << 40)) / 8;
+    }
+
+    /// How long to wait for an acknowledgment before probing for one.
+    /// `delay` is the longest the peer holds one back.
+    pub fn probe_after(&self, delay: u64) -> u64 {
+        let spread = (4 * self.variance.min(1 << 40)).max(GRANULARITY);
+        self.smoothed.min(1 << 40) + spread + delay
+    }
+
+    /// How long after it was sent a packet is lost, when a later one has
+    /// been acknowledged.
+    fn lost_after(&self) -> u64 {
+        let longest = self.latest.max(self.smoothed).min(1 << 40);
+        (longest + longest / 8).max(GRANULARITY)
+    }
+}
+
+/// How much may be in flight (RFC 9002 section 7, which is NewReno).
+pub struct Control {
+    pub window: u64,
+    pub in_flight: u64,
+    threshold: u64,
+    /// Packets sent no later than this lose the window nothing more.
+    recovery_at: u64,
+    recovering: bool,
+    /// The most the window grows to.
+    most: u64,
+    /// How many probes have gone unanswered.
+    pub probes: u32,
+}
+
+impl Control {
+    /// `packets` is how many packets can be in flight at once.
+    pub fn new(packets: usize) -> Control {
+        let most = (packets as u64).saturating_mul(DATAGRAM).max(INITIAL_WINDOW);
+        Control { window: INITIAL_WINDOW, in_flight: 0, threshold: u64::MAX, recovery_at: 0, recovering: false, most, probes: 0 }
+    }
+
+    /// How many more bytes may be sent now.
+    pub fn room(&self) -> u64 {
+        self.window.saturating_sub(self.in_flight)
+    }
+
+    fn sent(&mut self, size: u64) {
+        self.in_flight = self.in_flight.saturating_add(size);
+    }
+
+    fn gone(&mut self, size: u64) {
+        self.in_flight = self.in_flight.saturating_sub(size);
+    }
+
+    fn acked(&mut self, size: u64, sent_at: u64) {
+        // A window that was not being used says nothing of the path.
+        let used = self.in_flight.saturating_add(3 * DATAGRAM) >= self.window;
+        self.gone(size);
+        if (self.recovering && sent_at <= self.recovery_at) || !used {
+            return;
+        }
+        if self.window < self.threshold {
+            self.window = self.window.saturating_add(size);
+        } else {
+            self.window = self.window.saturating_add((DATAGRAM * size / self.window.max(1)).max(1));
+        }
+        if self.window > self.most {
+            self.window = self.most;
+        }
+    }
+
+    fn lost(&mut self, sent_at: u64, now: u64) {
+        if self.recovering && sent_at <= self.recovery_at {
+            return;
+        }
+        self.recovering = true;
+        self.recovery_at = now;
+        self.window = (self.window / 2).max(MINIMUM_WINDOW);
+        self.threshold = self.window;
+    }
+}
+
+pub struct Sent {
+    packets: Vec<Packet>,
+    /// Where in the ring the oldest packet kept is, how many are kept,
+    /// and the oldest's number.
+    head: usize,
+    count: usize,
+    first: u64,
+    /// The number of the next packet.
+    pub next: u64,
+    pub any_acked: bool,
+    pub largest_acked: u64,
+    /// When the oldest packet in flight is lost if nothing more comes.
+    /// Zero for never.
+    pub lost_at: u64,
+    /// When the last packet that asks for an acknowledgment went, and how
+    /// many such are in flight.
+    pub last_eliciting: u64,
+    pub flying: u32,
+    /// How many packets `report` has something to tell of.
+    untold: usize,
+}
+
+impl Sent {
+    /// Room for `capacity` packets in flight. `None` if there is no
+    /// memory for them.
+    pub fn new(capacity: usize) -> Option<Sent> {
+        let mut packets: Vec<Packet> = Vec::new();
+        packets.try_reserve_exact(capacity).ok()?;
+        packets.resize(capacity, Packet { sent_at: 0, size: 0, flags: 0, state: TOLD, items: [NO_ITEM; ITEMS] });
+        Some(Sent {
+            packets,
+            head: 0,
+            count: 0,
+            first: 0,
+            next: 0,
+            any_acked: false,
+            largest_acked: 0,
+            lost_at: 0,
+            last_eliciting: 0,
+            flying: 0,
+            untold: 0,
+        })
+    }
+
+    /// Forgets everything, for another connection.
+    pub fn reset(&mut self) {
+        self.head = 0;
+        self.count = 0;
+        self.first = 0;
+        self.next = 0;
+        self.any_acked = false;
+        self.largest_acked = 0;
+        self.lost_at = 0;
+        self.last_eliciting = 0;
+        self.flying = 0;
+        self.untold = 0;
+    }
+
+    /// Whether no other packet can be kept, and so none sent.
+    pub fn full(&self) -> bool {
+        self.count >= self.packets.len()
+    }
+
+    /// Whether the room left is the little kept back for packets that
+    /// carry no stream's bytes, so that a peer that reads slowly can
+    /// still be acknowledged and told of limits.
+    pub fn crowded(&self) -> bool {
+        let spare = (self.packets.len() / 8).max(SPARE);
+        self.count.saturating_add(spare) >= self.packets.len()
+    }
+
+    /// What is told at the front of the ring makes room.
+    fn trim(&mut self) {
+        while self.count > 0 && self.packets[self.slot(0)].state == TOLD {
+            let size = self.packets.len();
+            self.head = (self.head + 1) % size.max(1);
+            self.count -= 1;
+            self.first = self.first.saturating_add(1);
+        }
+    }
+
+    fn slot(&self, index: usize) -> usize {
+        let size = self.packets.len();
+        if size == 0 {
+            return 0;
+        }
+        (self.head % size + index % size) % size
+    }
+
+    /// Keeps a packet that is being sent and returns its number, which
+    /// is `next` as it was. `None` if the ring is `full`: then the packet
+    /// must not be sent.
+    pub fn record(&mut self, now: u64, size: usize, flags: u8, items: &[Item; ITEMS], control: &mut Control) -> Option<u64> {
+        self.trim();
+        if self.full() || self.packets.is_empty() || self.next >= (1 << 62) - 1 {
+            return None;
+        }
+        let number = self.next;
+        self.next += 1;
+        if self.count == 0 {
+            self.first = number;
+        }
+        // A packet with nothing in it to send again or to tell of, as one
+        // that only acknowledges, is done with as it goes: what becomes of
+        // it changes nothing, and the peer need never say.
+        let mut state = if flags == 0 { TOLD } else { FLYING };
+        let mut i = 0;
+        while i < ITEMS {
+            if items[i].kind != NOTHING {
+                state = FLYING;
+            }
+            i += 1;
+        }
+        let at = self.slot(self.count);
+        self.packets[at] = Packet { sent_at: now, size: size.min(65535) as u16, flags, state, items: *items };
+        self.count += 1;
+        if flags & ELICITING != 0 {
+            self.flying += 1;
+            self.last_eliciting = now;
+            control.sent(size as u64);
+        }
+        Some(number)
+    }
+
+    fn settle(&mut self, at: usize, state: u8, control: &mut Control) {
+        let packet = &mut self.packets[at];
+        if packet.flags & ELICITING != 0 {
+            self.flying = self.flying.saturating_sub(1);
+            if state == ACKED {
+                control.acked(packet.size as u64, packet.sent_at);
+            } else {
+                control.gone(packet.size as u64);
+            }
+        }
+        let mut told = packet.flags & !ELICITING == 0;
+        let mut i = 0;
+        while i < ITEMS {
+            if packet.items[i].kind != NOTHING {
+                told = false;
+            }
+            i += 1;
+        }
+        if told {
+            packet.state = TOLD;
+        } else {
+            packet.state = state;
+            self.untold += 1;
+        }
+    }
+
+    /// Takes in an ACK frame of `payload`. `delay` is how long the peer
+    /// says it held the frame back, in milliseconds. Returns whether any
+    /// packet was newly acknowledged, or the error to close with.
+    pub fn ack(&mut self, payload: &[u8], found: &Frame, now: u64, delay: u64, rtt: &mut Rtt, control: &mut Control) -> Result<bool, u64> {
+        let largest = found.offset;
+        if largest >= self.next || found.first > largest {
+            // A packet that was never sent.
+            return Err(frame::PROTOCOL_VIOLATION);
+        }
+        let mut news = false;
+        let mut eliciting = false;
+        let mut largest_new = false;
+        let mut largest_at = 0u64;
+        let mut high = largest;
+        let mut low = largest - found.first;
+        let mut at = found.start;
+        let mut left = found.count;
+        loop {
+            // The packets from `low` to `high` that are still kept.
+            if self.count > 0 && high >= self.first {
+                let from = if low > self.first { low - self.first } else { 0 };
+                let last = self.first + (self.count as u64 - 1);
+                let to = if high < last { high - self.first } else { self.count as u64 - 1 };
+                let mut index = from;
+                while index <= to && index < self.count as u64 {
+                    let slot = self.slot(index as usize);
+                    if self.packets[slot].state == FLYING {
+                        let packet = self.packets[slot];
+                        news = true;
+                        if packet.flags & ELICITING != 0 {
+                            eliciting = true;
+                        }
+                        if self.first + index == largest {
+                            largest_new = true;
+                            largest_at = packet.sent_at;
+                        }
+                        self.settle(slot, ACKED, control);
+                    }
+                    index += 1;
+                }
+            }
+            if left == 0 {
+                break;
+            }
+            left -= 1;
+            let (gap, length) = match frame::range(payload, &mut at) {
+                Some(range) => range,
+                None => return Err(frame::FRAME_ENCODING_ERROR),
+            };
+            if gap > low || low - gap < 2 {
+                return Err(frame::FRAME_ENCODING_ERROR);
+            }
+            high = low - gap - 2;
+            if length > high {
+                return Err(frame::FRAME_ENCODING_ERROR);
+            }
+            low = high - length;
+        }
+        if !self.any_acked || largest > self.largest_acked {
+            self.any_acked = true;
+            self.largest_acked = largest;
+        }
+        if largest_new && eliciting {
+            rtt.sample(now.saturating_sub(largest_at), delay);
+        }
+        if news {
+            control.probes = 0;
+        }
+        self.detect(now, rtt, control);
+        Ok(news)
+    }
+
+    /// Finds the packets that are lost: those sent long enough before one
+    /// that was acknowledged, or enough packets before it (RFC 9002
+    /// section 6.1). Also to be called when `lost_at` comes.
+    pub fn detect(&mut self, now: u64, rtt: &Rtt, control: &mut Control) {
+        self.lost_at = 0;
+        if !self.any_acked {
+            return;
+        }
+        let wait = rtt.lost_after();
+        let mut latest = 0u64;
+        let mut any = false;
+        let mut index = 0;
+        while index < self.count {
+            let number = self.first + index as u64;
+            if number >= self.largest_acked {
+                break;
+            }
+            let slot = self.slot(index);
+            if self.packets[slot].state == FLYING {
+                let sent_at = self.packets[slot].sent_at;
+                if self.largest_acked - number >= THRESHOLD || sent_at.saturating_add(wait) <= now {
+                    if self.packets[slot].flags & ELICITING != 0 {
+                        any = true;
+                        if sent_at > latest {
+                            latest = sent_at;
+                        }
+                    }
+                    self.settle(slot, LOST, control);
+                } else {
+                    let due = sent_at.saturating_add(wait);
+                    if self.lost_at == 0 || due < self.lost_at {
+                        self.lost_at = due;
+                    }
+                }
+            }
+            index += 1;
+        }
+        if any {
+            control.lost(latest, now);
+        }
+    }
+
+    /// When no acknowledgment has come for too long: gives up on the
+    /// oldest packets in flight, at most `packets` of them, so that what
+    /// they carried is sent again. The window is left alone, since
+    /// nothing says the packets are lost. Returns how many were given up.
+    pub fn probe(&mut self, packets: usize, control: &mut Control) -> usize {
+        let mut given = 0;
+        let mut index = 0;
+        while index < self.count && given < packets {
+            let slot = self.slot(index);
+            if self.packets[slot].state == FLYING && self.packets[slot].flags & ELICITING != 0 {
+                self.settle(slot, LOST, control);
+                given += 1;
+            }
+            index += 1;
+        }
+        given
+    }
+
+    /// Gives up on every packet, as when a space's keys are dropped.
+    /// Nothing of them is told.
+    pub fn discard(&mut self, control: &mut Control) {
+        let mut index = 0;
+        while index < self.count {
+            let slot = self.slot(index);
+            if self.packets[slot].state == FLYING && self.packets[slot].flags & ELICITING != 0 {
+                control.gone(self.packets[slot].size as u64);
+            }
+            self.packets[slot].state = TOLD;
+            index += 1;
+        }
+        self.head = 0;
+        self.count = 0;
+        self.flying = 0;
+        self.untold = 0;
+        self.lost_at = 0;
+    }
+
+    /// The next thing to tell of a packet that was acknowledged or lost.
+    pub fn report(&mut self) -> Option<Report> {
+        let mut index = 0;
+        while self.untold > 0 && index < self.count {
+            let slot = self.slot(index);
+            let state = self.packets[slot].state;
+            if state == ACKED || state == LOST {
+                let acked = state == ACKED;
+                let packet = &mut self.packets[slot];
+                let flags = packet.flags & !ELICITING;
+                if flags != 0 {
+                    packet.flags = 0;
+                    return Some(Report { acked, flags, item: NO_ITEM });
+                }
+                let mut i = 0;
+                while i < ITEMS {
+                    if packet.items[i].kind != NOTHING {
+                        let item = packet.items[i];
+                        packet.items[i] = NO_ITEM;
+                        return Some(Report { acked, flags: 0, item });
+                    }
+                    i += 1;
+                }
+                packet.state = TOLD;
+                self.untold -= 1;
+            }
+            index += 1;
+        }
+        self.untold = 0;
+        self.trim();
+        None
+    }
+
+    /// When to probe, if the wait for an acknowledgment is `wait`: zero
+    /// when nothing that asks for one is in flight.
+    pub fn probe_at(&self, wait: u64) -> u64 {
+        if self.flying == 0 {
+            return 0;
+        }
+        self.last_eliciting.saturating_add(wait).max(1)
+    }
+}

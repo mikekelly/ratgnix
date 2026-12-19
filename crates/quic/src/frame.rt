@@ -1,0 +1,335 @@
+//! Frames (RFC 9000 section 19): reading the ones in a packet's payload,
+//! and writing the ones this server sends.
+#![dialect(Rust)]
+
+use crate::wire::{self, Writer};
+
+// Kinds of frame, as the first byte of each says. A STREAM frame's
+// first byte also says which of its fields are there, an ACK frame's
+// whether counts follow, and four others' which of two kinds of stream
+// they are about: those are read as the first of their kinds, with `flag`.
+pub const PADDING: u8 = 0x00;
+pub const PING: u8 = 0x01;
+pub const ACK: u8 = 0x02;
+pub const RESET_STREAM: u8 = 0x04;
+pub const STOP_SENDING: u8 = 0x05;
+pub const CRYPTO: u8 = 0x06;
+pub const NEW_TOKEN: u8 = 0x07;
+pub const STREAM: u8 = 0x08;
+pub const MAX_DATA: u8 = 0x10;
+pub const MAX_STREAM_DATA: u8 = 0x11;
+pub const MAX_STREAMS: u8 = 0x12;
+pub const DATA_BLOCKED: u8 = 0x14;
+pub const STREAM_DATA_BLOCKED: u8 = 0x15;
+pub const STREAMS_BLOCKED: u8 = 0x16;
+pub const NEW_CONNECTION_ID: u8 = 0x18;
+pub const RETIRE_CONNECTION_ID: u8 = 0x19;
+pub const PATH_CHALLENGE: u8 = 0x1a;
+pub const PATH_RESPONSE: u8 = 0x1b;
+pub const CLOSE: u8 = 0x1c;
+pub const HANDSHAKE_DONE: u8 = 0x1e;
+
+// Errors of the transport (RFC 9000 section 20.1).
+pub const NO_ERROR: u64 = 0x00;
+pub const INTERNAL_ERROR: u64 = 0x01;
+pub const CONNECTION_REFUSED: u64 = 0x02;
+pub const FLOW_CONTROL_ERROR: u64 = 0x03;
+pub const STREAM_LIMIT_ERROR: u64 = 0x04;
+pub const STREAM_STATE_ERROR: u64 = 0x05;
+pub const FINAL_SIZE_ERROR: u64 = 0x06;
+pub const FRAME_ENCODING_ERROR: u64 = 0x07;
+pub const TRANSPORT_PARAMETER_ERROR: u64 = 0x08;
+pub const CONNECTION_ID_LIMIT_ERROR: u64 = 0x09;
+pub const PROTOCOL_VIOLATION: u64 = 0x0a;
+pub const INVALID_TOKEN: u64 = 0x0b;
+pub const APPLICATION_ERROR: u64 = 0x0c;
+pub const CRYPTO_BUFFER_EXCEEDED: u64 = 0x0d;
+pub const KEY_UPDATE_ERROR: u64 = 0x0e;
+pub const AEAD_LIMIT_REACHED: u64 = 0x0f;
+/// To which a TLS alert is added.
+pub const CRYPTO_ERROR: u64 = 0x0100;
+
+/// The most streams a limit may allow (RFC 9000 section 4.6).
+pub const MOST_STREAMS: u64 = 1 << 60;
+
+/// One frame. Which fields mean anything depends on its kind:
+///
+/// | kind | `id` | `offset` | `value` | bytes | `flag` |
+/// |---|---|---|---|---|---|
+/// | `ACK` | | largest | delay | ranges after the first, `count` of them | |
+/// | `RESET_STREAM` | stream | final size | error | | |
+/// | `STOP_SENDING` | stream | | error | | |
+/// | `CRYPTO` | | offset | | data | |
+/// | `NEW_TOKEN` | | | | token | |
+/// | `STREAM` | stream | offset | | data | ends the stream |
+/// | `MAX_DATA`, `DATA_BLOCKED` | | | limit | | |
+/// | `MAX_STREAM_DATA`, `STREAM_DATA_BLOCKED` | stream | | limit | | |
+/// | `MAX_STREAMS`, `STREAMS_BLOCKED` | | | limit | | one-way streams |
+/// | `NEW_CONNECTION_ID` | sequence | | retire before | ID, then 16 of token | |
+/// | `RETIRE_CONNECTION_ID` | sequence | | | | |
+/// | `PATH_CHALLENGE`, `PATH_RESPONSE` | | | | 8 bytes | |
+/// | `CLOSE` | frame type | | error | reason | from the application |
+///
+/// An `ACK` frame's `first` is how many packets below the largest its
+/// first range also covers.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub kind: u8,
+    pub id: u64,
+    pub offset: u64,
+    pub value: u64,
+    pub first: u64,
+    pub count: u64,
+    pub start: usize,
+    pub end: usize,
+    pub flag: bool,
+}
+
+fn int(payload: &[u8], at: &mut usize) -> Result<u64, u64> {
+    match wire::read(payload, at) {
+        Some(value) => Ok(value),
+        None => Err(FRAME_ENCODING_ERROR),
+    }
+}
+
+/// Takes `length` bytes at `*at` as the frame's.
+fn bytes(payload: &[u8], at: &mut usize, length: u64, frame: &mut Frame) -> Result<(), u64> {
+    if *at > payload.len() || length > (payload.len() - *at) as u64 {
+        return Err(FRAME_ENCODING_ERROR);
+    }
+    frame.start = *at;
+    frame.end = *at + length as usize;
+    *at = frame.end;
+    Ok(())
+}
+
+/// Reads the frame at `payload[*at..]` and steps over it. A run of
+/// padding is one frame. The error is the one to close the connection
+/// with.
+pub fn next(payload: &[u8], at: &mut usize) -> Result<Frame, u64> {
+    if *at >= payload.len() {
+        return Err(FRAME_ENCODING_ERROR);
+    }
+    let kind = payload[*at];
+    let mut frame = Frame { kind, id: 0, offset: 0, value: 0, first: 0, count: 0, start: *at, end: *at, flag: false };
+    *at += 1;
+    match kind {
+        0x00 => {
+            while *at < payload.len() && payload[*at] == 0 {
+                *at += 1;
+            }
+            frame.end = *at;
+        }
+        0x01 | 0x1e => {}
+        0x02 | 0x03 => {
+            frame.kind = ACK;
+            frame.flag = kind == 0x03;
+            frame.offset = int(payload, at)?;
+            frame.value = int(payload, at)?;
+            frame.count = int(payload, at)?;
+            frame.first = int(payload, at)?;
+            if frame.first > frame.offset {
+                return Err(FRAME_ENCODING_ERROR);
+            }
+            frame.start = *at;
+            // Every range has to be of packets that can exist.
+            let mut smallest = frame.offset - frame.first;
+            let mut i = 0u64;
+            while i < frame.count {
+                let gap = int(payload, at)?;
+                let length = int(payload, at)?;
+                if gap > smallest || smallest - gap < 2 {
+                    return Err(FRAME_ENCODING_ERROR);
+                }
+                let largest = smallest - gap - 2;
+                if length > largest {
+                    return Err(FRAME_ENCODING_ERROR);
+                }
+                smallest = largest - length;
+                i += 1;
+            }
+            frame.end = *at;
+            if kind == 0x03 {
+                let _ = int(payload, at)?;
+                let _ = int(payload, at)?;
+                let _ = int(payload, at)?;
+            }
+        }
+        0x04 => {
+            frame.id = int(payload, at)?;
+            frame.value = int(payload, at)?;
+            frame.offset = int(payload, at)?;
+        }
+        0x05 => {
+            frame.id = int(payload, at)?;
+            frame.value = int(payload, at)?;
+        }
+        0x06 => {
+            frame.offset = int(payload, at)?;
+            let length = int(payload, at)?;
+            if length > wire::MAX - frame.offset {
+                return Err(FRAME_ENCODING_ERROR);
+            }
+            bytes(payload, at, length, &mut frame)?;
+        }
+        0x07 => {
+            let length = int(payload, at)?;
+            if length == 0 {
+                return Err(FRAME_ENCODING_ERROR);
+            }
+            bytes(payload, at, length, &mut frame)?;
+        }
+        0x08..=0x0f => {
+            frame.kind = STREAM;
+            frame.flag = kind & 1 != 0;
+            frame.id = int(payload, at)?;
+            if kind & 4 != 0 {
+                frame.offset = int(payload, at)?;
+            }
+            let length = if kind & 2 != 0 { int(payload, at)? } else { (payload.len() - *at) as u64 };
+            if length > wire::MAX - frame.offset {
+                return Err(FRAME_ENCODING_ERROR);
+            }
+            bytes(payload, at, length, &mut frame)?;
+        }
+        0x10 | 0x14 => frame.value = int(payload, at)?,
+        0x11 | 0x15 => {
+            frame.id = int(payload, at)?;
+            frame.value = int(payload, at)?;
+        }
+        0x12 | 0x13 | 0x16 | 0x17 => {
+            frame.kind = kind & 0xfe;
+            frame.flag = kind & 1 != 0;
+            frame.value = int(payload, at)?;
+            if frame.value > MOST_STREAMS {
+                return Err(FRAME_ENCODING_ERROR);
+            }
+        }
+        0x18 => {
+            frame.id = int(payload, at)?;
+            frame.value = int(payload, at)?;
+            if frame.value > frame.id || *at >= payload.len() {
+                return Err(FRAME_ENCODING_ERROR);
+            }
+            let length = payload[*at] as u64;
+            *at += 1;
+            if length == 0 || length > 20 {
+                return Err(FRAME_ENCODING_ERROR);
+            }
+            bytes(payload, at, length + 16, &mut frame)?;
+        }
+        0x19 => frame.id = int(payload, at)?,
+        0x1a | 0x1b => bytes(payload, at, 8, &mut frame)?,
+        0x1c | 0x1d => {
+            frame.kind = CLOSE;
+            frame.flag = kind == 0x1d;
+            frame.value = int(payload, at)?;
+            if kind == 0x1c {
+                frame.id = int(payload, at)?;
+            }
+            let length = int(payload, at)?;
+            bytes(payload, at, length, &mut frame)?;
+        }
+        // No other frame is known, and a frame type written in more
+        // bytes than it needs is not accepted either (section 12.4).
+        _ => return Err(FRAME_ENCODING_ERROR),
+    }
+    Ok(frame)
+}
+
+/// The next range of an ACK frame after its first: the gap below the
+/// range before, less one, and how many packets it also covers below its
+/// largest. `next` has checked that `count` of them are there.
+pub fn range(payload: &[u8], at: &mut usize) -> Option<(u64, u64)> {
+    let gap = wire::read(payload, at)?;
+    let length = wire::read(payload, at)?;
+    Some((gap, length))
+}
+
+pub fn ping(out: &mut Writer) {
+    out.byte(PING);
+}
+
+pub fn handshake_done(out: &mut Writer) {
+    out.byte(HANDSHAKE_DONE);
+}
+
+/// How many bytes a CRYPTO frame of `length` bytes at `offset` takes
+/// before its data.
+pub fn crypto_head(offset: u64, length: usize) -> usize {
+    1 + wire::size(offset) + wire::size(length as u64)
+}
+
+pub fn crypto(out: &mut Writer, offset: u64, data: &[u8]) {
+    out.byte(CRYPTO);
+    out.int(offset);
+    out.int(data.len() as u64);
+    out.put(data);
+}
+
+/// How many bytes a STREAM frame takes before its data, when the length
+/// is written in two bytes.
+pub fn stream_head(id: u64, offset: u64) -> usize {
+    1 + wire::size(id) + (if offset > 0 { wire::size(offset) } else { 0 }) + 2
+}
+
+/// A STREAM frame's head, for up to 16383 bytes of data that the caller
+/// writes after it.
+pub fn stream(out: &mut Writer, id: u64, offset: u64, length: usize, ends: bool) {
+    out.byte(STREAM | 2 | (if offset > 0 { 4 } else { 0 }) | (if ends { 1 } else { 0 }));
+    out.int(id);
+    if offset > 0 {
+        out.int(offset);
+    }
+    out.sized(length as u64, 2);
+}
+
+pub fn max_data(out: &mut Writer, limit: u64) {
+    out.byte(MAX_DATA);
+    out.int(limit);
+}
+
+pub fn max_stream_data(out: &mut Writer, id: u64, limit: u64) {
+    out.byte(MAX_STREAM_DATA);
+    out.int(id);
+    out.int(limit);
+}
+
+pub fn max_streams(out: &mut Writer, one_way: bool, limit: u64) {
+    out.byte(MAX_STREAMS | (if one_way { 1 } else { 0 }));
+    out.int(limit);
+}
+
+pub fn reset_stream(out: &mut Writer, id: u64, error: u64, size: u64) {
+    out.byte(RESET_STREAM);
+    out.int(id);
+    out.int(error);
+    out.int(size);
+}
+
+pub fn stop_sending(out: &mut Writer, id: u64, error: u64) {
+    out.byte(STOP_SENDING);
+    out.int(id);
+    out.int(error);
+}
+
+pub fn path_response(out: &mut Writer, data: &[u8]) {
+    out.byte(PATH_RESPONSE);
+    out.put(data);
+}
+
+pub fn retire_connection_id(out: &mut Writer, sequence: u64) {
+    out.byte(RETIRE_CONNECTION_ID);
+    out.int(sequence);
+}
+
+/// A CONNECTION_CLOSE frame with no reason given: the transport's, which
+/// names the kind of frame at fault, or the application's.
+pub fn close(out: &mut Writer, error: u64, kind: u64, application: bool) {
+    out.byte(CLOSE | (if application { 1 } else { 0 }));
+    out.int(error);
+    if !application {
+        out.int(kind);
+    }
+    out.byte(0);
+}

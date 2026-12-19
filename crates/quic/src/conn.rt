@@ -1,0 +1,1537 @@
+//! One connection, as a server holds it (RFC 9000).
+//!
+//! The caller owns the socket, the clock and the streams. It gives a
+//! connection each datagram that came for it (`take`, then `next` until
+//! that says `NONE`), asks it for datagrams to send (`begin`, the
+//! caller's own frames, then `end`), and tells it when its timer is due
+//! (`due`, `expire`). Streams are the caller's: the connection checks
+//! what a frame for one may be and hands it over, and tells what became
+//! of the frames the caller wrote.
+//!
+//! A connection speaks for one address. A packet from another is not
+//! this connection's to take: the caller drops it.
+#![dialect(Rust)]
+
+use crate::frame::{self, Frame};
+use crate::keys::{Keys, TAG};
+use crate::packet::{self, Draft, MAX_ID};
+use crate::params::Own;
+use crate::ranges::Received;
+use crate::recovery::{self, Control, Item, Rtt, Sent, ITEMS, NO_ITEM};
+use crate::shake::{self, Handshake};
+use crate::stream::Flow;
+use crate::wire::Writer;
+use tls::flight::Identity;
+use tls::p256::Table;
+
+/// How long this server's connection IDs are.
+pub const ID: usize = 8;
+/// The largest datagram sent, which every path carries (RFC 9000
+/// section 14), and the largest taken, which the peer is told.
+pub const DATAGRAM: usize = 1200;
+pub const LARGEST: usize = 1472;
+/// How many streams of one way a client may open: what HTTP/3 needs.
+pub const ONE_WAY: u64 = 3;
+/// How long an acknowledgment may wait for a second packet, in
+/// milliseconds. The peer is told 25, which is the default.
+const ACK_DELAY: u64 = 20;
+/// How many connection IDs of the peer's wait to be retired at once.
+const RETIRED: usize = 8;
+/// How far past the first stream the client has not opened another may
+/// be for its frames to be taken.
+const AHEAD: u64 = 256;
+/// How many packets may fail to open before the keys are given up
+/// (RFC 9001 section 6.6).
+const FORGERIES: u64 = 1 << 36;
+
+// States.
+pub const OPENING: u8 = 0;
+pub const OPEN: u8 = 1;
+/// Over. Nothing more is taken or sent, but for `farewell`.
+pub const CLOSED: u8 = 2;
+
+// What `next` found.
+/// The datagram is done with.
+pub const NONE: u8 = 0;
+/// A ClientHello is read: `name` and `answer` come next.
+pub const HELLO: u8 = 1;
+/// The handshake is over, and its memory can go.
+pub const OPENED: u8 = 2;
+/// A frame for a stream: `frame` is a STREAM, RESET_STREAM, STOP_SENDING
+/// or MAX_STREAM_DATA frame.
+pub const STREAM: u8 = 3;
+/// The peer has, or has lost, something the caller wrote: `item`.
+pub const ACKED: u8 = 4;
+pub const LOST: u8 = 5;
+/// The peer takes more on all streams together.
+pub const CREDIT: u8 = 6;
+/// The connection is over: see `error` and `by_peer`.
+pub const ENDED: u8 = 7;
+
+const NO_FRAME: Frame = Frame { kind: 0, id: 0, offset: 0, value: 0, first: 0, count: 0, start: 0, end: 0, flag: false };
+
+#[derive(Clone, Copy)]
+pub struct Event {
+    pub kind: u8,
+    pub frame: Frame,
+    pub item: Item,
+    /// The frame is for a stream of two ways that the client has not
+    /// been seen to open before. The caller says `open` if it opens it,
+    /// and `refuse` if it can't: then the frame comes again.
+    pub fresh: bool,
+}
+
+fn event(kind: u8) -> Event {
+    Event { kind, frame: NO_FRAME, item: NO_ITEM, fresh: false }
+}
+
+/// The limits a connection is given.
+#[derive(Clone, Copy)]
+pub struct Config {
+    /// How long it may idle, and how long its handshake may take, in
+    /// milliseconds.
+    pub idle: u64,
+    pub handshake: u64,
+    /// How many bytes it takes on all streams together before they are
+    /// done with, on each stream a client opens of two ways, and of one.
+    pub window: u64,
+    pub stream_window: u64,
+    pub one_way_window: u64,
+    /// How many streams of two ways a client may have open.
+    pub streams: u64,
+}
+
+struct Reader {
+    /// The datagram's length, and where its next packet begins.
+    length: usize,
+    next: usize,
+    /// A packet is open: its level and number, where its next frame is
+    /// and where its frames end, whether any asks for an acknowledgment,
+    /// and whether the packet is to be acknowledged at all.
+    open: bool,
+    level: usize,
+    number: u64,
+    at: usize,
+    end: usize,
+    eliciting: bool,
+    keep: bool,
+    fresh: bool,
+}
+
+/// A datagram being written.
+pub struct Out {
+    /// Where the packets before the last end.
+    length: usize,
+    /// The last packet, which the caller's frames go in.
+    started: bool,
+    draft: Draft,
+    at: usize,
+    limit: usize,
+    number: u64,
+    flags: u8,
+    items: [Item; ITEMS],
+    count: usize,
+    /// It is to be as long as a datagram may be.
+    pad: bool,
+    /// How many bytes of streams may still be written.
+    pub data: usize,
+}
+
+const ONE: usize = 2;
+
+pub struct Conn {
+    pub state: u8,
+    /// Why it is over, and who said so.
+    pub error: u64,
+    pub by_peer: bool,
+    /// The error is the application's, not the transport's.
+    pub of_application: bool,
+    ending: bool,
+    told_ended: bool,
+    config: Config,
+    /// This side's connection ID and the peer's.
+    pub local: [u8; ID],
+    pub remote: [u8; MAX_ID],
+    pub remote_len: usize,
+    remote_sequence: u64,
+    /// Another the peer gave, should the first have to go.
+    spare: [u8; MAX_ID],
+    spare_len: usize,
+    spare_sequence: u64,
+    has_spare: bool,
+    /// Sequence numbers below this are retired, and the ones the peer is
+    /// still to be told of. The first `retire_sent` of them are in a
+    /// packet that is on its way, if `retire_flying`.
+    retire_below: u64,
+    retired: [u64; RETIRED],
+    retireds: usize,
+    retire_owed: bool,
+    retire_flying: bool,
+    retire_sent: usize,
+    /// The keys of the open connection: those in use, the next that the
+    /// peer may change to, and which of the two generations is in use.
+    read: Keys,
+    write: Keys,
+    later: Keys,
+    phase: bool,
+    /// The number of the first packet that came under the keys in use,
+    /// and whether an acknowledgment of one such has been sent: before
+    /// that the peer may not change keys again (RFC 9001 section 6.1).
+    phase_from: u64,
+    phase_acked: bool,
+    forged: u64,
+    received: Received,
+    sent: Sent,
+    rtt: Rtt,
+    control: Control,
+    /// When to acknowledge what has come, or zero, and how many packets
+    /// that ask for it have come since the last time.
+    ack_at: u64,
+    unacked: u32,
+    /// The time to acknowledge came and no packet could be sent.
+    ack_late: bool,
+    /// Packets to send whatever the window says, to draw an answer.
+    probes: [u8; 3],
+    /// What the peer may send: on all streams together, and how many
+    /// streams of two ways.
+    pub flow: Flow,
+    data_owed: bool,
+    streams_limit: u64,
+    streams_told: u64,
+    streams_owed: bool,
+    /// The streams of two ways the client has opened: every one below
+    /// `opened_below`, and of the `AHEAD` from there on those whose bit
+    /// is set.
+    opened_below: u64,
+    opened: [u64; 4],
+    /// How many streams of one way the caller has opened.
+    pub one_ways: u64,
+    /// What this side may send on all streams together, and has.
+    send_limit: u64,
+    send_total: u64,
+    /// What the peer takes on each stream it opened of two ways, and on
+    /// each one this side opens of one, and how many of those may be.
+    pub peer_stream: u64,
+    pub peer_one_way: u64,
+    pub peer_one_ways: u64,
+    peer_exponent: u64,
+    peer_delay: u64,
+    done_owed: bool,
+    answer_owed: bool,
+    answer: [u8; 8],
+    idle: u64,
+    idle_at: u64,
+    /// When the handshake has to be over.
+    shake_by: u64,
+    reader: Reader,
+}
+
+/// Which side opened a stream, and which sides write to it.
+pub fn by_client(id: u64) -> bool {
+    id & 1 == 0
+}
+
+pub fn one_way(id: u64) -> bool {
+    id & 2 != 0
+}
+
+impl Conn {
+    /// A connection's memory, for `packets` packets in flight. `None` if
+    /// there is none to have.
+    pub fn reserved(packets: usize) -> Option<Conn> {
+        Some(Conn {
+            state: CLOSED,
+            error: 0,
+            by_peer: false,
+            of_application: false,
+            ending: false,
+            told_ended: true,
+            config: Config { idle: 0, handshake: 0, window: 0, stream_window: 0, one_way_window: 0, streams: 0 },
+            local: [0u8; ID],
+            remote: [0u8; MAX_ID],
+            remote_len: 0,
+            remote_sequence: 0,
+            spare: [0u8; MAX_ID],
+            spare_len: 0,
+            spare_sequence: 0,
+            has_spare: false,
+            retire_below: 0,
+            retired: [0u64; RETIRED],
+            retireds: 0,
+            retire_owed: false,
+            retire_flying: false,
+            retire_sent: 0,
+            read: Keys::off(),
+            write: Keys::off(),
+            later: Keys::off(),
+            phase: false,
+            phase_from: 0,
+            phase_acked: false,
+            forged: 0,
+            received: Received::new(),
+            sent: Sent::new(packets)?,
+            rtt: Rtt::new(),
+            control: Control::new(packets),
+            ack_at: 0,
+            unacked: 0,
+            ack_late: false,
+            probes: [0u8; 3],
+            flow: Flow { limit: 0, received: 0, consumed: 0 },
+            data_owed: false,
+            streams_limit: 0,
+            streams_told: 0,
+            streams_owed: false,
+            opened_below: 0,
+            opened: [0u64; 4],
+            one_ways: 0,
+            send_limit: 0,
+            send_total: 0,
+            peer_stream: 0,
+            peer_one_way: 0,
+            peer_one_ways: 0,
+            peer_exponent: 3,
+            peer_delay: 25,
+            done_owed: false,
+            answer_owed: false,
+            answer: [0u8; 8],
+            idle: 0,
+            idle_at: 0,
+            shake_by: 0,
+            reader: Reader { length: 0, next: 0, open: false, level: 0, number: 0, at: 0, end: 0, eliciting: false, keep: false, fresh: false },
+        })
+    }
+
+    /// Begins a connection for a client whose packets come from the
+    /// connection ID `remote`. `shake` has been begun for it.
+    pub fn accept(&mut self, now: u64, config: &Config, local: &[u8; ID], remote: &[u8], packets: usize) {
+        self.state = OPENING;
+        self.error = 0;
+        self.by_peer = false;
+        self.of_application = false;
+        self.ending = false;
+        self.told_ended = false;
+        self.config = *config;
+        self.local = *local;
+        self.remote = [0u8; MAX_ID];
+        self.remote_len = remote.len().min(MAX_ID);
+        self.remote[..self.remote_len].copy_from_slice(&remote[..self.remote_len]);
+        self.remote_sequence = 0;
+        self.has_spare = false;
+        self.retire_below = 0;
+        self.retireds = 0;
+        self.retire_owed = false;
+        self.retire_flying = false;
+        self.retire_sent = 0;
+        self.read.clear();
+        self.write.clear();
+        self.later.clear();
+        self.phase = false;
+        self.phase_from = 0;
+        self.phase_acked = false;
+        self.forged = 0;
+        self.received = Received::new();
+        self.sent.reset();
+        self.rtt = Rtt::new();
+        self.control = Control::new(packets);
+        self.ack_at = 0;
+        self.unacked = 0;
+        self.ack_late = false;
+        self.probes = [0u8; 3];
+        self.flow = Flow { limit: config.window, received: 0, consumed: 0 };
+        self.data_owed = false;
+        self.streams_limit = config.streams;
+        self.streams_told = config.streams;
+        self.streams_owed = false;
+        self.opened_below = 0;
+        self.opened = [0u64; 4];
+        self.one_ways = 0;
+        self.send_limit = 0;
+        self.send_total = 0;
+        self.peer_stream = 0;
+        self.peer_one_way = 0;
+        self.peer_one_ways = 0;
+        self.peer_exponent = 3;
+        self.peer_delay = 25;
+        self.done_owed = false;
+        self.answer_owed = false;
+        self.idle = config.idle;
+        self.idle_at = now.saturating_add(config.idle);
+        self.shake_by = now.saturating_add(config.handshake);
+        self.reader = Reader { length: 0, next: 0, open: false, level: 0, number: 0, at: 0, end: 0, eliciting: false, keep: false, fresh: false };
+    }
+
+    /// Forgets the connection's keys.
+    pub fn forget(&mut self) {
+        self.state = CLOSED;
+        self.read.clear();
+        self.write.clear();
+        self.later.clear();
+    }
+
+    /// Ends the connection for an error of the transport's, or of the
+    /// application's. `farewell` then says so to the peer.
+    pub fn fail(&mut self, error: u64, of_application: bool) {
+        if self.state == CLOSED || self.ending {
+            return;
+        }
+        self.ending = true;
+        self.error = error;
+        self.of_application = of_application;
+        self.by_peer = false;
+        self.reader.open = false;
+        self.reader.next = self.reader.length;
+    }
+
+    /// Whether the connection is over, or about to be.
+    pub fn over(&self) -> bool {
+        self.state == CLOSED || self.ending
+    }
+
+    // Receiving.
+
+    /// Begins taking in a datagram of `length` bytes. `next` then reads
+    /// it.
+    pub fn take(&mut self, shake: &mut Handshake, length: usize) {
+        self.reader.length = length;
+        self.reader.next = 0;
+        self.reader.open = false;
+        if self.state == OPENING {
+            shake.taken = shake.taken.saturating_add(length as u64);
+        }
+    }
+
+    /// The caller could not take what the last event brought, which will
+    /// have to be sent again: the packet it came in is not acknowledged.
+    pub fn refuse(&mut self) {
+        self.reader.keep = false;
+    }
+
+    /// The caller has opened the stream of two ways `id`, which an event
+    /// said the client had not been seen to open.
+    pub fn open(&mut self, id: u64) {
+        let index = id >> 2;
+        if !by_client(id) || one_way(id) || index < self.opened_below || index - self.opened_below >= AHEAD {
+            return;
+        }
+        let ahead = (index - self.opened_below) as usize;
+        self.opened[ahead / 64] |= 1 << (ahead % 64);
+        while self.opened[0] & 1 != 0 {
+            let mut word = 0;
+            while word < 4 {
+                let above = if word + 1 < 4 { self.opened[word + 1] & 1 } else { 0 };
+                self.opened[word] = self.opened[word] >> 1 | above << 63;
+                word += 1;
+            }
+            self.opened_below += 1;
+        }
+    }
+
+    /// The next thing the caller has to know of, from the datagram being
+    /// taken in or from what the peer has acknowledged. `datagram` is the
+    /// one given to `take`, or nothing when only the clock has moved.
+    pub fn next(&mut self, shake: &mut Handshake, now: u64, datagram: &mut [u8]) -> Event {
+        loop {
+            match self.told(shake) {
+                Some(found) => return found,
+                None => {}
+            }
+            if self.over() {
+                self.reader.open = false;
+                self.reader.next = self.reader.length;
+                if !self.told_ended {
+                    self.told_ended = true;
+                    return event(ENDED);
+                }
+                return event(NONE);
+            }
+            if self.reader.length > datagram.len() {
+                return event(NONE);
+            }
+            if self.reader.open {
+                if self.reader.at < self.reader.end {
+                    match self.frame(shake, now, datagram) {
+                        Some(found) => return found,
+                        None => {}
+                    }
+                    continue;
+                }
+                self.packet_done(shake, now);
+                continue;
+            }
+            if self.reader.next >= self.reader.length {
+                return event(NONE);
+            }
+            self.packet(shake, now, datagram);
+        }
+    }
+
+    /// What became of packets sent, one thing at a time.
+    fn told(&mut self, shake: &mut Handshake) -> Option<Event> {
+        if self.state == OPENING {
+            let mut level = 0;
+            while level < 2 {
+                loop {
+                    let report = match shake.sent[level].report() {
+                        Some(report) => report,
+                        None => break,
+                    };
+                    if report.item.kind != recovery::CRYPTO {
+                        continue;
+                    }
+                    if report.acked {
+                        let _ = shake.crypto[level].acknowledged(report.item.offset, report.item.length as usize, false);
+                    } else {
+                        shake.crypto[level].lose(report.item.offset, report.item.length as usize, false);
+                    }
+                }
+                level += 1;
+            }
+        }
+        loop {
+            let report = match self.sent.report() {
+                Some(report) => report,
+                None => return None,
+            };
+            if report.flags != 0 {
+                if !report.acked {
+                    if report.flags & recovery::HANDSHAKE_DONE != 0 {
+                        self.done_owed = true;
+                    }
+                    if report.flags & recovery::MAX_DATA != 0 {
+                        self.data_owed = true;
+                    }
+                    if report.flags & recovery::MAX_STREAMS != 0 {
+                        self.streams_owed = true;
+                    }
+                }
+                if report.flags & recovery::RETIRE != 0 {
+                    // One packet of these is on its way at a time.
+                    self.retire_flying = false;
+                    if report.acked {
+                        let done = self.retire_sent.min(self.retireds).min(RETIRED);
+                        self.retired.copy_within(done..RETIRED, 0);
+                        self.retireds -= done;
+                    }
+                    self.retire_owed = self.retireds > 0;
+                }
+                continue;
+            }
+            if report.item.kind == recovery::NOTHING || report.item.kind == recovery::CRYPTO {
+                continue;
+            }
+            return Some(Event { kind: if report.acked { ACKED } else { LOST }, frame: NO_FRAME, item: report.item, fresh: false });
+        }
+    }
+
+    /// Opens the next packet of the datagram, if it is one to open.
+    fn packet(&mut self, shake: &mut Handshake, now: u64, datagram: &mut [u8]) {
+        let length = self.reader.length;
+        let header = match packet::parse(&datagram[..length], self.reader.next, ID) {
+            Some(header) => header,
+            None => {
+                self.reader.next = length;
+                return;
+            }
+        };
+        self.reader.next = header.end;
+        let level = match header.kind {
+            packet::INITIAL => shake::INITIAL,
+            packet::HANDSHAKE => shake::HANDSHAKE,
+            packet::SHORT => ONE,
+            _ => return,
+        };
+        // Every packet of a datagram is for the one connection ID, which a
+        // client's first packets may not yet know.
+        let to_local = datagram[header.destination..header.destination_end] == self.local;
+        if level < ONE {
+            if self.state != OPENING || (level == shake::INITIAL && shake.narrowed) || (level == shake::HANDSHAKE && !shake.read.set) {
+                return;
+            }
+            // A client's first packets come in datagrams as long as any
+            // path carries (RFC 9000 section 14.1).
+            if level == shake::INITIAL && length < packet::SMALLEST {
+                return;
+            }
+            let to_first = level == shake::INITIAL && datagram[header.destination..header.destination_end] == shake.original[..shake.original_len.min(MAX_ID)];
+            // A client's connection ID stays what it was.
+            if !(to_local || to_first) || datagram[header.source..header.source_end] != self.remote[..self.remote_len] {
+                return;
+            }
+        } else if self.state != OPEN || !self.read.set || !to_local {
+            // Nothing of the open connection is read before the client
+            // has shown that it finished the handshake (RFC 9001 5.7).
+            return;
+        }
+        let sample = match packet::sample(&datagram[..length], &header) {
+            Some(sample) => sample,
+            None => return,
+        };
+        let mask = if level == shake::INITIAL {
+            shake.client.mask(&sample)
+        } else if level == shake::HANDSHAKE {
+            shake.read.mask(&sample)
+        } else {
+            self.read.mask(&sample)
+        };
+        let (size, truncated) = match packet::reveal(&mut datagram[..length], &header, &mask) {
+            Some(found) => found,
+            None => return,
+        };
+        let expected = if level == ONE { self.received.expected() } else { shake.received[level].expected() };
+        let number = packet::number(expected, truncated, size);
+        let first = datagram[header.start];
+        let body = header.number + size;
+        if body + TAG > header.end {
+            return;
+        }
+        let mut changed = false;
+        let opened = {
+            let (head, rest) = datagram[header.start..header.end].split_at_mut(body - header.start);
+            let sealed = rest.len() - TAG;
+            let (payload, tag) = rest.split_at_mut(sealed);
+            if level == shake::INITIAL {
+                shake.client.open(number, head, payload, tag)
+            } else if level == shake::HANDSHAKE {
+                shake.read.open(number, head, payload, tag)
+            } else if (first & 4 != 0) == self.phase {
+                self.read.open(number, head, payload, tag)
+            } else {
+                // The peer has changed keys (RFC 9001 section 6), or the
+                // packet is from before it last did.
+                changed = self.later.open(number, head, payload, tag);
+                changed
+            }
+        };
+        if !opened {
+            if level == ONE {
+                self.forged = self.forged.saturating_add(1);
+                if self.forged >= FORGERIES {
+                    self.fail(frame::AEAD_LIMIT_REACHED, false);
+                }
+            }
+            return;
+        }
+        if changed {
+            // The peer may change keys only once it has been told that a
+            // packet under the keys it had has come: until this side has
+            // said so of one, it can't have been.
+            if !self.phase_acked {
+                self.fail(frame::KEY_UPDATE_ERROR, false);
+                return;
+            }
+            let after = self.later.next();
+            self.read = std::mem::replace(&mut self.later, after);
+            self.write = self.write.next();
+            self.phase = !self.phase;
+            self.phase_from = number;
+            self.phase_acked = false;
+        }
+        // The bits no packet may set.
+        if first & (if level == ONE { 0x18 } else { 0x0c }) != 0 {
+            self.fail(frame::PROTOCOL_VIOLATION, false);
+            return;
+        }
+        let seen = if level == ONE { self.received.seen(number) } else { shake.received[level].seen(number) };
+        if seen {
+            return;
+        }
+        if body + TAG == header.end {
+            // A packet has to hold a frame.
+            self.fail(frame::PROTOCOL_VIOLATION, false);
+            return;
+        }
+        if level == shake::HANDSHAKE && !shake.narrowed {
+            // Only the client could have made this packet, so it is where
+            // it says, and the first keys have done their work.
+            shake.validated = true;
+            shake.narrowed = true;
+            shake.owed[shake::INITIAL] = false;
+            shake.sent[shake::INITIAL].discard(&mut self.control);
+            self.probes[shake::INITIAL] = 0;
+        }
+        self.idle_at = now.saturating_add(self.idle);
+        self.reader.open = true;
+        self.reader.level = level;
+        self.reader.number = number;
+        self.reader.at = body;
+        self.reader.end = header.end - TAG;
+        self.reader.eliciting = false;
+        self.reader.keep = true;
+    }
+
+    /// The packet's frames are read: notes that it came.
+    fn packet_done(&mut self, shake: &mut Handshake, now: u64) {
+        self.reader.open = false;
+        if !self.reader.keep {
+            return;
+        }
+        let level = self.reader.level;
+        let number = self.reader.number;
+        if level < ONE {
+            if self.state != OPENING {
+                return;
+            }
+            shake.received[level].add(number, now);
+            if self.reader.eliciting {
+                shake.owed[level] = true;
+            }
+            return;
+        }
+        let late = match self.received.largest() {
+            Some(largest) => number < largest,
+            None => false,
+        };
+        self.received.add(number, now);
+        if self.reader.eliciting {
+            self.unacked = self.unacked.saturating_add(1);
+            // Every second packet is acknowledged at once, and so is one
+            // that came out of order or shows that another is missing.
+            let at = if self.unacked >= 2 || late || self.received.gapped() { now } else { now.saturating_add(ACK_DELAY) };
+            if self.ack_at == 0 || at < self.ack_at {
+                self.ack_at = at.max(1);
+            }
+        }
+    }
+
+    /// Whether a frame may name this stream, of which the peer writes if
+    /// `writes` and this side if not: `STREAM` if the caller is to see
+    /// it, and `NONE` if it is to come again.
+    fn stream_allowed(&mut self, id: u64, writes: bool) -> Result<u8, u64> {
+        let index = id >> 2;
+        self.reader.fresh = false;
+        if by_client(id) {
+            if one_way(id) {
+                if !writes {
+                    return Err(frame::STREAM_STATE_ERROR);
+                }
+                if index >= ONE_WAY {
+                    return Err(frame::STREAM_LIMIT_ERROR);
+                }
+                return Ok(STREAM);
+            }
+            if index >= self.streams_told {
+                return Err(frame::STREAM_LIMIT_ERROR);
+            }
+            if index >= self.opened_below {
+                let ahead = index - self.opened_below;
+                if ahead >= AHEAD {
+                    // Too far ahead of streams that are still to come to
+                    // keep track of: it waits for them.
+                    self.reader.keep = false;
+                    return Ok(NONE);
+                }
+                let ahead = ahead as usize;
+                self.reader.fresh = self.opened[ahead / 64] >> (ahead % 64) & 1 == 0;
+            }
+            return Ok(STREAM);
+        }
+        // This side opens no stream of two ways, and the peer writes on
+        // none of one way that this side opened.
+        if !one_way(id) || writes || index >= self.one_ways {
+            return Err(frame::STREAM_STATE_ERROR);
+        }
+        Ok(STREAM)
+    }
+
+    /// Reads one frame of the open packet. Returns what the caller has to
+    /// know of it, if anything.
+    fn frame(&mut self, shake: &mut Handshake, now: u64, datagram: &mut [u8]) -> Option<Event> {
+        let end = self.reader.end;
+        let level = self.reader.level;
+        let mut at = self.reader.at;
+        let found = match frame::next(&datagram[..end], &mut at) {
+            Ok(found) => found,
+            Err(error) => {
+                self.fail(error, false);
+                return None;
+            }
+        };
+        self.reader.at = at;
+        let kind = found.kind;
+        if level < ONE && kind != frame::PADDING && kind != frame::PING && kind != frame::ACK && kind != frame::CRYPTO && (kind != frame::CLOSE || found.flag) {
+            self.fail(frame::PROTOCOL_VIOLATION, false);
+            return None;
+        }
+        if kind != frame::PADDING && kind != frame::ACK && kind != frame::CLOSE {
+            self.reader.eliciting = true;
+        }
+        let checked = match kind {
+            frame::PADDING | frame::PING | frame::DATA_BLOCKED | frame::STREAMS_BLOCKED => Ok(NONE),
+            frame::ACK => self.acked(shake, now, &datagram[..end], &found),
+            frame::CRYPTO => {
+                if level == ONE {
+                    // A client has nothing to say once the handshake is over.
+                    Err(frame::CRYPTO_ERROR + 10)
+                } else {
+                    match shake.crypto(level, found.offset, &datagram[found.start..found.end]) {
+                        Ok(shake::CHOSEN) => Ok(HELLO),
+                        Ok(shake::DONE) => {
+                            self.opened(shake);
+                            Ok(OPENED)
+                        }
+                        Ok(shake::LATER) => {
+                            self.reader.keep = false;
+                            Ok(NONE)
+                        }
+                        Ok(_) => Ok(NONE),
+                        Err(error) => Err(error),
+                    }
+                }
+            }
+            // Frames only a server sends, and an answer to a question
+            // this server never asks.
+            frame::NEW_TOKEN | frame::HANDSHAKE_DONE | frame::PATH_RESPONSE => Err(frame::PROTOCOL_VIOLATION),
+            frame::STREAM | frame::RESET_STREAM => self.stream_allowed(found.id, true),
+            frame::STOP_SENDING | frame::MAX_STREAM_DATA => self.stream_allowed(found.id, false),
+            frame::STREAM_DATA_BLOCKED => match self.stream_allowed(found.id, true) {
+                Ok(_) => Ok(NONE),
+                Err(error) => Err(error),
+            },
+            frame::MAX_DATA => {
+                if found.value > self.send_limit {
+                    self.send_limit = found.value;
+                    Ok(CREDIT)
+                } else {
+                    Ok(NONE)
+                }
+            }
+            frame::MAX_STREAMS => {
+                if found.flag && found.value > self.peer_one_ways {
+                    self.peer_one_ways = found.value;
+                }
+                Ok(NONE)
+            }
+            frame::NEW_CONNECTION_ID => self.new_id(&found, &datagram[found.start..found.end]),
+            // The one connection ID this server gave is the one this
+            // packet came to, and that one can't be retired by it.
+            frame::RETIRE_CONNECTION_ID => Err(frame::PROTOCOL_VIOLATION),
+            frame::PATH_CHALLENGE => {
+                self.answer.copy_from_slice(&datagram[found.start..found.end]);
+                self.answer_owed = true;
+                Ok(NONE)
+            }
+            frame::CLOSE => {
+                self.state = CLOSED;
+                self.by_peer = true;
+                self.error = found.value;
+                self.of_application = found.flag;
+                Ok(NONE)
+            }
+            _ => Err(frame::FRAME_ENCODING_ERROR),
+        };
+        match checked {
+            Ok(NONE) => None,
+            Ok(kind) => Some(Event { kind, frame: found, item: NO_ITEM, fresh: kind == STREAM && self.reader.fresh }),
+            Err(error) => {
+                self.fail(error, false);
+                None
+            }
+        }
+    }
+
+    fn acked(&mut self, shake: &mut Handshake, now: u64, payload: &[u8], found: &Frame) -> Result<u8, u64> {
+        let level = self.reader.level;
+        if level < ONE {
+            let _ = shake.sent[level].ack(payload, found, now, 0, &mut self.rtt, &mut self.control)?;
+            return Ok(NONE);
+        }
+        // The delay is in microseconds, scaled as the peer said.
+        let scaled = if found.value > u64::MAX >> self.peer_exponent { u64::MAX } else { found.value << self.peer_exponent };
+        let delay = (scaled / 1000).min(self.peer_delay);
+        let _ = self.sent.ack(payload, found, now, delay, &mut self.rtt, &mut self.control)?;
+        Ok(NONE)
+    }
+
+    /// A connection ID the peer offers (RFC 9000 section 5.1).
+    fn new_id(&mut self, found: &Frame, data: &[u8]) -> Result<u8, u64> {
+        if data.len() < 17 || data.len() > MAX_ID + 16 {
+            return Err(frame::FRAME_ENCODING_ERROR);
+        }
+        if self.remote_len == 0 {
+            // A peer that goes by no connection ID has none to offer.
+            return Err(frame::PROTOCOL_VIOLATION);
+        }
+        let id = &data[..data.len() - 16];
+        let sequence = found.id;
+        if sequence == self.remote_sequence {
+            if *id != self.remote[..self.remote_len] {
+                return Err(frame::PROTOCOL_VIOLATION);
+            }
+        } else if self.has_spare && sequence == self.spare_sequence {
+            if *id != self.spare[..self.spare_len] {
+                return Err(frame::PROTOCOL_VIOLATION);
+            }
+        } else if *id == self.remote[..self.remote_len] || (self.has_spare && *id == self.spare[..self.spare_len]) {
+            // One it gave before, under another number.
+            return Err(frame::PROTOCOL_VIOLATION);
+        } else if sequence < self.retire_below {
+            // One that is retired before it was ever used.
+            self.retire(sequence)?;
+        } else if self.has_spare && self.spare_sequence >= found.value && self.remote_sequence >= found.value {
+            // A third, which is more than the two it was told it may give.
+            return Err(frame::CONNECTION_ID_LIMIT_ERROR);
+        } else {
+            if self.has_spare {
+                // The spare is among those this frame retires.
+                let old = self.spare_sequence;
+                self.retire(old)?;
+            }
+            self.has_spare = true;
+            self.spare_sequence = sequence;
+            self.spare_len = id.len();
+            self.spare[..id.len()].copy_from_slice(id);
+        }
+        if found.value > self.retire_below {
+            self.retire_below = found.value;
+        }
+        if self.has_spare && self.spare_sequence < self.retire_below {
+            let old = self.spare_sequence;
+            self.has_spare = false;
+            self.retire(old)?;
+        }
+        if self.remote_sequence < self.retire_below {
+            if !self.has_spare {
+                // Everything is retired and nothing is left to send to.
+                return Err(frame::PROTOCOL_VIOLATION);
+            }
+            let old = self.remote_sequence;
+            self.remote = self.spare;
+            self.remote_len = self.spare_len;
+            self.remote_sequence = self.spare_sequence;
+            self.has_spare = false;
+            self.retire(old)?;
+        }
+        Ok(NONE)
+    }
+
+    fn retire(&mut self, sequence: u64) -> Result<(), u64> {
+        let mut i = 0;
+        while i < self.retireds && i < RETIRED {
+            if self.retired[i] == sequence {
+                return Ok(());
+            }
+            i += 1;
+        }
+        if self.retireds >= RETIRED {
+            // A peer that gives them faster than it hears of their going
+            // is not owed the work.
+            return Err(frame::CONNECTION_ID_LIMIT_ERROR);
+        }
+        self.retired[self.retireds] = sequence;
+        self.retireds += 1;
+        self.retire_owed = true;
+        Ok(())
+    }
+
+    // The handshake.
+
+    /// The host name the client asked for, once `next` has said `HELLO`.
+    pub fn name<'a>(&self, shake: &'a Handshake) -> &'a [u8] {
+        shake.name()
+    }
+
+    /// Answers the ClientHello with the server's flight. `named` says
+    /// whether the host name chose `identity`, and `random` is 64 fresh
+    /// random bytes. False if the connection is over instead.
+    pub fn answer(&mut self, shake: &mut Handshake, identity: &Identity, table: &Table, named: bool, random: &[u8; 64]) -> bool {
+        if self.state != OPENING || self.ending {
+            return false;
+        }
+        let original = shake.original;
+        let own = Own {
+            original: &original[..shake.original_len.min(MAX_ID)],
+            source: &self.local,
+            retried: shake.retried,
+            retry: &self.local,
+            idle: self.config.idle,
+            payload: LARGEST as u64,
+            max_data: self.config.window,
+            stream_bidi: self.config.stream_window,
+            stream_uni: self.config.one_way_window,
+            streams_bidi: self.config.streams,
+            streams_uni: ONE_WAY,
+        };
+        let open = match shake.answer(identity, table, named, random, &own, &self.remote[..self.remote_len]) {
+            Ok(open) => open,
+            Err(error) => {
+                self.fail(error, false);
+                return false;
+            }
+        };
+        self.read = Keys::new(&open.client);
+        self.write = Keys::new(&open.server);
+        self.later = self.read.next();
+        self.send_limit = shake.peer.max_data;
+        self.peer_stream = shake.peer.stream_bidi_local;
+        self.peer_one_way = shake.peer.stream_uni;
+        self.peer_one_ways = shake.peer.streams_uni;
+        self.peer_exponent = shake.peer.ack_exponent;
+        self.peer_delay = shake.peer.max_ack_delay;
+        if shake.peer.idle != 0 && shake.peer.idle < self.idle {
+            self.idle = shake.peer.idle;
+        }
+        true
+    }
+
+    /// The client's Finished was right.
+    fn opened(&mut self, shake: &mut Handshake) {
+        self.state = OPEN;
+        self.done_owed = true;
+        self.phase_acked = false;
+        self.phase_from = 0;
+        self.shake_by = u64::MAX;
+        shake.validated = true;
+        shake.sent[shake::INITIAL].discard(&mut self.control);
+        shake.sent[shake::HANDSHAKE].discard(&mut self.control);
+        self.control.probes = 0;
+        self.probes = [0u8; 3];
+    }
+
+    // Sending.
+
+    /// How many more bytes may be sent on all streams together.
+    pub fn credit(&self) -> u64 {
+        self.send_limit.saturating_sub(self.send_total)
+    }
+
+    /// Notes bytes of streams that were sent for the first time.
+    pub fn charge(&mut self, fresh: u64) {
+        self.send_total = self.send_total.saturating_add(fresh);
+    }
+
+    /// The caller is done with `count` bytes that came on streams, and
+    /// the peer may send as many more.
+    pub fn consumed(&mut self, count: u64) {
+        self.flow.consumed = self.flow.consumed.saturating_add(count);
+        let limit = self.flow.consumed.saturating_add(self.config.window);
+        if limit.saturating_sub(self.flow.limit) >= self.config.window / 2 {
+            self.data_owed = true;
+        }
+    }
+
+    /// A stream of two ways that the client opened is over, and it may
+    /// open one more.
+    pub fn stream_over(&mut self) {
+        self.streams_limit = self.streams_limit.saturating_add(1);
+        if self.streams_limit - self.streams_told >= (self.config.streams / 2).max(1) {
+            self.streams_owed = true;
+        }
+    }
+
+    /// One packet of the handshake's, written at `start`. `must` says
+    /// that there has to be one, to pad the datagram. Returns where it
+    /// ends, or `start` if there is none.
+    fn early(&mut self, shake: &mut Handshake, now: u64, out: &mut [u8], start: usize, cap: usize, level: usize, must: bool, padded: &mut bool) -> usize {
+        let total = shake.outgoing(level).len() as u64;
+        let waiting = !shake.sent[level].full() && shake.crypto[level].next(total, false, usize::MAX, u64::MAX).is_some();
+        let probe = self.probes[level] > 0;
+        if shake.sent[level].full() || !(must || shake.owed[level] || waiting || probe) || cap > out.len() || cap < start + 96 {
+            return start;
+        }
+        let number = shake.sent[level].next;
+        let acked = if shake.sent[level].any_acked { Some(shake.sent[level].largest_acked) } else { None };
+        let size = packet::number_size(number, acked);
+        let limit = cap - TAG;
+        let mut items = [NO_ITEM; ITEMS];
+        let mut count = 0;
+        let mut flags = 0u8;
+        let (draft, written, full) = {
+            let mut writer = Writer::new(&mut out[..limit], start);
+            let kind = if level == shake::INITIAL { packet::INITIAL } else { packet::HANDSHAKE };
+            let draft = packet::long(&mut writer, kind, &self.remote[..self.remote_len], &self.local, number, size);
+            let _ = shake.received[level].ack(&mut writer, 0);
+            while waiting && count < ITEMS && writer.room() > 32 {
+                let room = writer.room() - 16;
+                let (offset, length) = match shake.crypto[level].next(total, false, room, u64::MAX) {
+                    Some((offset, length, _)) => (offset, length),
+                    None => break,
+                };
+                let bytes = shake.outgoing(level);
+                let from = offset as usize;
+                if offset > bytes.len() as u64 || length > bytes.len() - from || length > 65535 {
+                    break;
+                }
+                frame::crypto(&mut writer, offset, &bytes[from..from + length]);
+                let _ = shake.crypto[level].wrote(offset, length, false);
+                items[count] = Item { kind: recovery::CRYPTO, ends: false, length: length as u16, key: level as u64, offset };
+                count += 1;
+                flags |= recovery::ELICITING;
+            }
+            if probe && flags & recovery::ELICITING == 0 {
+                frame::ping(&mut writer);
+                flags |= recovery::ELICITING;
+            }
+            (draft, writer.length, writer.full)
+        };
+        if full {
+            self.fail(frame::INTERNAL_ERROR, false);
+            return start;
+        }
+        let mut end = written;
+        if level == shake::INITIAL && flags & recovery::ELICITING != 0 {
+            *padded = true;
+        }
+        // A datagram with a first packet that asks for an acknowledgment
+        // is filled (RFC 9000 section 14.1). So is this packet if another
+        // is to follow it for that, unless there is room for one.
+        let follows = level == shake::INITIAL && shake.write.set && !shake.sent[shake::HANDSHAKE].full() && cap - (end + TAG) >= 128;
+        let mut least = draft.payload + packet::least(&draft);
+        if *padded && !follows && cap >= DATAGRAM {
+            least = least.max(DATAGRAM - TAG);
+        }
+        if end < least && least <= limit {
+            out[end..least].fill(0);
+            end = least;
+        }
+        if end == draft.payload || !packet::finish(out, &draft, end) {
+            return start;
+        }
+        let tag = {
+            let (head, body) = out[draft.start..end].split_at_mut(draft.payload - draft.start);
+            if level == shake::INITIAL { shake.server.seal(number, head, body) } else { shake.write.seal(number, head, body) }
+        };
+        out[end..end + TAG].copy_from_slice(&tag);
+        let sample = match packet::written_sample(out, &draft, end) {
+            Some(sample) => sample,
+            None => return start,
+        };
+        let mask = if level == shake::INITIAL { shake.server.mask(&sample) } else { shake.write.mask(&sample) };
+        packet::protect(out, &draft, &mask);
+        if shake.sent[level].record(now, end + TAG - start, flags, &items, &mut self.control).is_none() {
+            self.fail(frame::INTERNAL_ERROR, false);
+            return start;
+        }
+        shake.owed[level] = false;
+        if probe {
+            self.probes[level] -= 1;
+        }
+        end + TAG
+    }
+
+    /// Begins a datagram in `out`, which has room for `DATAGRAM` bytes.
+    /// `wanted` says that the caller has frames to write. `None` if
+    /// there is nothing to send now, or nothing may be sent.
+    ///
+    /// The caller writes its frames with `stream` and `control`, and
+    /// then `end` gives the datagram's length.
+    pub fn begin(&mut self, shake: &mut Handshake, now: u64, out: &mut [u8], wanted: bool) -> Option<Out> {
+        if self.over() || out.len() < DATAGRAM {
+            return None;
+        }
+        let draft = Draft { start: 0, long: false, length: 0, number: 0, size: 1, payload: 0 };
+        let mut made = Out { length: 0, started: false, draft, at: 0, limit: 0, number: 0, flags: 0, items: [NO_ITEM; ITEMS], count: 0, pad: false, data: 0 };
+        if self.state == OPENING {
+            // A client not yet known to be where it says gets at most
+            // three times what it sent, in whole datagrams.
+            if shake.allowance() < DATAGRAM as u64 {
+                return None;
+            }
+            let mut padded = false;
+            let mut length = 0;
+            if !shake.narrowed {
+                length = self.early(shake, now, out, 0, DATAGRAM, shake::INITIAL, false, &mut padded);
+            }
+            if shake.write.set && !self.ending {
+                let must = padded && length < DATAGRAM;
+                length = self.early(shake, now, out, length, DATAGRAM, shake::HANDSHAKE, must, &mut padded);
+            }
+            if length == 0 || self.ending {
+                return None;
+            }
+            shake.given = shake.given.saturating_add(length as u64);
+            made.length = length;
+            return Some(made);
+        }
+        let mut due = self.ack_late;
+        if self.ack_at != 0 && self.ack_at <= now {
+            // The time has come, whether or not a packet can be sent: it
+            // is not waited for again.
+            self.ack_at = 0;
+            self.ack_late = true;
+            due = true;
+        }
+        let retire = self.retire_owed && !self.retire_flying;
+        let owed = self.done_owed || self.data_owed || self.streams_owed || retire || self.answer_owed;
+        let probe = self.probes[ONE] > 0;
+        let room = self.control.room();
+        let crowded = self.sent.crowded();
+        if self.sent.full() || !(due || owed || probe || (wanted && !crowded && room >= DATAGRAM as u64)) {
+            return None;
+        }
+        let number = self.sent.next;
+        let acked = if self.sent.any_acked { Some(self.sent.largest_acked) } else { None };
+        let size = packet::number_size(number, acked);
+        let limit = DATAGRAM - TAG;
+        let (draft, at, full, flags) = {
+            let mut writer = Writer::new(&mut out[..limit], 0);
+            let draft = packet::short(&mut writer, &self.remote[..self.remote_len], self.phase, number, size);
+            let mut flags = 0u8;
+            if self.unacked > 0 || due {
+                // The delay is in units of eight microseconds, as a peer
+                // told nothing else takes it.
+                let delay = now.saturating_sub(self.received.largest_at).min(1 << 20) * 125;
+                if self.received.ack(&mut writer, delay) {
+                    self.ack_at = 0;
+                    self.ack_late = false;
+                    self.unacked = 0;
+                    match self.received.largest() {
+                        Some(largest) if largest >= self.phase_from => self.phase_acked = true,
+                        _ => {}
+                    }
+                }
+            }
+            {
+                if self.done_owed {
+                    frame::handshake_done(&mut writer);
+                    flags |= recovery::HANDSHAKE_DONE | recovery::ELICITING;
+                    self.done_owed = false;
+                }
+                if self.data_owed {
+                    self.flow.limit = self.flow.consumed.saturating_add(self.config.window).max(self.flow.limit);
+                    frame::max_data(&mut writer, self.flow.limit);
+                    flags |= recovery::MAX_DATA | recovery::ELICITING;
+                    self.data_owed = false;
+                }
+                if self.streams_owed {
+                    self.streams_told = self.streams_limit;
+                    frame::max_streams(&mut writer, false, self.streams_told);
+                    flags |= recovery::MAX_STREAMS | recovery::ELICITING;
+                    self.streams_owed = false;
+                }
+                if retire {
+                    let mut i = 0;
+                    while i < self.retireds && i < RETIRED {
+                        frame::retire_connection_id(&mut writer, self.retired[i]);
+                        i += 1;
+                    }
+                    flags |= recovery::RETIRE | recovery::ELICITING;
+                    self.retire_owed = false;
+                    self.retire_flying = true;
+                    self.retire_sent = self.retireds;
+                }
+                if self.answer_owed {
+                    // An answer on a path fills its datagram, to show what
+                    // the path carries (RFC 9000 section 8.2.2).
+                    frame::path_response(&mut writer, &self.answer);
+                    flags |= recovery::ELICITING;
+                    self.answer_owed = false;
+                    made.pad = true;
+                }
+            }
+            (draft, writer.length, writer.full, flags)
+        };
+        if full {
+            self.fail(frame::INTERNAL_ERROR, false);
+            return None;
+        }
+        made.started = true;
+        made.draft = draft;
+        made.at = at;
+        made.limit = limit;
+        made.number = number;
+        made.flags = flags;
+        // A probe goes whatever the window says.
+        made.data = if crowded {
+            0
+        } else if probe {
+            DATAGRAM
+        } else {
+            room.min(DATAGRAM as u64) as usize
+        };
+        Some(made)
+    }
+
+    /// How many bytes of the stream `id` at `offset` fit in the datagram
+    /// being written.
+    pub fn fits(&self, made: &Out, id: u64, offset: u64) -> usize {
+        if !made.started || made.count >= ITEMS {
+            return 0;
+        }
+        let head = frame::stream_head(id, offset);
+        let left = made.limit.saturating_sub(made.at);
+        if left <= head {
+            return 0;
+        }
+        (left - head).min(made.data).min(16383)
+    }
+
+    /// Writes a STREAM frame: `data` at `offset` of the stream `id`,
+    /// which ends there if `ends`. `key` is what the caller will know
+    /// the stream by when it is told what became of the frame. False if
+    /// it does not fit.
+    pub fn stream(&mut self, made: &mut Out, out: &mut [u8], key: u64, id: u64, offset: u64, data: &[u8], ends: bool) -> bool {
+        if !made.started || made.count >= ITEMS || made.limit > out.len() || data.len() > 16383 {
+            return false;
+        }
+        if data.len() > self.fits(made, id, offset) && !(data.is_empty() && made.limit.saturating_sub(made.at) >= frame::stream_head(id, offset)) {
+            return false;
+        }
+        let (at, full) = {
+            let mut writer = Writer::new(&mut out[..made.limit], made.at);
+            frame::stream(&mut writer, id, offset, data.len(), ends);
+            writer.put(data);
+            (writer.length, writer.full)
+        };
+        if full {
+            return false;
+        }
+        made.at = at;
+        made.items[made.count] = Item { kind: recovery::STREAM, ends, length: data.len() as u16, key, offset };
+        made.count += 1;
+        made.flags |= recovery::ELICITING;
+        made.data = made.data.saturating_sub(data.len());
+        true
+    }
+
+    /// Writes a frame about a stream: `kind` is `recovery::RESET` for
+    /// RESET_STREAM with an error and the stream's final size,
+    /// `recovery::STOP` for STOP_SENDING with an error, or
+    /// `recovery::WINDOW` for MAX_STREAM_DATA with a limit. False if it
+    /// does not fit.
+    pub fn control(&mut self, made: &mut Out, out: &mut [u8], kind: u8, key: u64, id: u64, value: u64, size: u64) -> bool {
+        if !made.started || made.count >= ITEMS || made.limit > out.len() {
+            return false;
+        }
+        let (at, full) = {
+            let mut writer = Writer::new(&mut out[..made.limit], made.at);
+            match kind {
+                recovery::RESET => frame::reset_stream(&mut writer, id, value, size),
+                recovery::STOP => frame::stop_sending(&mut writer, id, value),
+                recovery::WINDOW => frame::max_stream_data(&mut writer, id, value),
+                _ => writer.full = true,
+            }
+            (writer.length, writer.full)
+        };
+        if full {
+            return false;
+        }
+        made.at = at;
+        made.items[made.count] = Item { kind, ends: false, length: 0, key, offset: value };
+        made.count += 1;
+        made.flags |= recovery::ELICITING;
+        true
+    }
+
+    /// Ends the datagram and returns its length, which is zero if it
+    /// turned out to hold nothing.
+    pub fn end(&mut self, made: Out, now: u64, out: &mut [u8]) -> usize {
+        if !made.started {
+            return made.length;
+        }
+        let mut end = made.at;
+        let mut flags = made.flags;
+        let probe = self.probes[ONE] > 0;
+        if probe && flags & recovery::ELICITING == 0 && end < made.limit {
+            out[end] = frame::PING;
+            end += 1;
+            flags |= recovery::ELICITING;
+        }
+        if end == made.draft.payload {
+            return made.length;
+        }
+        let least = if made.pad { made.limit } else { made.draft.payload + packet::least(&made.draft) };
+        if end < least && least <= made.limit && made.limit <= out.len() {
+            out[end..least].fill(0);
+            end = least;
+        }
+        if !packet::finish(out, &made.draft, end) {
+            return made.length;
+        }
+        let tag = {
+            let (head, body) = out[made.draft.start..end].split_at_mut(made.draft.payload - made.draft.start);
+            self.write.seal(made.number, head, body)
+        };
+        out[end..end + TAG].copy_from_slice(&tag);
+        let sample = match packet::written_sample(out, &made.draft, end) {
+            Some(sample) => sample,
+            None => return made.length,
+        };
+        packet::protect(out, &made.draft, &self.write.mask(&sample));
+        if self.sent.record(now, end + TAG - made.draft.start, flags, &made.items, &mut self.control).is_none() {
+            self.fail(frame::INTERNAL_ERROR, false);
+            return made.length;
+        }
+        if probe && flags & recovery::ELICITING != 0 {
+            self.probes[ONE] -= 1;
+        }
+        end + TAG
+    }
+
+    /// The last datagram of a connection that this side ends, which says
+    /// why. Its length is zero if nothing is to be said: the peer ended
+    /// it, or it idled out, or the peer may not be sent that much.
+    pub fn farewell(&mut self, shake: &mut Handshake, out: &mut [u8]) -> usize {
+        let silent = self.state == CLOSED || !self.ending || self.by_peer || out.len() < DATAGRAM;
+        let opening = self.state == OPENING;
+        self.state = CLOSED;
+        if silent {
+            return 0;
+        }
+        // Before the handshake is over the application's errors can't be
+        // told from the transport's (RFC 9000 section 10.2.3).
+        let (error, of_application) = if opening && self.of_application { (frame::APPLICATION_ERROR, false) } else { (self.error, self.of_application) };
+        let mut length = 0;
+        let mut level = if opening { shake::INITIAL } else { ONE };
+        while level <= ONE {
+            let usable = if level == shake::INITIAL {
+                opening && !shake.narrowed
+            } else if level == shake::HANDSHAKE {
+                opening && shake.write.set
+            } else {
+                !opening && self.write.set
+            };
+            if !usable || (opening && shake.allowance() < DATAGRAM as u64) {
+                level += 1;
+                continue;
+            }
+            let number = if level == ONE { self.sent.next } else { shake.sent[level].next };
+            let limit = DATAGRAM - TAG;
+            let (draft, mut end, full) = {
+                let mut writer = Writer::new(&mut out[..limit], length);
+                let draft = if level == ONE {
+                    packet::short(&mut writer, &self.remote[..self.remote_len], self.phase, number, 4)
+                } else {
+                    let kind = if level == shake::INITIAL { packet::INITIAL } else { packet::HANDSHAKE };
+                    packet::long(&mut writer, kind, &self.remote[..self.remote_len], &self.local, number, 4)
+                };
+                frame::close(&mut writer, error, 0, of_application);
+                (draft, writer.length, writer.full)
+            };
+            level += 1;
+            if full {
+                continue;
+            }
+            let least = draft.payload + packet::least(&draft);
+            if end < least {
+                out[end..least].fill(0);
+                end = least;
+            }
+            if !packet::finish(out, &draft, end) {
+                continue;
+            }
+            let sealed = level - 1;
+            let tag = {
+                let (head, body) = out[draft.start..end].split_at_mut(draft.payload - draft.start);
+                if sealed == shake::INITIAL {
+                    shake.server.seal(number, head, body)
+                } else if sealed == shake::HANDSHAKE {
+                    shake.write.seal(number, head, body)
+                } else {
+                    self.write.seal(number, head, body)
+                }
+            };
+            out[end..end + TAG].copy_from_slice(&tag);
+            let sample = match packet::written_sample(out, &draft, end) {
+                Some(sample) => sample,
+                None => continue,
+            };
+            let mask = if sealed == shake::INITIAL {
+                shake.server.mask(&sample)
+            } else if sealed == shake::HANDSHAKE {
+                shake.write.mask(&sample)
+            } else {
+                self.write.mask(&sample)
+            };
+            packet::protect(out, &draft, &mask);
+            length = end + TAG;
+        }
+        length
+    }
+
+    // The clock.
+
+    fn wait(&self, delay: u64) -> u64 {
+        let wait = self.rtt.probe_after(delay);
+        let doubled = self.control.probes.min(16);
+        if wait > u64::MAX >> doubled {
+            return u64::MAX;
+        }
+        wait << doubled
+    }
+
+    /// When `expire` is next to be called.
+    pub fn due(&self, shake: &Handshake) -> u64 {
+        let mut due = self.idle_at;
+        if self.state == CLOSED {
+            return due;
+        }
+        let mut times = [0u64; 5];
+        if self.state == OPENING {
+            due = due.min(self.shake_by);
+            let mut level = 0;
+            while level < 2 {
+                times[level] = shake.sent[level].lost_at;
+                // A probe that may not be sent is not waited for.
+                if shake.allowance() >= DATAGRAM as u64 {
+                    let at = shake.sent[level].probe_at(self.wait(0));
+                    if at != 0 && (times[level] == 0 || at < times[level]) {
+                        times[level] = at;
+                    }
+                }
+                level += 1;
+            }
+        } else {
+            times[2] = self.sent.lost_at;
+            times[3] = self.sent.probe_at(self.wait(self.peer_delay));
+            times[4] = self.ack_at;
+        }
+        let mut i = 0;
+        while i < 5 {
+            if times[i] != 0 && times[i] < due {
+                due = times[i];
+            }
+            i += 1;
+        }
+        due
+    }
+
+    /// The clock has come to `now`. What is lost is found, and what has
+    /// waited too long is probed for. `next` then tells of it, and
+    /// `begin` sends what is due.
+    pub fn expire(&mut self, shake: &mut Handshake, now: u64) {
+        if self.over() {
+            return;
+        }
+        if now >= self.idle_at || (self.state == OPENING && now >= self.shake_by) {
+            // Idled out, or too long about its handshake: it ends
+            // without a word (RFC 9000 section 10.1).
+            self.state = CLOSED;
+            self.by_peer = true;
+            self.error = frame::NO_ERROR;
+            return;
+        }
+        if self.state == OPENING {
+            // One wait for both kinds of packet, however many are asked
+            // for again when it is over.
+            let wait = self.wait(0);
+            let mut asked = false;
+            let mut level = 0;
+            while level < 2 {
+                let lost_at = shake.sent[level].lost_at;
+                if lost_at != 0 && lost_at <= now {
+                    shake.sent[level].detect(now, &self.rtt, &mut self.control);
+                }
+                let at = shake.sent[level].probe_at(wait);
+                if at != 0 && at <= now && shake.allowance() >= DATAGRAM as u64 {
+                    let _ = shake.sent[level].probe(2, &mut self.control);
+                    self.probes[level] = 1;
+                    asked = true;
+                }
+                level += 1;
+            }
+            if asked {
+                self.control.probes = self.control.probes.saturating_add(1);
+            }
+            return;
+        }
+        if self.sent.lost_at != 0 && self.sent.lost_at <= now {
+            self.sent.detect(now, &self.rtt, &mut self.control);
+        }
+        let at = self.sent.probe_at(self.wait(self.peer_delay));
+        if at != 0 && at <= now {
+            let _ = self.sent.probe(2, &mut self.control);
+            self.control.probes = self.control.probes.saturating_add(1);
+            self.probes[ONE] = 2;
+        }
+    }
+}

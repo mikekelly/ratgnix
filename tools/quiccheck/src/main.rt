@@ -1,0 +1,1223 @@
+//! A test harness for the `quic` crate. It reads inputs on standard
+//! input, each four bytes of length, low byte first, and then its bytes,
+//! and prints what the crate decides, one fact per line, for tests to
+//! compare.
+//!
+//!   quiccheck frames     each input is a payload: its frames, or the error
+//!   quiccheck params     each is a client's transport parameters
+//!   quiccheck numbers    in threes: expected, sent and its size, as text
+//!   quiccheck open       in threes: a secret, or nothing for the first
+//!                        keys; the length of this side's connection IDs and
+//!                        the number expected, as text; and a datagram
+//!   quiccheck seal       in sixes: a secret, or nothing; kind, number and
+//!                        size, as text; two connection IDs; and a payload
+//!   quiccheck retry      in twos: the client's first connection ID, and a
+//!                        Retry packet without its tag
+//!   quiccheck acks       each is packet numbers as text: the ACK frame
+//!                        after each has come
+//!   quiccheck written    the packets that answer no connection, and the
+//!                        frames this server writes, as bytes
+//!   quiccheck sizes      how many bytes a connection and a handshake hold
+//!
+//!   quiccheck serve CERTIFICATE KEY MODE [BYTES WINDOW STREAM-WINDOW STREAMS IDLE PACKETS HANDSHAKE]
+//!
+//! serves one connection with no socket and no clock of its own. Each
+//! command on standard input is a letter, four bytes of length and that
+//! many bytes: `D` is a datagram that came, and `T` the time, in
+//! milliseconds as eight bytes, low byte first. Each answer on standard
+//! output has the same form: `d` is a datagram to send, `e` a line that
+//! says what happened, `t` the time at which the connection next wants to
+//! be told the time, and `.` ends the answers to one command.
+//!
+//! `C` is the address the datagrams after it come from, which is empty
+//! until one is given. With the mode `retry` a client is first sent
+//! away for a token that shows it is at its address, and from then on
+//! the mode is `echo`.
+//!
+//! In the mode `echo` each stream a client opens is answered by its
+//! first line: `send N` with N bytes of a pattern, `count` with how many
+//! bytes followed and their sum, and anything else with itself. In the
+//! mode `h3` there is a control stream, and every request is answered
+//! with a 200 and BYTES bytes of the pattern, which is enough of HTTP/3
+//! for a real client to make a request.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use quic::conn::{self, Config, Conn, Event};
+use quic::frame::{self, Frame};
+use quic::keys::{self, First, Keys, Retry};
+use quic::packet;
+use quic::params::{self, Own};
+use quic::ranges::Received;
+use quic::recovery;
+use quic::shake::Handshake;
+use quic::stream::{self, Recv, Send};
+use quic::token;
+use quic::wire::Writer;
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+use tls::flight::Identity;
+use tls::identity;
+use tls::p256::Table;
+
+fn hex(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8] = b"0123456789abcdef";
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize]);
+        out.push(HEX[(byte & 15) as usize]);
+    }
+}
+
+fn text(out: &mut Vec<u8>, words: &str) {
+    out.extend_from_slice(words.as_bytes());
+}
+
+fn number(out: &mut Vec<u8>, value: u64) {
+    out.push(b' ');
+    text(out, &value.to_string());
+}
+
+fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.push(b' ');
+    if bytes.is_empty() {
+        out.push(b'-');
+    }
+    hex(out, bytes);
+}
+
+fn inputs(input: &[u8]) -> Vec<&[u8]> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at + 4 <= input.len() {
+        let length = input[at] as usize | (input[at + 1] as usize) << 8 | (input[at + 2] as usize) << 16 | (input[at + 3] as usize) << 24;
+        at += 4;
+        if length > input.len() - at {
+            break;
+        }
+        found.push(&input[at..at + length]);
+        at += length;
+    }
+    found
+}
+
+/// The numbers in a line of text.
+fn numbers(line: &[u8]) -> Vec<u64> {
+    let mut found = Vec::new();
+    let mut value = 0u64;
+    let mut any = false;
+    for &byte in line {
+        if byte >= b'0' && byte <= b'9' {
+            value = value.wrapping_mul(10).wrapping_add((byte - b'0') as u64);
+            any = true;
+        } else if any {
+            found.push(value);
+            value = 0;
+            any = false;
+        }
+    }
+    if any {
+        found.push(value);
+    }
+    found
+}
+
+fn secret32(bytes: &[u8]) -> Option<[u8; 32]> {
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut secret = [0u8; 32];
+    secret.copy_from_slice(bytes);
+    Some(secret)
+}
+
+/// One frame as a line.
+fn show(out: &mut Vec<u8>, payload: &[u8], found: &Frame) {
+    let data = &payload[found.start..found.end];
+    match found.kind {
+        frame::PADDING => {
+            text(out, "padding");
+            number(out, (found.end - found.start) as u64);
+        }
+        frame::PING => text(out, "ping"),
+        frame::ACK => {
+            text(out, "ack");
+            number(out, found.offset);
+            number(out, found.value);
+            number(out, found.first);
+            let mut at = found.start;
+            let mut i = 0;
+            while i < found.count {
+                match frame::range(payload, &mut at) {
+                    Some((gap, length)) => {
+                        number(out, gap);
+                        number(out, length);
+                    }
+                    None => text(out, " ?"),
+                }
+                i += 1;
+            }
+            if found.flag {
+                text(out, " ecn");
+            }
+        }
+        frame::RESET_STREAM => {
+            text(out, "reset_stream");
+            number(out, found.id);
+            number(out, found.value);
+            number(out, found.offset);
+        }
+        frame::STOP_SENDING => {
+            text(out, "stop_sending");
+            number(out, found.id);
+            number(out, found.value);
+        }
+        frame::CRYPTO => {
+            text(out, "crypto");
+            number(out, found.offset);
+            field(out, data);
+        }
+        frame::NEW_TOKEN => {
+            text(out, "new_token");
+            field(out, data);
+        }
+        frame::STREAM => {
+            text(out, "stream");
+            number(out, found.id);
+            number(out, found.offset);
+            field(out, data);
+            number(out, found.flag as u64);
+        }
+        frame::MAX_DATA => {
+            text(out, "max_data");
+            number(out, found.value);
+        }
+        frame::DATA_BLOCKED => {
+            text(out, "data_blocked");
+            number(out, found.value);
+        }
+        frame::MAX_STREAM_DATA | frame::STREAM_DATA_BLOCKED => {
+            text(out, if found.kind == frame::MAX_STREAM_DATA { "max_stream_data" } else { "stream_data_blocked" });
+            number(out, found.id);
+            number(out, found.value);
+        }
+        frame::MAX_STREAMS | frame::STREAMS_BLOCKED => {
+            text(out, if found.kind == frame::MAX_STREAMS { "max_streams" } else { "streams_blocked" });
+            number(out, found.value);
+            number(out, found.flag as u64);
+        }
+        frame::NEW_CONNECTION_ID => {
+            text(out, "new_connection_id");
+            number(out, found.id);
+            number(out, found.value);
+            if data.len() >= 16 {
+                field(out, &data[..data.len() - 16]);
+                field(out, &data[data.len() - 16..]);
+            }
+        }
+        frame::RETIRE_CONNECTION_ID => {
+            text(out, "retire_connection_id");
+            number(out, found.id);
+        }
+        frame::PATH_CHALLENGE | frame::PATH_RESPONSE => {
+            text(out, if found.kind == frame::PATH_CHALLENGE { "path_challenge" } else { "path_response" });
+            field(out, data);
+        }
+        frame::CLOSE => {
+            text(out, "connection_close");
+            number(out, found.value);
+            number(out, found.id);
+            field(out, data);
+            number(out, found.flag as u64);
+        }
+        frame::HANDSHAKE_DONE => text(out, "handshake_done"),
+        _ => text(out, "?"),
+    }
+    out.push(b'\n');
+}
+
+fn frames(out: &mut Vec<u8>, payload: &[u8]) {
+    let mut at = 0;
+    while at < payload.len() {
+        match frame::next(payload, &mut at) {
+            Ok(found) => show(out, payload, &found),
+            Err(error) => {
+                text(out, "error");
+                number(out, error);
+                out.push(b'\n');
+                break;
+            }
+        }
+    }
+    text(out, "end\n");
+}
+
+fn shown_params(out: &mut Vec<u8>, data: &[u8]) {
+    match params::read(data) {
+        None => text(out, "refused\n"),
+        Some(found) => {
+            text(out, "params");
+            for value in [
+                found.idle,
+                found.payload,
+                found.max_data,
+                found.stream_bidi_local,
+                found.stream_bidi_remote,
+                found.stream_uni,
+                found.streams_bidi,
+                found.streams_uni,
+                found.ack_exponent,
+                found.max_ack_delay,
+                found.no_migration as u64,
+                found.ids,
+            ] {
+                number(out, value);
+            }
+            if found.has_source {
+                field(out, &found.source[..found.source_len]);
+            } else {
+                text(out, " none");
+            }
+            out.push(b'\n');
+        }
+    }
+}
+
+/// Opens every packet of a datagram with one set of keys, and shows each.
+fn open(out: &mut Vec<u8>, secret: &[u8], line: &[u8], datagram: &[u8]) {
+    let given = numbers(line);
+    if given.len() != 2 {
+        text(out, "usage\n");
+        return;
+    }
+    let local = given[0] as usize;
+    let mut data = datagram.to_vec();
+    let mut at = 0;
+    while at < data.len() {
+        let header = match packet::parse(&data, at, local) {
+            Some(header) => header,
+            None => {
+                text(out, "no packet\n");
+                break;
+            }
+        };
+        text(out, "packet");
+        number(out, header.kind as u64);
+        number(out, header.version as u64);
+        field(out, &data[header.destination..header.destination_end]);
+        field(out, &data[header.source..header.source_end]);
+        field(out, &data[header.token..header.token_end]);
+        at = header.end;
+        if header.kind == packet::OTHER || header.kind == packet::RETRY {
+            field(out, &data[header.number..header.end]);
+            out.push(b'\n');
+            continue;
+        }
+        let first: Option<First> = if secret.is_empty() {
+            Some(keys::first(&data[header.destination..header.destination_end]).0)
+        } else {
+            None
+        };
+        let later = match secret32(secret) {
+            Some(secret) => Keys::new(&secret),
+            None => Keys::off(),
+        };
+        let sample = match packet::sample(&data, &header) {
+            Some(sample) => sample,
+            None => {
+                text(out, " short\n");
+                continue;
+            }
+        };
+        let mask = match &first {
+            Some(first) => first.mask(&sample),
+            None => later.mask(&sample),
+        };
+        let (size, truncated) = match packet::reveal(&mut data, &header, &mask) {
+            Some(found) => found,
+            None => {
+                text(out, " short\n");
+                continue;
+            }
+        };
+        let whole = packet::number(given[1], truncated, size);
+        number(out, whole);
+        number(out, size as u64);
+        number(out, data[header.start] as u64);
+        let body = header.number + size;
+        let (head, rest) = data[header.start..header.end].split_at_mut(body - header.start);
+        let sealed = rest.len() - keys::TAG;
+        let (payload, tag) = rest.split_at_mut(sealed);
+        let opened = match &first {
+            Some(first) => first.open(whole, head, payload, tag),
+            None => later.open(whole, head, payload, tag),
+        };
+        if !opened {
+            text(out, " refused\n");
+            continue;
+        }
+        out.push(b'\n');
+        frames(out, payload);
+    }
+    text(out, "done\n");
+}
+
+/// Writes one packet around a payload.
+fn seal(out: &mut Vec<u8>, group: &[&[u8]]) {
+    let given = numbers(group[1]);
+    if given.len() != 3 {
+        text(out, "usage\n");
+        return;
+    }
+    let (kind, whole, size) = (given[0] as u8, given[1], given[2] as usize);
+    let (destination, source, payload) = (group[2], group[3], group[4]);
+    let mut buffer = vec![0u8; 2048];
+    let (draft, end, full) = {
+        let mut writer = Writer::new(&mut buffer, 0);
+        let draft = if kind == packet::SHORT {
+            packet::short(&mut writer, destination, group[5] == b"1", whole, size)
+        } else {
+            packet::long(&mut writer, kind, destination, source, whole, size)
+        };
+        writer.put(payload);
+        (draft, writer.length, writer.full)
+    };
+    if full || !packet::finish(&mut buffer, &draft, end) {
+        text(out, "refused\n");
+        return;
+    }
+    let first: Option<First> = if group[0].is_empty() { Some(keys::first(group[5]).1) } else { None };
+    let later = match secret32(group[0]) {
+        Some(secret) => Keys::new(&secret),
+        None => Keys::off(),
+    };
+    let tag = {
+        let (head, body) = buffer[draft.start..end].split_at_mut(draft.payload - draft.start);
+        match &first {
+            Some(first) => first.seal(whole, head, body),
+            None => later.seal(whole, head, body),
+        }
+    };
+    buffer[end..end + keys::TAG].copy_from_slice(&tag);
+    let sample = match packet::written_sample(&buffer, &draft, end) {
+        Some(sample) => sample,
+        None => {
+            text(out, "refused\n");
+            return;
+        }
+    };
+    let mask = match &first {
+        Some(first) => first.mask(&sample),
+        None => later.mask(&sample),
+    };
+    packet::protect(&mut buffer, &draft, &mask);
+    hex(out, &buffer[..end + keys::TAG]);
+    out.push(b'\n');
+}
+
+fn acks(out: &mut Vec<u8>, line: &[u8]) {
+    let mut received = Received::new();
+    let mut buffer = [0u8; 256];
+    for value in numbers(line) {
+        if received.seen(value) {
+            text(out, "seen\n");
+            continue;
+        }
+        received.add(value, value);
+        let mut writer = Writer::new(&mut buffer, 0);
+        if received.ack(&mut writer, 0) {
+            let end = writer.length;
+            text(out, if received.gapped() { "gapped " } else { "whole " });
+            hex(out, &buffer[..end]);
+            number(out, received.expected());
+            number(out, received.largest_at);
+            out.push(b'\n');
+        } else {
+            text(out, "nothing\n");
+        }
+    }
+    text(out, "end\n");
+}
+
+/// What this server writes, for a test to read with its own reader.
+fn written(out: &mut Vec<u8>) {
+    let mut buffer = [0u8; 512];
+    let mut writer = Writer::new(&mut buffer, 0);
+    frame::ping(&mut writer);
+    frame::handshake_done(&mut writer);
+    frame::crypto(&mut writer, 70000, b"hello");
+    frame::stream(&mut writer, 4, 0, 3, false);
+    writer.put(b"abc");
+    frame::stream(&mut writer, 1073741824, 16384, 2, true);
+    writer.put(b"de");
+    frame::max_data(&mut writer, 1 << 40);
+    frame::max_stream_data(&mut writer, 8, 65536);
+    frame::max_streams(&mut writer, false, 100);
+    frame::max_streams(&mut writer, true, 3);
+    frame::reset_stream(&mut writer, 12, 0x10c, 77);
+    frame::stop_sending(&mut writer, 16, 0x10d);
+    frame::path_response(&mut writer, b"12345678");
+    frame::retire_connection_id(&mut writer, 9);
+    frame::close(&mut writer, 0x0a, 0x06, false);
+    frame::close(&mut writer, 0x101, 0, true);
+    let end = writer.length;
+    text(out, if writer.full { "full " } else { "frames " });
+    hex(out, &buffer[..end]);
+    out.push(b'\n');
+    text(out, "heads");
+    number(out, frame::crypto_head(70000, 5) as u64);
+    number(out, frame::stream_head(4, 0) as u64);
+    number(out, frame::stream_head(1073741824, 16384) as u64);
+    out.push(b'\n');
+
+    let mut writer = Writer::new(&mut buffer, 0);
+    let own = Own {
+        original: b"\x83\x94\xc8\xf0\x3e\x51\x57\x08",
+        source: b"server-1",
+        retried: true,
+        retry: b"again",
+        idle: 30000,
+        payload: 1472,
+        max_data: 1048576,
+        stream_bidi: 65536,
+        stream_uni: 1024,
+        streams_bidi: 100,
+        streams_uni: 3,
+    };
+    params::write(&mut writer, &own);
+    let end = writer.length;
+    text(out, if writer.full { "full " } else { "params " });
+    hex(out, &buffer[..end]);
+    out.push(b'\n');
+
+    let mut writer = Writer::new(&mut buffer, 0);
+    packet::negotiate(&mut writer, b"to-the-server", b"client", 0x55);
+    let end = writer.length;
+    text(out, if writer.full { "full " } else { "negotiate " });
+    hex(out, &buffer[..end]);
+    out.push(b'\n');
+
+    let mut writer = Writer::new(&mut buffer, 0);
+    packet::retry(&mut writer, b"client", b"server-2", b"a token", 0x0a);
+    let end = writer.length;
+    let full = writer.full;
+    text(out, if full { "full " } else { "retry " });
+    hex(out, &buffer[..end]);
+    match Retry::new().tag(b"\x83\x94\xc8\xf0\x3e\x51\x57\x08", &buffer[..end]) {
+        Some(tag) => hex(out, &tag),
+        None => text(out, " unsigned"),
+    }
+    out.push(b'\n');
+}
+
+/// A stream of the connection `serve` serves.
+struct Served {
+    id: u64,
+    recv: Recv,
+    send: Send,
+    /// What came, until it is known what to answer.
+    input: Vec<u8>,
+    /// How many bytes came after the first line, and their sum.
+    count: u64,
+    sum: u32,
+    /// The answer's bytes from `kept` on, and how it is made: 0 is not
+    /// known yet, 1 is given whole, 2 is a pattern of `asked` bytes of
+    /// which `made` are made, and 3 is counting.
+    output: Vec<u8>,
+    kept: u64,
+    mode: u8,
+    asked: u64,
+    made: u64,
+    /// The answer is all in `output`, or was.
+    answered: bool,
+    window_owed: bool,
+    reset_owed: bool,
+    reset_error: u64,
+    reset_sent: bool,
+    reset_acked: bool,
+    /// The connection has been told that the stream is over.
+    over: bool,
+}
+
+/// How much of a pattern is made ahead of what is acknowledged.
+const AHEAD: usize = 65536;
+
+struct Server {
+    conn: Conn,
+    shake: Handshake,
+    identity: Identity,
+    table: Table,
+    config: Config,
+    packets: usize,
+    h3: bool,
+    /// A client has to bring a token, which is good for `age`
+    /// milliseconds and signed with `secret`.
+    retry: bool,
+    age: u64,
+    secret: [u8; 32],
+    address: Vec<u8>,
+    bytes: u64,
+    now: u64,
+    active: bool,
+    dead: bool,
+    original: Vec<u8>,
+    streams: Vec<Served>,
+    turn: usize,
+    reply: Vec<u8>,
+}
+
+fn pattern(at: u64) -> u8 {
+    (at % 251) as u8
+}
+
+impl Server {
+    fn answer(&mut self, kind: u8, bytes: &[u8]) {
+        self.reply.push(kind);
+        self.reply.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        self.reply.extend_from_slice(bytes);
+    }
+
+    fn say(&mut self, words: &str) {
+        self.answer(b'e', words.as_bytes());
+    }
+
+    fn find(&mut self, id: u64) -> usize {
+        let mut i = 0;
+        while i < self.streams.len() {
+            if self.streams[i].id == id {
+                return i;
+            }
+            i += 1;
+        }
+        let window = if conn::one_way(id) { self.config.one_way_window } else { self.config.stream_window };
+        let limit = if !conn::by_client(id) {
+            self.conn.peer_one_way
+        } else if conn::one_way(id) {
+            0
+        } else {
+            self.conn.peer_stream
+        };
+        self.streams.push(Served {
+            id,
+            recv: Recv::new(if conn::by_client(id) { window } else { 0 }),
+            send: Send::new(limit),
+            input: Vec::new(),
+            count: 0,
+            sum: 0,
+            output: Vec::new(),
+            kept: 0,
+            mode: 0,
+            asked: 0,
+            made: 0,
+            answered: false,
+            window_owed: false,
+            reset_owed: false,
+            reset_error: 0,
+            reset_sent: false,
+            reset_acked: false,
+            over: false,
+        });
+        self.streams.len() - 1
+    }
+
+    /// Bytes of a stream that came in order, and whether they end it.
+    fn feed(&mut self, at: usize, data: &[u8], ends: bool) {
+        let h3 = self.h3;
+        let bytes = self.bytes;
+        let served = &mut self.streams[at];
+        if conn::one_way(served.id) {
+            return;
+        }
+        if h3 {
+            if ends && served.mode == 0 {
+                // A 200 with a length, then the body in one DATA frame.
+                let digits = bytes.to_string();
+                let mut fields = vec![0u8, 0, 0xd9, 0x54, digits.len() as u8];
+                fields.extend_from_slice(digits.as_bytes());
+                served.output.push(0x01);
+                served.output.push(fields.len() as u8);
+                served.output.extend_from_slice(&fields);
+                let mut head = [0u8; 9];
+                let mut writer = Writer::new(&mut head, 0);
+                writer.byte(0x00);
+                writer.int(bytes);
+                let size = writer.length;
+                served.output.extend_from_slice(&head[..size]);
+                served.mode = 2;
+                served.asked = bytes;
+            }
+            return;
+        }
+        let mut rest = data;
+        if served.mode == 0 {
+            served.input.extend_from_slice(data);
+            rest = &[];
+            let mut line = served.input.len();
+            let mut i = 0;
+            while i < served.input.len() {
+                if served.input[i] == b'\n' {
+                    line = i;
+                    break;
+                }
+                i += 1;
+            }
+            if line < served.input.len() && served.input.starts_with(b"send ") {
+                served.mode = 2;
+                served.asked = numbers(&served.input[..line]).first().copied().unwrap_or(0);
+            } else if line < served.input.len() && served.input.starts_with(b"count") {
+                served.mode = 3;
+                let after: Vec<u8> = served.input[line + 1..].to_vec();
+                for &byte in &after {
+                    served.count += 1;
+                    served.sum = served.sum.wrapping_add(byte as u32);
+                }
+                served.input.clear();
+            } else if ends {
+                served.mode = 1;
+                served.output = std::mem::take(&mut served.input);
+                served.answered = true;
+            }
+        }
+        if served.mode == 3 {
+            for &byte in rest {
+                served.count += 1;
+                served.sum = served.sum.wrapping_add(byte as u32);
+            }
+            if ends {
+                served.output = format!("{} {}\n", served.count, served.sum).into_bytes();
+                served.answered = true;
+            }
+        }
+    }
+
+    /// Makes more of a pattern, as far ahead as it is kept.
+    fn top_up(&mut self, at: usize) {
+        let served = &mut self.streams[at];
+        if served.mode != 2 || served.answered {
+            return;
+        }
+        while served.made < served.asked && served.output.len() < AHEAD {
+            served.output.push(pattern(served.made));
+            served.made += 1;
+        }
+        if served.made == served.asked {
+            served.answered = true;
+        }
+    }
+
+    fn stream_frame(&mut self, event: &Event, datagram: &[u8]) {
+        let found = &event.frame;
+        let mut known = false;
+        for served in &self.streams {
+            known = known || served.id == found.id;
+        }
+        if event.fresh {
+            if found.kind != frame::STREAM && found.kind != frame::RESET_STREAM {
+                // About a stream whose first bytes are still to come.
+                self.conn.refuse();
+                return;
+            }
+            self.conn.open(found.id);
+        } else if !known && !(conn::one_way(found.id) && conn::by_client(found.id)) {
+            // A stream that is over and forgotten.
+            return;
+        }
+        let at = self.find(found.id);
+        match found.kind {
+            frame::STREAM => {
+                let length = found.end - found.start;
+                let take = match self.streams[at].recv.check(found.offset, length, found.flag, &mut self.conn.flow) {
+                    Ok(take) => take,
+                    Err(error) => {
+                        self.conn.fail(error, false);
+                        return;
+                    }
+                };
+                if take.old {
+                    return;
+                }
+                if !take.ready {
+                    // Not what follows: it will have to come again.
+                    self.conn.refuse();
+                    return;
+                }
+                let data = &datagram[found.start + take.skip..found.end];
+                self.streams[at].recv.took(data.len());
+                self.conn.consumed(data.len() as u64);
+                let ends = self.streams[at].recv.done();
+                self.feed(at, data, ends);
+                let window = if conn::one_way(found.id) { self.config.one_way_window } else { self.config.stream_window };
+                let served = &mut self.streams[at];
+                if !served.recv.ended && served.recv.limit - served.recv.next < window / 2 {
+                    served.recv.limit = served.recv.next + window;
+                    served.window_owed = true;
+                }
+            }
+            frame::RESET_STREAM => {
+                if let Err(error) = self.streams[at].recv.abandon(found.offset, &mut self.conn.flow) {
+                    self.conn.fail(error, false);
+                    return;
+                }
+                self.conn.consumed(0);
+                self.say(&format!("reset stream={} error={} size={}", found.id, found.value, found.offset));
+                let served = &mut self.streams[at];
+                if !conn::one_way(found.id) && !served.send.done() && !served.reset_sent {
+                    served.reset_owed = true;
+                    served.reset_error = found.value;
+                }
+            }
+            frame::STOP_SENDING => {
+                self.say(&format!("stop stream={} error={}", found.id, found.value));
+                let served = &mut self.streams[at];
+                if !served.send.done() && !served.reset_sent {
+                    served.reset_owed = true;
+                    served.reset_error = found.value;
+                }
+            }
+            _ => {
+                let served = &mut self.streams[at];
+                if found.value > served.send.limit {
+                    served.send.limit = found.value;
+                }
+            }
+        }
+    }
+
+    /// What became of something sent on a stream.
+    fn item(&mut self, found: &Event) {
+        let item = found.item;
+        let mut at = 0;
+        while at < self.streams.len() && self.streams[at].id != item.key {
+            at += 1;
+        }
+        if at == self.streams.len() {
+            return;
+        }
+        let served = &mut self.streams[at];
+        let acked = found.kind == conn::ACKED;
+        match item.kind {
+            recovery::STREAM => {
+                if acked {
+                    let base = served.send.acknowledged(item.offset, item.length as usize, item.ends);
+                    if base > served.kept {
+                        let gone = ((base - served.kept) as usize).min(served.output.len());
+                        served.output.drain(..gone);
+                        served.kept += gone as u64;
+                    }
+                } else if !served.reset_sent {
+                    served.send.lose(item.offset, item.length as usize, item.ends);
+                }
+            }
+            recovery::RESET => {
+                if acked {
+                    served.reset_acked = true;
+                } else {
+                    served.reset_owed = true;
+                    served.reset_sent = false;
+                }
+            }
+            recovery::WINDOW => {
+                if !acked && item.offset == served.recv.limit {
+                    served.window_owed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reads events until the datagram is done with.
+    fn events(&mut self, datagram: &mut [u8]) {
+        loop {
+            let found = self.conn.next(&mut self.shake, self.now, datagram);
+            match found.kind {
+                conn::NONE => break,
+                conn::HELLO => {
+                    let name = self.shake.name().to_vec();
+                    let mut line = b"hello name=".to_vec();
+                    line.extend_from_slice(&name);
+                    self.answer(b'e', &line);
+                    let mut random = [0u8; 64];
+                    let filled = match std::fs::File::open("/dev/urandom") {
+                        Ok(mut source) => source.read_exact(&mut random).is_ok(),
+                        Err(_) => false,
+                    };
+                    if !filled {
+                        self.conn.fail(frame::INTERNAL_ERROR, false);
+                        continue;
+                    }
+                    if self.conn.answer(&mut self.shake, &self.identity, &self.table, !name.is_empty(), &random) {
+                        self.say("answered");
+                    }
+                }
+                conn::OPENED => {
+                    self.shake.end();
+                    self.say("opened");
+                    if self.h3 && self.conn.peer_one_ways > 0 {
+                        // The control stream: its type, and empty SETTINGS.
+                        let at = self.find(3);
+                        self.streams[at].output = vec![0x00, 0x04, 0x00];
+                        self.streams[at].mode = 1;
+                        self.conn.one_ways = 1;
+                    }
+                }
+                conn::STREAM => self.stream_frame(&found, datagram),
+                conn::ACKED | conn::LOST => self.item(&found),
+                conn::CREDIT => {}
+                _ => {
+                    let line = format!("ended error={} by_peer={} application={}", self.conn.error, self.conn.by_peer as u8, self.conn.of_application as u8);
+                    self.say(&line);
+                }
+            }
+        }
+    }
+
+    /// Sends everything that may be sent now.
+    fn flush(&mut self) {
+        let mut out = vec![0u8; conn::DATAGRAM];
+        // A stream that is over both ways makes room for another.
+        for served in &mut self.streams {
+            if !served.over && conn::by_client(served.id) && !conn::one_way(served.id) && served.recv.done() && (served.send.done() || served.reset_acked) {
+                served.over = true;
+                self.conn.stream_over();
+            }
+        }
+        loop {
+            let mut wanted = false;
+            let mut i = 0;
+            while i < self.streams.len() {
+                self.top_up(i);
+                let served = &self.streams[i];
+                let end = served.kept + served.output.len() as u64;
+                if served.window_owed || served.reset_owed || (!served.reset_sent && served.send.next(end, served.answered, usize::MAX, self.conn.credit()).is_some()) {
+                    wanted = true;
+                }
+                i += 1;
+            }
+            let mut made = match self.conn.begin(&mut self.shake, self.now, &mut out, wanted) {
+                Some(made) => made,
+                None => break,
+            };
+            let count = self.streams.len();
+            let mut step = 0;
+            while step < count {
+                let at = (self.turn + step) % count;
+                step += 1;
+                let served = &mut self.streams[at];
+                let id = served.id;
+                if served.window_owed && self.conn.control(&mut made, &mut out, recovery::WINDOW, id, id, served.recv.limit, 0) {
+                    served.window_owed = false;
+                }
+                if served.reset_owed && self.conn.control(&mut made, &mut out, recovery::RESET, id, id, served.reset_error, served.send.sent) {
+                    served.reset_owed = false;
+                    served.reset_sent = true;
+                }
+                if served.reset_sent || served.reset_owed {
+                    continue;
+                }
+                loop {
+                    let end = served.kept + served.output.len() as u64;
+                    let (offset, _, _) = match served.send.next(end, served.answered, usize::MAX, self.conn.credit()) {
+                        Some(next) => next,
+                        None => break,
+                    };
+                    let room = self.conn.fits(&made, id, offset);
+                    let (offset, length, ends) = match served.send.next(end, served.answered, room, self.conn.credit()) {
+                        Some(next) => next,
+                        None => break,
+                    };
+                    let from = (offset - served.kept) as usize;
+                    if !self.conn.stream(&mut made, &mut out, id, id, offset, &served.output[from..from + length], ends) {
+                        break;
+                    }
+                    let fresh = served.send.wrote(offset, length, ends);
+                    self.conn.charge(fresh);
+                }
+            }
+            self.turn = self.turn.wrapping_add(1);
+            let length = self.conn.end(made, self.now, &mut out);
+            if length == 0 {
+                break;
+            }
+            self.answer(b'd', &out[..length]);
+        }
+        if self.conn.over() && !self.dead {
+            let length = self.conn.farewell(&mut self.shake, &mut out);
+            if length > 0 {
+                self.answer(b'd', &out[..length]);
+            }
+            self.conn.forget();
+            self.shake.end();
+            self.dead = true;
+            self.say("gone");
+        }
+    }
+
+    fn datagram(&mut self, data: &[u8]) {
+        let mut datagram = data.to_vec();
+        if self.dead {
+            self.say("dead");
+            return;
+        }
+        let header = match packet::parse(&datagram, 0, conn::ID) {
+            Some(header) => header,
+            None => {
+                self.say("no packet");
+                return;
+            }
+        };
+        let destination = datagram[header.destination..header.destination_end].to_vec();
+        let source = datagram[header.source..header.source_end].to_vec();
+        if header.kind == packet::OTHER {
+            // A version this server does not speak: it says which it does.
+            if header.version != 0 && datagram.len() >= packet::SMALLEST {
+                let mut out = [0u8; 600];
+                let mut writer = Writer::new(&mut out, 0);
+                packet::negotiate(&mut writer, &destination, &source, 0x2a);
+                let (length, full) = (writer.length, writer.full);
+                if !full {
+                    self.answer(b'd', &out[..length]);
+                }
+            }
+            return;
+        }
+        if !self.active {
+            if header.kind != packet::INITIAL || datagram.len() < packet::SMALLEST || destination.len() < 8 {
+                self.say("stray");
+                return;
+            }
+            let mut local = [0u8; conn::ID];
+            let filled = match std::fs::File::open("/dev/urandom") {
+                Ok(mut source) => source.read_exact(&mut local).is_ok(),
+                Err(_) => false,
+            };
+            if !filled {
+                return;
+            }
+            let sent = &datagram[header.token..header.token_end];
+            let mut original = destination.clone();
+            if self.retry && sent.is_empty() {
+                // Sent away for a token, with nothing kept.
+                let mut made = [0u8; token::MOST];
+                let length = token::write(&self.secret, &self.address, &destination, &local, self.now, &mut made);
+                let mut out = [0u8; 160];
+                let mut writer = Writer::new(&mut out, 0);
+                packet::retry(&mut writer, &source, &local, &made[..length], 0x0a);
+                let (end, full) = (writer.length, writer.full);
+                if length == 0 || full {
+                    return;
+                }
+                if let Some(tag) = Retry::new().tag(&destination, &out[..end]) {
+                    let mut whole = out[..end].to_vec();
+                    whole.extend_from_slice(&tag);
+                    self.answer(b'd', &whole);
+                    self.say("retry");
+                }
+                return;
+            }
+            if self.retry {
+                match (token::read(&self.secret, &self.address, &destination, self.now, self.age, sent), destination.len() == conn::ID) {
+                    (Some((first, length)), true) => {
+                        original = first[..length].to_vec();
+                        local.copy_from_slice(&destination);
+                    }
+                    _ => {
+                        // RFC 9000 section 8.1.2 has it closed at once:
+                        // here that is said and nothing is sent.
+                        self.say("bad token");
+                        return;
+                    }
+                }
+            }
+            self.shake.begin(&original, &destination, self.retry);
+            self.conn.accept(self.now, &self.config, &local, &source, self.packets);
+            self.original = destination.clone();
+            self.active = true;
+        } else if destination != self.conn.local && !(header.kind != packet::SHORT && destination == self.original) {
+            self.say("stray");
+            return;
+        }
+        self.conn.take(&mut self.shake, datagram.len());
+        self.events(&mut datagram);
+    }
+
+    fn clock(&mut self, now: u64) {
+        if now > self.now {
+            self.now = now;
+        }
+        if !self.active || self.dead {
+            return;
+        }
+        self.conn.expire(&mut self.shake, self.now);
+        self.conn.take(&mut self.shake, 0);
+        let mut nothing = [0u8; 0];
+        self.events(&mut nothing);
+    }
+}
+
+fn serve(args: &[String]) -> ExitCode {
+    if args.len() < 5 {
+        return ExitCode::from(2);
+    }
+    let (certificates, key) = match (std::fs::read(&args[2]), std::fs::read(&args[3])) {
+        (Ok(certificates), Ok(key)) => (certificates, key),
+        _ => return ExitCode::from(3),
+    };
+    let table = match Table::new() {
+        Some(table) => table,
+        None => return ExitCode::from(1),
+    };
+    let identity = match identity::load(&table, &certificates, &key) {
+        Ok(identity) => identity,
+        Err(_) => return ExitCode::from(3),
+    };
+    let mut given = [20u64, 1048576, 65536, 100, 30000, 256, 10000];
+    let mut i = 0;
+    while i < given.len() && 5 + i < args.len() {
+        given[i] = match args[5 + i].parse::<u64>() {
+            Ok(value) => value,
+            Err(_) => return ExitCode::from(2),
+        };
+        i += 1;
+    }
+    let packets = given[5] as usize;
+    let config = Config { idle: given[4], handshake: given[6], window: given[1], stream_window: given[2], one_way_window: 1024, streams: given[3] };
+    let (conn, shake) = match (Conn::reserved(packets), Handshake::reserved(identity.chain.len())) {
+        (Some(conn), Some(shake)) => (conn, shake),
+        _ => return ExitCode::from(1),
+    };
+    let mut server = Server {
+        conn,
+        shake,
+        identity,
+        table,
+        config,
+        packets,
+        h3: args[4] == "h3",
+        retry: args[4] == "retry",
+        age: 5000,
+        secret: [0u8; 32],
+        address: Vec::new(),
+        bytes: given[0],
+        now: 0,
+        active: false,
+        dead: false,
+        original: Vec::new(),
+        streams: Vec::new(),
+        turn: 0,
+        reply: Vec::new(),
+    };
+    let seeded = match std::fs::File::open("/dev/urandom") {
+        Ok(mut source) => source.read_exact(&mut server.secret).is_ok(),
+        Err(_) => false,
+    };
+    if !seeded {
+        return ExitCode::from(1);
+    }
+    let mut input = io::stdin();
+    loop {
+        let mut head = [0u8; 5];
+        if input.read_exact(&mut head).is_err() {
+            return ExitCode::SUCCESS;
+        }
+        let length = head[1] as usize | (head[2] as usize) << 8 | (head[3] as usize) << 16 | (head[4] as usize) << 24;
+        if length > 1 << 20 {
+            return ExitCode::from(2);
+        }
+        let mut body = vec![0u8; length];
+        if input.read_exact(&mut body).is_err() {
+            return ExitCode::SUCCESS;
+        }
+        match head[0] {
+            b'D' => server.datagram(&body),
+            b'C' => server.address = body,
+            b'T' if length == 8 => {
+                let mut bytes = [0u8; 8];
+                bytes.copy_from_slice(&body);
+                server.clock(u64::from_le_bytes(bytes));
+            }
+            _ => return ExitCode::from(2),
+        }
+        if server.active && !server.dead {
+            server.flush();
+        }
+        let due = if server.active && !server.dead { server.conn.due(&server.shake) } else { 0 };
+        server.answer(b't', &due.to_le_bytes());
+        server.answer(b'.', &[]);
+        let sent = io::stdout().write_all(&server.reply).is_ok() && io::stdout().flush().is_ok();
+        server.reply.clear();
+        if !sent {
+            return ExitCode::from(1);
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = if args.len() >= 2 { args[1].as_str() } else { "" };
+    if mode == "serve" {
+        return serve(&args);
+    }
+    if mode == "sizes" {
+        // What one connection and one handshake hold, in bytes, without
+        // the certificate chain.
+        let packet = std::mem::size_of::<recovery::Item>() * recovery::ITEMS + 16;
+        let line = format!(
+            "connection {} handshake {}\n",
+            std::mem::size_of::<Conn>() + 256 * packet,
+            std::mem::size_of::<Handshake>() + quic::shake::HELLO + 2 * quic::shake::PACKETS * packet + tls::flight::FLIGHT + 512
+        );
+        let _ = io::stdout().write_all(line.as_bytes());
+        return ExitCode::SUCCESS;
+    }
+    let arity = match mode {
+        "frames" | "params" | "acks" => 1,
+        "retry" => 2,
+        "numbers" | "open" => 3,
+        "seal" => 6,
+        "written" => 0,
+        _ => {
+            let _ = io::stderr().write_all(b"usage: quiccheck MODE < inputs (see tools/quiccheck/src/main.rt)\n");
+            return ExitCode::from(2);
+        }
+    };
+    let mut input = Vec::new();
+    if io::stdin().read_to_end(&mut input).is_err() {
+        return ExitCode::from(1);
+    }
+    let found = inputs(&input);
+    let mut out = Vec::new();
+    if arity == 0 {
+        written(&mut out);
+    }
+    let mut at = 0;
+    while arity > 0 && at + arity <= found.len() {
+        let group = &found[at..at + arity];
+        at += arity;
+        match mode {
+            "frames" => frames(&mut out, group[0]),
+            "params" => shown_params(&mut out, group[0]),
+            "acks" => acks(&mut out, group[0]),
+            "retry" => {
+                match Retry::new().tag(group[0], group[1]) {
+                    Some(tag) => hex(&mut out, &tag),
+                    None => text(&mut out, "refused"),
+                }
+                out.push(b'\n');
+            }
+            "numbers" => {
+                let (expected, sent, size) = (numbers(group[0]), numbers(group[1]), numbers(group[2]));
+                if expected.len() == 1 && sent.len() == 1 && size.len() == 1 {
+                    text(&mut out, "number");
+                    number(&mut out, packet::number(expected[0], sent[0], size[0] as usize));
+                    number(&mut out, packet::number_size(sent[0], if expected[0] == 0 { None } else { Some(expected[0] - 1) }) as u64);
+                    out.push(b'\n');
+                }
+            }
+            "open" => open(&mut out, group[0], group[1], group[2]),
+            _ => seal(&mut out, group),
+        }
+    }
+    if io::stdout().write_all(&out).is_err() {
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}

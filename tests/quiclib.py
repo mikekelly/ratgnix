@@ -4,9 +4,12 @@ can send what a real client would not. It speaks the one suite ratgnix
 has, TLS_CHACHA20_POLY1305_SHA256, and the AES-128-GCM that every Initial
 packet needs."""
 
+import collections
 import os
 import socket
 import struct
+import subprocess
+import threading
 import time
 
 import tlslib
@@ -374,8 +377,156 @@ class Handshake(tlslib.Client):
             connection.receive()
         end = 4 + int.from_bytes(held[1:4], "big")
         message, connection.crypto[self.level] = held[:end], held[end:]
+        connection.crypto_read[self.level] += end
         self.messages.append(message)
         return message[0], message[4:], message
+
+
+class Pipe:
+    """Stands where a client's socket would be, in front of a server that
+    has no socket and no clock: `quiccheck serve`, which is given each
+    datagram and the time and answers with its own datagrams.
+
+    Time is this object's to tell. It passes only when a client waits
+    for a datagram and none is there: then it is at once the time the
+    server asked to be woken at, and again until a datagram comes or
+    the server asks for nothing within `patience` milliseconds. So a
+    test runs the same way every time, and waits for nothing.
+
+    `lose` is asked about every datagram, with "in" or "out" for the way
+    it goes. One for which it says yes is lost, one for which it says
+    "twice" comes twice, and one for which it says "late" comes after
+    the next one that goes the same way."""
+
+    START = 1000
+    patience = 2000
+
+    def __init__(self, command, lose=None):
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.now, self.due = self.START, 0
+        self.queue = collections.deque()
+        self.events = []
+        self.lose = lose
+        self.sent = self.taken = 0
+        self.sizes = []
+        self.held = {"in": [], "out": []}
+        self.command(b"T", struct.pack("<Q", self.now))
+
+    def fate(self, way, data):
+        """The datagrams that come of one, in the order they come."""
+        found = self.lose(way, data) if self.lose else False
+        if found == "late":
+            self.held[way].append(data)
+            return []
+        held, self.held[way] = self.held[way], []
+        return ([] if found is True else [data, data] if found == "twice" else [data]) + held
+
+    def command(self, kind, body):
+        try:
+            self.process.stdin.write(kind + struct.pack("<I", len(body)) + body)
+            self.process.stdin.flush()
+        except BrokenPipeError:
+            raise AssertionError("the server ended: %s" % self.process.wait())
+        while True:
+            head = self.process.stdout.read(5)
+            if len(head) < 5:
+                raise AssertionError("the server ended: %s" % self.process.wait())
+            length = struct.unpack("<I", head[1:])[0]
+            body = self.process.stdout.read(length)
+            if head[:1] == b".":
+                return
+            if head[:1] == b"d":
+                self.taken += 1
+                self.sizes.append(len(body))
+                self.queue.extend(self.fate("out", body))
+            elif head[:1] == b"e":
+                self.events.append(body.decode("latin-1"))
+            elif head[:1] == b"t":
+                self.due = struct.unpack("<Q", body)[0]
+
+    def wait(self, milliseconds):
+        """Lets time pass."""
+        self.now += milliseconds
+        self.command(b"T", struct.pack("<Q", self.now))
+
+    def wake(self, patience=None):
+        """Lets time pass until the server's timer. False if it has none,
+        or none that near."""
+        if self.due == 0 or (patience is not None and self.due > self.now + patience):
+            return False
+        self.now = max(self.now + 1, self.due)
+        self.command(b"T", struct.pack("<Q", self.now))
+        return True
+
+    # What a socket does.
+
+    def connect(self, address):
+        pass
+
+    def settimeout(self, timeout):
+        pass
+
+    def send(self, data):
+        self.sent += 1
+        for found in self.fate("in", data):
+            self.command(b"D", found)
+
+    def address(self, address):
+        """Says where the datagrams from now on come from."""
+        self.command(b"C", address)
+
+    def recv(self, size):
+        while not self.queue and self.wake(self.patience):
+            pass
+        if not self.queue:
+            raise socket.timeout()
+        return self.queue.popleft()
+
+    def close(self):
+        if self.process.stdin.closed:
+            return
+        self.process.stdin.close()
+        self.process.stdout.close()
+        self.process.wait()
+
+
+class Relay(threading.Thread):
+    """A UDP socket and the real clock in front of `quiccheck serve`, for
+    clients that are programs of their own. It serves one connection."""
+
+    def __init__(self, command):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.pipe = Pipe(command)
+        self.stopped = False
+        self.failure = None
+
+    def run(self):
+        pipe, peer, start = self.pipe, None, time.monotonic()
+        try:
+            while not self.stopped:
+                now = Pipe.START + int((time.monotonic() - start) * 1000)
+                self.sock.settimeout(0.05 if pipe.due == 0 else min(max((pipe.due - now) / 1000, 0.001), 0.05))
+                try:
+                    data, peer = self.sock.recvfrom(65536)
+                except socket.timeout:
+                    data = None
+                pipe.now = max(pipe.now, Pipe.START + int((time.monotonic() - start) * 1000))
+                pipe.command(b"T", struct.pack("<Q", pipe.now))
+                if data is not None:
+                    pipe.command(b"D", data)
+                while pipe.queue:
+                    self.sock.sendto(pipe.queue.popleft(), peer)
+        except (AssertionError, OSError) as failure:
+            self.failure = failure
+
+    def close(self):
+        self.stopped = True
+        self.join(2)
+        self.sock.close()
+        self.pipe.close()
 
 
 class Connection:
@@ -388,8 +539,12 @@ class Connection:
     with `handshake`."""
 
     def __init__(self, port, host="127.0.0.1", timeout=5, destination=None, source=None, version=VERSION):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.connect((host, port))
+        # `port` is a port of `host`, or something to use for a socket.
+        if isinstance(port, int):
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.sock.connect((host, port))
+        else:
+            self.sock = port
         self.sock.settimeout(timeout)
         self.version = version
         self.original = self.destination = os.urandom(8) if destination is None else destination
@@ -407,11 +562,15 @@ class Connection:
         self.crypto = {INITIAL: b"", HANDSHAKE: b"", ONE: b""}
         self.crypto_parts = {INITIAL: {}, HANDSHAKE: {}, ONE: {}}
         self.crypto_sent = {INITIAL: 0, HANDSHAKE: 0, ONE: 0}
+        # How many bytes of each CRYPTO stream the handshake has read and
+        # taken out of `crypto`.
+        self.crypto_read = {INITIAL: 0, HANDSHAKE: 0, ONE: 0}
         # Streams: the bytes in order so far, the parts that wait for
         # earlier ones, and the final size once it is known.
         self.streams, self.stream_parts, self.finished = {}, {}, {}
         self.resets, self.stops = {}, {}
         self.packets, self.frames = [], []
+        self.waiting, self.dropped = [], set()
         self.acked = [set(), set(), set()]
         self.closed = None
         self.done = False
@@ -434,6 +593,8 @@ class Connection:
         if number is None:
             number = self.next[space]
             self.next[space] += 1
+        # A packet is long enough to take a sample of.
+        frames += bytes(max(0, 4 - size - len(frames)))
         frames = frames + bytes(pad)
         keys = keys or self.write[level]
         destination = self.destination if destination is None else destination
@@ -513,6 +674,9 @@ class Connection:
             cursor, end = at + 1 + len(self.source), len(data)
         keys = self.read.get(level)
         if keys is None:
+            # A packet that came before its keys waits for them.
+            if len(self.waiting) < 16 and level not in self.dropped:
+                self.waiting.append(bytes(data[at:end]))
             return None, end
         packet = bytearray(data[at:end])
         offset = cursor - at
@@ -568,6 +732,19 @@ class Connection:
             raise self.closed
         return found
 
+    def retake(self):
+        """Reads the packets that waited for keys this side now has."""
+        waiting, self.waiting = self.waiting, []
+        for data in waiting:
+            packet, _ = self.unprotect(data, 0)
+            if packet is not None:
+                packet.datagram = len(data)
+                self.packets.append(packet)
+                if packet.frames is not None:
+                    self.took(packet)
+        if self.auto_ack and self.closed is None:
+            self.acknowledge()
+
     def took(self, packet):
         space = SPACE[packet.level]
         self.largest[space] = max(self.largest[space], packet.number)
@@ -580,7 +757,10 @@ class Connection:
             if frame[0] not in ("ack", "padding", "connection_close"):
                 self.unacknowledged[space] = True
             if frame[0] == "crypto":
-                self.crypto[packet.level] = self.joined(self.crypto_parts[packet.level], self.crypto[packet.level], frame[1], frame[2])
+                start = frame[1] - self.crypto_read[packet.level]
+                if start + len(frame[2]) > 0:
+                    self.crypto[packet.level] = self.joined(self.crypto_parts[packet.level], self.crypto[packet.level],
+                                                            max(start, 0), frame[2][max(-start, 0):])
             elif frame[0] == "stream":
                 _, number, offset, data, fin = frame
                 if fin:
@@ -630,14 +810,15 @@ class Connection:
 
     # The handshake.
 
-    def hello(self, alpn=(b"h3",), own=None, found=None, **more):
-        """The ClientHello, with this side's transport parameters."""
+    def hello(self, alpn=(b"h3",), own=None, found=None, extra=(), **more):
+        """The ClientHello, with this side's transport parameters, and
+        then the extensions of `extra`."""
         if own is None:
             own = [(INITIAL_SOURCE, self.source), (MAX_DATA, 1 << 24), (MAX_STREAM_DATA_LOCAL, 1 << 20),
                    (MAX_STREAM_DATA_REMOTE, 1 << 20), (MAX_STREAM_DATA_UNI, 1 << 20), (MAX_STREAMS_BIDI, 16),
                    (MAX_STREAMS_UNI, 16), (IDLE_TIMEOUT, 30000), (CONNECTION_ID_LIMIT, 2)]
         if found is None:
-            found = tlslib.extensions(shares=((0x1d, self.tls.share),), alpn=alpn, last=[(0x39, parameters(own))])
+            found = tlslib.extensions(shares=((0x1d, self.tls.share),), alpn=alpn, last=[(0x39, parameters(own))] + list(extra))
         message = tlslib.client_hello(found, **more)
         self.tls.transcript += message
         return message
@@ -647,8 +828,9 @@ class Connection:
         self.send_crypto(INITIAL, self.hello(**options))
         return self.finish(public)
 
-    def finish(self, public=None):
-        """The handshake from the server's answer on."""
+    def finish(self, public=None, before=None):
+        """The handshake from the server's answer on. `before` is called
+        when the server's flight is read and nothing has been said to it."""
         tls = self.tls
         if not tls.read_server_hello():
             # HelloRetryRequest: the same hello again, in the same space.
@@ -656,12 +838,16 @@ class Connection:
         self.read[HANDSHAKE] = Protection(tls.server_secret)
         self.write[HANDSHAKE] = Protection(tls.client_secret)
         tls.level = HANDSHAKE
+        self.retake()
         tls.read_flight(public)
         self.read[ONE] = Protection(tls.server_application)
         self.write[ONE] = Protection(tls.client_application)
         self.next_read = self.read[ONE].next()
+        self.retake()
         self.peer = read_parameters(tls.encrypted_extensions.get(0x39, b""))
         self.protocol = tls.encrypted_extensions.get(16, b"")[3:]
+        if before:
+            before()
         self.send_crypto(HANDSHAKE, b"\x14" + tlslib.u24(tls.finished(tls.client_secret)))
         tls.level = ONE
         self.until(lambda: self.done)

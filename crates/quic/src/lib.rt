@@ -1,0 +1,16 @@
+//! QUIC version 1 (RFC 9000, 9001 and 9002) with no IO. Everything here
+//! takes bytes and the time and returns a decision or bytes to send.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod conn;
+pub mod frame;
+pub mod keys;
+pub mod packet;
+pub mod params;
+pub mod ranges;
+pub mod recovery;
+pub mod shake;
+pub mod stream;
+pub mod token;
+pub mod wire;

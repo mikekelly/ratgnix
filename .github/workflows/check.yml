@@ -39,22 +39,23 @@ jobs:
           key: rattle-3237c1496-f33002fb-linux-v1
       - name: Verify and optimize ratgnix
         working-directory: ratgnix
-        run: bazel build --jobs=2 --keep_going --disk_cache="$RUNNER_TEMP/rattle-cache" //:ratgnix //tools/h1check //tools/h2check //tools/tlscheck 2>&1 | tee "$RUNNER_TEMP/proof.log"
+        run: bazel build --jobs=2 --keep_going --disk_cache="$RUNNER_TEMP/rattle-cache" //:ratgnix //tools/h1check //tools/h2check //tools/tlscheck //tools/quiccheck 2>&1 | tee "$RUNNER_TEMP/proof.log"
         shell: bash
       - name: Match each executable to its Rattle verdict
         working-directory: ratgnix
         shell: bash
         run: |
-          bazel aquery 'mnemonic("Rattle(Theorem|Typing|Verdict)", deps(set(//:ratgnix //tools/h1check //tools/h2check //tools/tlscheck)))' --output=jsonproto > "$RUNNER_TEMP/actions.json"
+          bazel aquery 'mnemonic("Rattle(Theorem|Typing|Verdict)", deps(set(//:ratgnix //tools/h1check //tools/h2check //tools/tlscheck //tools/quiccheck)))' --output=jsonproto > "$RUNNER_TEMP/actions.json"
           jq -r '.actions[].arguments | map(select(test("\\.(theorem|linked-theorem|typing|verdict)$"))) | join(" ")' "$RUNNER_TEMP/actions.json"
           python3 tools/verify_verdict.py < "$RUNNER_TEMP/actions.json" | tee "$RUNNER_TEMP/verdict.json"
-          sha256sum bazel-bin/ratgnix bazel-bin/tools/h1check/h1check bazel-bin/tools/h2check/h2check bazel-bin/tools/tlscheck/tlscheck "$RUNNER_TEMP/verdict.json" > "$RUNNER_TEMP/tested.sha256"
+          sha256sum bazel-bin/ratgnix bazel-bin/tools/h1check/h1check bazel-bin/tools/h2check/h2check bazel-bin/tools/tlscheck/tlscheck bazel-bin/tools/quiccheck/quiccheck "$RUNNER_TEMP/verdict.json" > "$RUNNER_TEMP/tested.sha256"
       - name: Test the checked executables
         working-directory: ratgnix
         timeout-minutes: 15
         run: |
           RATGNIX="$PWD/bazel-bin/ratgnix" H1CHECK="$PWD/bazel-bin/tools/h1check/h1check" \
             H2CHECK="$PWD/bazel-bin/tools/h2check/h2check" TLSCHECK="$PWD/bazel-bin/tools/tlscheck/tlscheck" \
+            QUICCHECK="$PWD/bazel-bin/tools/quiccheck/quiccheck" \
             python3 -m unittest discover -s tests -v
       - name: Require rejection of deliberate proof faults
         working-directory: ratgnix

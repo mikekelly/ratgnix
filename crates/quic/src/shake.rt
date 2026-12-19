@@ -1,0 +1,413 @@
+//! What a connection needs only until its handshake is over: the TLS
+//! handshake, carried in CRYPTO frames (RFC 9001 section 4), the keys of
+//! its first two kinds of packet, and what was sent and received in
+//! them.
+//!
+//! The first packets of a client are protected with keys anyone can
+//! make, so everything here can be reached from an address that is not
+//! the sender's. What one handshake can hold is fixed: a ClientHello of
+//! `HELLO` bytes, which may come in any order and any number of pieces,
+//! and the server's answer.
+#![dialect(Rust)]
+
+use crate::frame;
+use crate::keys::{self, First, Keys};
+use crate::packet::MAX_ID;
+use crate::params::{self, Own, Params};
+use crate::ranges::Received;
+use crate::recovery::Sent;
+use crate::stream::Send;
+use crate::wire::Writer;
+use tls::flight::{self, Flight, Identity, Secrets};
+use tls::p256::Table;
+use tls::record;
+
+/// The longest ClientHello taken.
+pub const HELLO: usize = 8192;
+const WORDS: usize = HELLO / 64;
+/// How many packets of each of the first two kinds are kept track of.
+pub const PACKETS: usize = 16;
+/// Room for the server's answer besides its certificates.
+const SPARE: usize = flight::FLIGHT + 512;
+
+// The two levels of protection a handshake uses, which are also the
+// spaces their packets are numbered in.
+pub const INITIAL: usize = 0;
+pub const HANDSHAKE: usize = 1;
+
+// What CRYPTO data led to.
+pub const NOTHING: u8 = 0;
+/// A whole ClientHello is read: `name` and `answer` come next.
+pub const CHOSEN: u8 = 1;
+/// The client's Finished is right: the handshake is over.
+pub const DONE: u8 = 2;
+/// The data is not what follows what came before, and is not kept: the
+/// packet it came in is not to be acknowledged.
+pub const LATER: u8 = 3;
+
+const WAITING: u8 = 0;
+const ANSWERING: u8 = 1;
+const ANSWERED: u8 = 2;
+const OVER: u8 = 3;
+
+pub struct Handshake {
+    state: u8,
+    /// The keys of the first packets: the client's and the server's.
+    pub client: First,
+    pub server: First,
+    /// The keys of the handshake's packets.
+    pub read: Keys,
+    pub write: Keys,
+    tls: Flight,
+    /// The ClientHello as it comes: its bytes, which of them have come,
+    /// how many from the start are all there, how many it is long once
+    /// that is known, where it begins in the client's stream of
+    /// handshake bytes, and whether it answers a HelloRetryRequest.
+    hello: Vec<u8>,
+    have: [u64; WORDS],
+    whole: usize,
+    top: usize,
+    need: usize,
+    base: u64,
+    second: bool,
+    /// What the server says in its first packets: a HelloRetryRequest,
+    /// if one was needed, and then a ServerHello.
+    reply: [u8; 2 * flight::HELLO],
+    reply_len: usize,
+    /// And in its handshake packets: the rest of its flight.
+    flight: Vec<u8>,
+    /// The client's Finished as it comes.
+    finished: [u8; 36],
+    finished_len: usize,
+    /// For each level: the packets that came, the packets sent, which
+    /// bytes of the server's handshake have gone, and whether packets
+    /// that ask for an acknowledgment have had none.
+    pub received: [Received; 2],
+    pub sent: [Sent; 2],
+    pub crypto: [Send; 2],
+    pub owed: [bool; 2],
+    /// The first keys are no longer used.
+    pub narrowed: bool,
+    /// The client is known to be at its address. Until then the server
+    /// sends at most three times what it was sent (RFC 9000 section 8).
+    pub validated: bool,
+    pub taken: u64,
+    pub given: u64,
+    /// The connection ID the client first wrote to, and whether it came
+    /// back with a token from a Retry.
+    pub original: [u8; MAX_ID],
+    pub original_len: usize,
+    pub retried: bool,
+    /// What the client said of itself.
+    pub peer: Params,
+}
+
+impl Handshake {
+    /// One handshake's memory, for certificate chains of up to `chain`
+    /// bytes. `None` if there is none to have.
+    pub fn reserved(chain: usize) -> Option<Handshake> {
+        let mut hello: Vec<u8> = Vec::new();
+        hello.try_reserve_exact(HELLO).ok()?;
+        hello.resize(HELLO, 0u8);
+        let mut answer: Vec<u8> = Vec::new();
+        answer.try_reserve_exact(chain.saturating_add(SPARE)).ok()?;
+        let (client, server) = keys::first(&[]);
+        Some(Handshake {
+            state: OVER,
+            client,
+            server,
+            read: Keys::off(),
+            write: Keys::off(),
+            tls: Flight::new(),
+            hello,
+            have: [0u64; WORDS],
+            whole: 0,
+            top: 0,
+            need: 0,
+            base: 0,
+            second: false,
+            reply: [0u8; 2 * flight::HELLO],
+            reply_len: 0,
+            flight: answer,
+            finished: [0u8; 36],
+            finished_len: 0,
+            received: [Received::new(), Received::new()],
+            sent: [Sent::new(PACKETS)?, Sent::new(PACKETS)?],
+            crypto: [Send::new(u64::MAX), Send::new(u64::MAX)],
+            owed: [false, false],
+            narrowed: false,
+            validated: false,
+            taken: 0,
+            given: 0,
+            original: [0u8; MAX_ID],
+            original_len: 0,
+            retried: false,
+            peer: Params::new(),
+        })
+    }
+
+    /// Begins the handshake of a client that first wrote to the
+    /// connection ID `original`. `keyed` is the one its first packets are
+    /// protected under, which is another after a Retry: then `retried`
+    /// says so, and the client is known to be at its address.
+    pub fn begin(&mut self, original: &[u8], keyed: &[u8], retried: bool) {
+        let (client, server) = keys::first(keyed);
+        self.state = WAITING;
+        self.client = client;
+        self.server = server;
+        self.read.clear();
+        self.write.clear();
+        self.tls = Flight::new();
+        self.have = [0u64; WORDS];
+        self.whole = 0;
+        self.top = 0;
+        self.need = 0;
+        self.base = 0;
+        self.second = false;
+        self.reply_len = 0;
+        self.flight.clear();
+        self.finished_len = 0;
+        self.received = [Received::new(), Received::new()];
+        self.sent[0].reset();
+        self.sent[1].reset();
+        self.crypto = [Send::new(u64::MAX), Send::new(u64::MAX)];
+        self.owed = [false, false];
+        self.narrowed = false;
+        self.validated = retried;
+        self.taken = 0;
+        self.given = 0;
+        self.original = [0u8; MAX_ID];
+        self.original_len = original.len().min(MAX_ID);
+        self.original[..self.original_len].copy_from_slice(&original[..self.original_len]);
+        self.retried = retried;
+        self.peer = Params::new();
+    }
+
+    /// Forgets the handshake, its keys included.
+    pub fn end(&mut self) {
+        self.state = OVER;
+        self.read.clear();
+        self.write.clear();
+        self.tls = Flight::new();
+        self.reply = [0u8; 2 * flight::HELLO];
+        self.reply_len = 0;
+        self.flight.clear();
+    }
+
+    /// How many more bytes may be sent to a client not yet known to be at
+    /// its address.
+    pub fn allowance(&self) -> u64 {
+        if self.validated {
+            return u64::MAX;
+        }
+        self.taken.saturating_mul(3).saturating_sub(self.given)
+    }
+
+    /// The bytes of the server's handshake at a level.
+    pub fn outgoing(&self, level: usize) -> &[u8] {
+        if level == INITIAL {
+            let end = self.reply_len.min(self.reply.len());
+            return &self.reply[..end];
+        }
+        &self.flight
+    }
+
+    fn append(&mut self, message: &[u8]) -> bool {
+        if self.reply_len > self.reply.len() || message.len() > self.reply.len() - self.reply_len {
+            return false;
+        }
+        self.reply[self.reply_len..self.reply_len + message.len()].copy_from_slice(message);
+        self.reply_len += message.len();
+        true
+    }
+
+    /// Takes CRYPTO data that came at a level. Returns what it led to, or
+    /// the error to close the connection with.
+    pub fn crypto(&mut self, level: usize, offset: u64, data: &[u8]) -> Result<u8, u64> {
+        if level == INITIAL {
+            return self.hello_bytes(offset, data);
+        }
+        if self.state != ANSWERED {
+            // Nothing is expected, or nothing more.
+            if self.state == OVER && offset.saturating_add(data.len() as u64) <= self.finished_len as u64 {
+                return Ok(NOTHING);
+            }
+            return Err(frame::CRYPTO_ERROR + record::UNEXPECTED_MESSAGE as u64);
+        }
+        // The client's only message here is its Finished, which is short
+        // enough to ask that it come in order.
+        let held = self.finished_len as u64;
+        let end = offset.saturating_add(data.len() as u64);
+        if end <= held {
+            return Ok(NOTHING);
+        }
+        if offset > held {
+            return Ok(LATER);
+        }
+        let fresh = &data[(held - offset) as usize..];
+        if fresh.len() > self.finished.len() - self.finished_len {
+            return Err(frame::CRYPTO_ERROR + record::UNEXPECTED_MESSAGE as u64);
+        }
+        self.finished[self.finished_len..self.finished_len + fresh.len()].copy_from_slice(fresh);
+        self.finished_len += fresh.len();
+        if self.finished_len >= 4 && self.finished[..4] != [20, 0, 0, 32] {
+            return Err(frame::CRYPTO_ERROR + record::UNEXPECTED_MESSAGE as u64);
+        }
+        if self.finished_len < self.finished.len() {
+            return Ok(NOTHING);
+        }
+        if !self.tls.finished(&self.finished[4..]) {
+            return Err(frame::CRYPTO_ERROR + record::DECRYPT_ERROR as u64);
+        }
+        self.state = OVER;
+        Ok(DONE)
+    }
+
+    fn hello_bytes(&mut self, offset: u64, data: &[u8]) -> Result<u8, u64> {
+        let end = offset.saturating_add(data.len() as u64);
+        if self.state != WAITING {
+            // The hello is whole. More of the same bytes may still come.
+            if end <= self.base.saturating_add(self.need as u64) {
+                return Ok(NOTHING);
+            }
+            return Err(frame::CRYPTO_ERROR + record::UNEXPECTED_MESSAGE as u64);
+        }
+        if end <= self.base {
+            // Bytes of a hello that was answered with a retry.
+            return Ok(NOTHING);
+        }
+        let skip = if offset < self.base { (self.base - offset) as usize } else { 0 };
+        let from = offset.max(self.base) - self.base;
+        let fresh = &data[skip..];
+        if from > HELLO as u64 || fresh.len() > HELLO - from as usize {
+            return Err(frame::CRYPTO_BUFFER_EXCEEDED);
+        }
+        let from = from as usize;
+        let to = from + fresh.len();
+        self.hello[from..to].copy_from_slice(fresh);
+        let mut i = from;
+        while i < to {
+            self.have[i / 64] |= 1u64 << (i % 64);
+            i += 1;
+        }
+        if to > self.top {
+            self.top = to;
+        }
+        while self.whole < HELLO && self.have[self.whole / 64] & 1u64 << (self.whole % 64) != 0 {
+            self.whole += 1;
+        }
+        if self.need == 0 && self.whole >= 4 {
+            if self.hello[0] != 1 {
+                return Err(frame::CRYPTO_ERROR + record::UNEXPECTED_MESSAGE as u64);
+            }
+            let length = (self.hello[1] as usize) << 16 | (self.hello[2] as usize) << 8 | self.hello[3] as usize;
+            if length > HELLO - 4 {
+                return Err(frame::CRYPTO_BUFFER_EXCEEDED);
+            }
+            self.need = 4 + length;
+        }
+        if self.need == 0 || self.whole < self.need {
+            return Ok(NOTHING);
+        }
+        if self.top > self.need {
+            // Nothing may follow a ClientHello in the same flight.
+            return Err(frame::CRYPTO_ERROR + record::UNEXPECTED_MESSAGE as u64);
+        }
+        // A session ID asks for the compatibility mode of TLS, which QUIC
+        // has no use for (RFC 9001 section 8.4).
+        if self.need > 38 && self.hello[38] != 0 {
+            return Err(frame::PROTOCOL_VIOLATION);
+        }
+        let mut message = [0u8; flight::HELLO];
+        let (alert, retry) = self.tls.read(&self.hello[..self.need], self.second, true, &mut message);
+        if alert != 0 {
+            return Err(frame::CRYPTO_ERROR + alert as u64);
+        }
+        if retry > 0 {
+            if self.second || retry > message.len() || !self.append(&message[..retry]) {
+                return Err(frame::INTERNAL_ERROR);
+            }
+            // The next hello follows this one in the client's stream.
+            self.base = self.base.saturating_add(self.need as u64);
+            self.have = [0u64; WORDS];
+            self.whole = 0;
+            self.top = 0;
+            self.need = 0;
+            self.second = true;
+            return Ok(NOTHING);
+        }
+        self.state = ANSWERING;
+        Ok(CHOSEN)
+    }
+
+    /// The host name in the ClientHello, once `crypto` has said `CHOSEN`.
+    /// Empty if there is none.
+    pub fn name(&self) -> &[u8] {
+        let hello = &self.tls.hello;
+        if self.state != ANSWERING || hello.name > hello.name_end || hello.name_end > self.need || self.need > self.hello.len() {
+            return &[];
+        }
+        &self.hello[hello.name..hello.name_end]
+    }
+
+    /// Answers the ClientHello: makes the server's whole flight, the keys
+    /// of the handshake's packets, and returns the secrets of the open
+    /// connection. `named` says whether the host name chose `identity`,
+    /// `random` is 64 fresh random bytes, `own` is what the server says
+    /// of itself, and `remote` is the connection ID the client's packets
+    /// came from. The error is the one to close the connection with.
+    pub fn answer(&mut self, identity: &Identity, table: &Table, named: bool, random: &[u8; 64], own: &Own, remote: &[u8]) -> Result<Secrets, u64> {
+        if self.state != ANSWERING || self.need > self.hello.len() {
+            return Err(frame::INTERNAL_ERROR);
+        }
+        let (from, to) = (self.tls.hello.parameters, self.tls.hello.parameters_end);
+        if from > to || to > self.need {
+            return Err(frame::INTERNAL_ERROR);
+        }
+        let peer = match params::read(&self.hello[from..to]) {
+            Some(peer) => peer,
+            None => return Err(frame::TRANSPORT_PARAMETER_ERROR),
+        };
+        // The client must say which connection ID it sent from, and say
+        // the one it did (RFC 9000 section 7.3).
+        if !peer.has_source || peer.source_len != remote.len() || peer.source[..peer.source_len] != *remote {
+            return Err(frame::TRANSPORT_PARAMETER_ERROR);
+        }
+        let alert = self.tls.choose(false, true);
+        if alert != 0 {
+            return Err(frame::CRYPTO_ERROR + alert as u64);
+        }
+        let mut message = [0u8; flight::HELLO];
+        let (end, secrets) = match self.tls.hello(&self.hello[..self.need], random, &mut message) {
+            Ok(found) => found,
+            Err(alert) => return Err(frame::CRYPTO_ERROR + alert as u64),
+        };
+        if end > message.len() || !self.append(&message[..end]) {
+            return Err(frame::INTERNAL_ERROR);
+        }
+        self.read = Keys::new(&secrets.client);
+        self.write = Keys::new(&secrets.server);
+        // The server's transport parameters, as a TLS extension.
+        let mut extension = [0u8; 160];
+        let length = {
+            let mut writer = Writer::new(&mut extension, 4);
+            params::write(&mut writer, own);
+            if writer.full {
+                return Err(frame::INTERNAL_ERROR);
+            }
+            writer.length
+        };
+        extension[0] = (params::EXTENSION >> 8) as u8;
+        extension[1] = params::EXTENSION as u8;
+        extension[2] = ((length - 4) >> 8) as u8;
+        extension[3] = (length - 4) as u8;
+        self.flight.clear();
+        let open = match self.tls.rest(identity, table, named, &extension[..length], &secrets, &mut self.flight) {
+            Ok(open) => open,
+            Err(alert) => return Err(frame::CRYPTO_ERROR + alert as u64),
+        };
+        self.peer = peer;
+        self.state = ANSWERED;
+        Ok(open)
+    }
+}

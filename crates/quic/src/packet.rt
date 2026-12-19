@@ -1,0 +1,354 @@
+//! Packet headers (RFC 9000 section 17, RFC 8999) and the protection of
+//! the packet number (RFC 9001 section 5.4).
+//!
+//! Reading a packet takes four steps, of which the keys do the second and
+//! the last: `parse` the header, get a mask from the `sample`, `reveal`
+//! the packet number, and open the payload with `number`'s answer.
+//! Writing one is `long` or `short`, the frames, `finish`, the seal, and
+//! `protect`.
+#![dialect(Rust)]
+
+use crate::keys::{SAMPLE, TAG};
+use crate::wire::{self, Writer};
+
+/// The one version of QUIC this server speaks.
+pub const VERSION: u32 = 1;
+/// The longest connection ID of that version.
+pub const MAX_ID: usize = 20;
+/// The smallest datagram a client may begin a connection with, and the
+/// largest this server sends before it knows better (RFC 9000 section 14).
+pub const SMALLEST: usize = 1200;
+
+// Kinds of packet.
+pub const INITIAL: u8 = 0;
+pub const EARLY: u8 = 1;
+pub const HANDSHAKE: u8 = 2;
+pub const RETRY: u8 = 3;
+pub const SHORT: u8 = 4;
+/// A long header of another version. Only the connection IDs are known.
+pub const OTHER: u8 = 5;
+
+/// Where the parts of one packet are in its datagram.
+#[derive(Clone, Copy)]
+pub struct Header {
+    pub kind: u8,
+    pub version: u32,
+    pub start: usize,
+    pub destination: usize,
+    pub destination_end: usize,
+    pub source: usize,
+    pub source_end: usize,
+    pub token: usize,
+    pub token_end: usize,
+    /// Where the packet number is. It is protected until `reveal`.
+    pub number: usize,
+    /// Where the packet ends, and another may begin.
+    pub end: usize,
+}
+
+/// Reads the header of the packet at `datagram[at..]`. A short header
+/// doesn't say how long its connection ID is: `local` is how long this
+/// server's are. `None` means that what is there is no packet, and the
+/// rest of the datagram is to be dropped.
+pub fn parse(datagram: &[u8], at: usize, local: usize) -> Option<Header> {
+    let total = datagram.len();
+    if at >= total || local > MAX_ID {
+        return None;
+    }
+    let first = datagram[at];
+    let mut header = Header {
+        kind: SHORT,
+        version: VERSION,
+        start: at,
+        destination: at,
+        destination_end: at,
+        source: at,
+        source_end: at,
+        token: at,
+        token_end: at,
+        number: at,
+        end: total,
+    };
+    if first & 0x80 == 0 {
+        // The bit every packet of this version has set.
+        if first & 0x40 == 0 || total - at < 1 + local {
+            return None;
+        }
+        header.destination = at + 1;
+        header.destination_end = at + 1 + local;
+        header.source = header.destination_end;
+        header.source_end = header.destination_end;
+        header.token = header.destination_end;
+        header.token_end = header.destination_end;
+        header.number = header.destination_end;
+        return Some(header);
+    }
+    if total - at < 7 {
+        return None;
+    }
+    header.version = u32::from_be_bytes([datagram[at + 1], datagram[at + 2], datagram[at + 3], datagram[at + 4]]);
+    let mut next = at + 5;
+    // In every version, two connection IDs follow, each after its length.
+    let length = datagram[next] as usize;
+    next += 1;
+    if length > total - next {
+        return None;
+    }
+    header.destination = next;
+    header.destination_end = next + length;
+    next += length;
+    if next >= total {
+        return None;
+    }
+    let length = datagram[next] as usize;
+    next += 1;
+    if length > total - next {
+        return None;
+    }
+    header.source = next;
+    header.source_end = next + length;
+    next += length;
+    header.token = next;
+    header.token_end = next;
+    header.number = next;
+    if header.version != VERSION {
+        header.kind = OTHER;
+        return Some(header);
+    }
+    if first & 0x40 == 0 || header.destination_end - header.destination > MAX_ID || header.source_end - header.source > MAX_ID {
+        return None;
+    }
+    header.kind = (first >> 4) & 3;
+    if header.kind == RETRY {
+        return Some(header);
+    }
+    if header.kind == INITIAL {
+        let length = match wire::read(datagram, &mut next) {
+            Some(length) => length,
+            None => return None,
+        };
+        if length > (total - next) as u64 {
+            return None;
+        }
+        header.token = next;
+        header.token_end = next + length as usize;
+        next = header.token_end;
+    }
+    let length = match wire::read(datagram, &mut next) {
+        Some(length) => length,
+        None => return None,
+    };
+    if length > (total - next) as u64 {
+        return None;
+    }
+    header.number = next;
+    header.end = next + length as usize;
+    Some(header)
+}
+
+/// The bytes of a packet that its header protection is keyed by. `None`
+/// if the packet is too short to have them, or to hold a tag.
+pub fn sample(datagram: &[u8], header: &Header) -> Option<[u8; SAMPLE]> {
+    if header.end > datagram.len() || header.number > header.end || header.end - header.number < 4 + SAMPLE {
+        return None;
+    }
+    let mut found = [0u8; SAMPLE];
+    found.copy_from_slice(&datagram[header.number + 4..header.number + 4 + SAMPLE]);
+    Some(found)
+}
+
+/// Takes the protection off a packet's first byte and its number, where
+/// they are. Returns how many bytes the number takes and what they hold,
+/// or `None` for a packet with no room for a number and a tag.
+pub fn reveal(datagram: &mut [u8], header: &Header, mask: &[u8; 5]) -> Option<(usize, u64)> {
+    if header.end > datagram.len() || header.number > header.end || header.end - header.number < 4 + TAG || header.start >= header.number {
+        return None;
+    }
+    let low = if header.kind == SHORT { 0x1f } else { 0x0f };
+    datagram[header.start] ^= mask[0] & low;
+    let size = (datagram[header.start] & 3) as usize + 1;
+    let mut truncated = 0u64;
+    let mut i = 0;
+    while i < size {
+        datagram[header.number + i] ^= mask[1 + i];
+        truncated = truncated << 8 | datagram[header.number + i] as u64;
+        i += 1;
+    }
+    Some((size, truncated))
+}
+
+/// The whole of a packet number of which `size` bytes were sent, when
+/// `expected` is one more than the largest received so far (RFC 9000
+/// appendix A.3).
+pub fn number(expected: u64, truncated: u64, size: usize) -> u64 {
+    if size == 0 || size > 4 {
+        return truncated;
+    }
+    let window = 1u64 << (8 * size as u32);
+    let half = window / 2;
+    let candidate = (expected & !(window - 1)) | (truncated & (window - 1));
+    if expected >= half && candidate <= expected - half && candidate < (1 << 62) - window {
+        return candidate + window;
+    }
+    if candidate > expected.saturating_add(half) && candidate >= window {
+        return candidate - window;
+    }
+    candidate
+}
+
+/// How many bytes of the packet number `number` to send, when `acked` is
+/// the largest the peer is known to have, so that the peer finds the
+/// whole of it (RFC 9000 appendix A.2).
+pub fn number_size(number: u64, acked: Option<u64>) -> usize {
+    let unacked = match acked {
+        Some(acked) if acked < number => number - acked,
+        Some(_) => 1,
+        None => number.saturating_add(1),
+    };
+    if unacked < 1 << 7 {
+        1
+    } else if unacked < 1 << 15 {
+        2
+    } else if unacked < 1 << 23 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Where the parts of a packet being written are.
+#[derive(Clone, Copy)]
+pub struct Draft {
+    pub start: usize,
+    pub long: bool,
+    /// Where a long header's two bytes of length are.
+    pub length: usize,
+    pub number: usize,
+    pub size: usize,
+    pub payload: usize,
+}
+
+fn put_number(out: &mut Writer, number: u64, size: usize) {
+    let bytes = number.to_be_bytes();
+    let size = if size == 0 || size > 4 { 4 } else { size };
+    out.put(&bytes[8 - size..]);
+}
+
+/// Begins a packet with a long header: `kind` is `INITIAL` or
+/// `HANDSHAKE`. Frames follow at `out.length`.
+pub fn long(out: &mut Writer, kind: u8, destination: &[u8], source: &[u8], number: u64, size: usize) -> Draft {
+    let size = if size == 0 || size > 4 { 4 } else { size };
+    let start = out.length;
+    if destination.len() > MAX_ID || source.len() > MAX_ID {
+        out.full = true;
+    }
+    out.byte(0xc0 | (kind & 3) << 4 | (size as u8 - 1));
+    out.put(&VERSION.to_be_bytes());
+    out.byte(destination.len() as u8);
+    out.put(destination);
+    out.byte(source.len() as u8);
+    out.put(source);
+    if kind == INITIAL {
+        // A server sends no token.
+        out.byte(0);
+    }
+    let length = out.length;
+    out.put(&[0x40, 0]);
+    let at = out.length;
+    put_number(out, number, size);
+    Draft { start, long: true, length, number: at, size, payload: out.length }
+}
+
+/// Begins a packet with a short header. `phase` is which of the two
+/// generations of keys protects it.
+pub fn short(out: &mut Writer, destination: &[u8], phase: bool, number: u64, size: usize) -> Draft {
+    let size = if size == 0 || size > 4 { 4 } else { size };
+    let start = out.length;
+    out.byte(0x40 | (if phase { 4 } else { 0 }) | (size as u8 - 1));
+    out.put(destination);
+    let at = out.length;
+    put_number(out, number, size);
+    Draft { start, long: false, length: 0, number: at, size, payload: out.length }
+}
+
+/// The fewest bytes of payload a packet with this draft needs, so that
+/// there is a sample to key its header protection by.
+pub fn least(draft: &Draft) -> usize {
+    4usize.saturating_sub(draft.size)
+}
+
+/// Ends a packet whose payload is `out[draft.payload..end]`, with `TAG`
+/// bytes to follow it: writes the length a long header states. False if
+/// the packet can't be.
+pub fn finish(out: &mut [u8], draft: &Draft, end: usize) -> bool {
+    if end < draft.payload || end > out.len() || out.len() - end < TAG || end - draft.payload < least(draft) {
+        return false;
+    }
+    if draft.long {
+        let length = draft.size + (end - draft.payload) + TAG;
+        if length >= 1 << 14 || draft.length + 2 > out.len() {
+            return false;
+        }
+        out[draft.length] = 0x40 | (length >> 8) as u8;
+        out[draft.length + 1] = length as u8;
+    }
+    true
+}
+
+/// The sample of a packet written, once its tag is in place after `end`.
+pub fn written_sample(out: &[u8], draft: &Draft, end: usize) -> Option<[u8; SAMPLE]> {
+    let from = draft.number + 4;
+    if end > out.len() || out.len() - end < TAG || from + SAMPLE > end + TAG {
+        return None;
+    }
+    let mut found = [0u8; SAMPLE];
+    found.copy_from_slice(&out[from..from + SAMPLE]);
+    Some(found)
+}
+
+/// Protects the first byte and the number of a packet written.
+pub fn protect(out: &mut [u8], draft: &Draft, mask: &[u8; 5]) {
+    if draft.start >= out.len() || draft.size > 4 || draft.number > out.len() || out.len() - draft.number < draft.size {
+        return;
+    }
+    out[draft.start] ^= mask[0] & (if draft.long { 0x0f } else { 0x1f });
+    let mut i = 0;
+    while i < draft.size {
+        out[draft.number + i] ^= mask[1 + i];
+        i += 1;
+    }
+}
+
+/// Writes a Version Negotiation packet (RFC 9000 section 17.2.1) that
+/// answers a packet with these connection IDs, which change places.
+/// `random` gives the bits that mean nothing.
+pub fn negotiate(out: &mut Writer, destination: &[u8], source: &[u8], random: u8) {
+    if destination.len() > 255 || source.len() > 255 {
+        out.full = true;
+        return;
+    }
+    out.byte(0x80 | random & 0x7f);
+    out.put(&[0, 0, 0, 0]);
+    out.byte(source.len() as u8);
+    out.put(source);
+    out.byte(destination.len() as u8);
+    out.put(destination);
+    out.put(&VERSION.to_be_bytes());
+}
+
+/// Writes a Retry packet without its tag (RFC 9000 section 17.2.5):
+/// `destination` is the client's connection ID and `source` the one the
+/// server now wants to be written to.
+pub fn retry(out: &mut Writer, destination: &[u8], source: &[u8], token: &[u8], random: u8) {
+    if destination.len() > MAX_ID || source.len() > MAX_ID {
+        out.full = true;
+        return;
+    }
+    out.byte(0xf0 | random & 0x0f);
+    out.put(&VERSION.to_be_bytes());
+    out.byte(destination.len() as u8);
+    out.put(destination);
+    out.byte(source.len() as u8);
+    out.put(source);
+    out.put(token);
+}

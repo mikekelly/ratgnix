@@ -288,3 +288,46 @@ What this says and does not say:
 The new paths are tested against the Python reference at the lengths around eight blocks of the cipher and four of the authenticator, with block numbers that wrap around inside a group of eight, and with keys and blocks of all ones, which make every carry as large as it gets. The timing mode is tested too: the byte it prints has to be the real result's.
 
 **A test that passed by luck.** The first run of the whole suite with the new cipher failed `test_keys_changed_while_nothing_is_read`, and it then failed once in 24 runs alone. The fault was the test's. It stops a download, asks sixteen times for new keys without reading, and expected the proxy to stop reading for lack of room to hold another answer. The answers go in what is left of the buffer that holds the record the proxy was stopped in. After a full record that is room for exactly sixteen. After a shorter one there is room to spare, and the proxy is right to read on. Which record it is stopped in is up to the kernel: about half the records of an HTTP/2 download are short, and the stop fell in one of them three times in 145 tries. The test now reads on to the answers, takes the length of the record before them from its header, and holds the proxy to what that length allows, either way. It repeats until it has seen the proxy wait. 120 runs passed, one of which met a short record of 12,310 bytes first.
+
+## 2026-12-19 · QUIC, before any socket
+
+### What was built
+
+[`crates/quic`](../crates/quic) is QUIC version 1 for a server in about 4,400 lines of Rattle: variable-length integers, packets and their protection, frames, transport parameters, the ranges of packets received, loss recovery and congestion control, the two halves of a stream, the handshake carried in `CRYPTO` frames, tokens for `Retry`, and one connection as a state machine. Like `crates/tls`, which it uses for the handshake and the ciphers, it does no IO, and it knows nothing of HTTP. Two commits before it made room: AES-128-GCM for the first packets, and the TLS handshake split from the record layer so that the same code runs under both.
+
+`quiccheck serve` is that connection with standard input for a socket and for a clock: a datagram or the time goes in, and datagrams, events and the time it next wants to be woken come out. Each stream is answered by its first line (an echo, so many bytes of a pattern, or a count of what followed), or by a canned HTTP/3 response. The tests' own QUIC client talks to it through a pipe and owns the clock, so a test says exactly when a retransmission is due, runs the same way every time and never sleeps. A relay with a real socket and the real clock puts curl in front of the same process.
+
+### How a connection is held
+
+- **The caller owns the streams.** The connection checks a stream frame against the limits and hands it over. It is told what the caller put in each packet, as an offset and a length, and says later whether that was acknowledged or lost. So a stream slot's output buffer is the only copy of what is in flight, and HTTP/3 can be put on the worker's existing slots.
+- **Acknowledging is the caller's decision too.** A packet is acknowledged when everything in it was kept. If the caller cannot keep a frame (bytes ahead of their turn, or no slot for a new stream) it says so and the packet goes unacknowledged, which is all QUIC needs for the client to send it again.
+- **Handshake memory is apart**: 18 KiB and the certificate chain, which is needed for one round trip and would nearly double the 23 KiB that a connection holds for as long as it lives. A worker will keep fewer handshakes than connections, and answer with `Retry` when it has none left.
+- **Packets sent are a ring** indexed by packet number, each with up to three things to tell the caller of. A packet that only acknowledges is done with as it goes, since nothing follows from what becomes of it.
+
+### What review and the tests found
+
+- A final frame that came again told the caller a second time that the stream had ended. The loss test saw a count answered twice.
+- When a handshake's wait ran out, the count of waits went up once for each kind of packet in flight, so the second flight was split over two datagrams and the third came at the wrong time. Found by the test that states the times.
+- A packet that only acknowledged kept its place in the ring until the client acknowledged it, which a client need never do. A client that sent nothing but `PING` would have filled the ring and then heard nothing more. Found by review before the first run.
+- The first rule for the client's key updates asked whether the client had acknowledged one of the server's packets under the current keys. A client whose acknowledgment was lost would have been closed for obeying the RFC. The rule is now the one a client can be held to: the server has acknowledged a packet under those keys.
+- The list of connection IDs to retire was never emptied, so a client's ninth new ID closed the connection. A test now changes them 39 times.
+- [RFC 9001 §8.4](https://www.rfc-editor.org/rfc/rfc9001#section-8.4) makes a ClientHello that asks to resume a session a QUIC error and not a TLS alert. The check moved from the handshake to the transport.
+- Three faults were the test client's: it lost its place in the handshake's bytes after reading a message, it made a datagram of 1,199 bytes where it meant 1,200 (which the server was right not to read), and it could not read two packets in one datagram before it had the keys for the second.
+
+### Evidence
+
+- 56 tests in `tests/test_quic.py`. The client against RFC 9001's vectors and against nginx. The codec against the client. The connection: a hello in pieces in any order, a second hello after `HelloRetryRequest`, 14 hellos refused with the error the RFCs name, `Retry` and seven ways a token is wrong, version negotiation, the three-times limit and a client that lifts it, loss with the time of each retransmission stated, both windows in both directions, stream limits, connection IDs, key updates, and every ending.
+- Loss, repetition and reordering by seed: of packets both ways once a connection is open, and of the server's packets during the handshake, since the test client sends its part of a handshake once. Acknowledgments by seed: true ones of any part of what came, in any order and repeated, after which everything must still arrive, and ones of packets still on their way or never sent.
+- A client that says in no order what a client may say (streams, bytes in turn, early and again, resets, limits) is never closed. With a fault now and then it is closed only with one of eight errors the RFC has for what was sent.
+- The same tests run larger, outside the suite: 1,500 such clients, 160 connections of acknowledgments and 240 handshakes with them, 150 seeds of loss, 3,000 handshakes of random and damaged pieces, 150,000 random and damaged datagrams to a server that knows nobody and as many to one with a connection, and for the codec 300,000 damaged payloads and 30,000 damaged packets. The process ended in none of them, as it would at a panic. That is a search and not a proof.
+- curl 8.14 with `--http3-only` and certificate verification gets a 200 and a body of 300 kB. That curl's QUIC is OpenSSL 3.5's, so the handshake, the transport parameters and the stream rules agree with one implementation that is not this project's, besides nginx's for the test client.
+- The whole suite is 407 tests.
+- No contract yet (P14 in the [proof plan](properties.md)). The hosted run builds the crate with the checked toolchain and runs these tests on that executable.
+
+### Known gaps
+
+- Nothing listens yet. The UDP listener, the connection tables, HTTP/3 and QPACK are the next stage, and `listen ... quic` is refused until then.
+- A stream has no more in flight than its buffer holds. On the worker's 32 KiB buffers that will be 32 KiB each round trip, which over a long path is slow for one stream.
+- Bytes that come out of order are not kept.
+- No pacing, no path MTU discovery, no ECN, no 0-RTT, no migration, no stateless reset.
+

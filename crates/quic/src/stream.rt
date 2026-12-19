@@ -1,0 +1,411 @@
+//! The two halves of a stream as the transport sees them (RFC 9000
+//! sections 2 to 4): which bytes have come and which have gone, been
+//! acknowledged or been lost. The bytes themselves are the caller's.
+#![dialect(Rust)]
+
+use crate::frame;
+
+/// What a connection takes on all its streams together.
+pub struct Flow {
+    /// The limit the peer was last told.
+    pub limit: u64,
+    /// The sum of the largest offsets it has written to.
+    pub received: u64,
+    /// How many of those bytes this side is done with.
+    pub consumed: u64,
+}
+
+/// The half that receives.
+pub struct Recv {
+    /// Everything below this has been taken, in order.
+    pub next: u64,
+    /// The largest offset the peer has written to.
+    pub highest: u64,
+    /// The limit the peer was last told, and the one it will be told.
+    pub limit: u64,
+    /// Whether it is known where the stream ends, and where.
+    pub ended: bool,
+    pub size: u64,
+    /// The peer gave the stream up.
+    pub reset: bool,
+}
+
+/// What to do with a STREAM frame.
+pub struct Take {
+    /// How many of its first bytes have been taken before.
+    pub skip: usize,
+    /// It has bytes, or the end, that follow what has been taken.
+    pub ready: bool,
+    /// It has nothing that has not been taken.
+    pub old: bool,
+}
+
+impl Recv {
+    pub fn new(limit: u64) -> Recv {
+        Recv { next: 0, highest: 0, limit, ended: false, size: 0, reset: false }
+    }
+
+    /// Whether everything the peer will ever send has been taken.
+    pub fn done(&self) -> bool {
+        self.reset || (self.ended && self.next == self.size)
+    }
+
+    /// Notes that the peer has written to `end`, which ends the stream if
+    /// `ends`. The error is the one to close the connection with.
+    fn reach(&mut self, end: u64, ends: bool, flow: &mut Flow) -> Result<(), u64> {
+        if self.ended && (end > self.size || (ends && end != self.size)) {
+            return Err(frame::FINAL_SIZE_ERROR);
+        }
+        if ends && end < self.highest {
+            return Err(frame::FINAL_SIZE_ERROR);
+        }
+        if end > self.limit {
+            return Err(frame::FLOW_CONTROL_ERROR);
+        }
+        if end > self.highest {
+            let more = end - self.highest;
+            if more > flow.limit.saturating_sub(flow.received) {
+                return Err(frame::FLOW_CONTROL_ERROR);
+            }
+            flow.received += more;
+            self.highest = end;
+        }
+        if ends {
+            self.ended = true;
+            self.size = end;
+        }
+        Ok(())
+    }
+
+    /// Checks a STREAM frame of `length` bytes at `offset` against the
+    /// limits. Nothing is taken yet: the caller takes what is `ready`
+    /// and says so with `took`.
+    pub fn check(&mut self, offset: u64, length: usize, ends: bool, flow: &mut Flow) -> Result<Take, u64> {
+        let end = match offset.checked_add(length as u64) {
+            Some(end) => end,
+            None => return Err(frame::FRAME_ENCODING_ERROR),
+        };
+        if self.reset {
+            // Its bytes are not wanted, but they still have to be within
+            // what the reset said.
+            if end > self.size || (ends && end != self.size) {
+                return Err(frame::FINAL_SIZE_ERROR);
+            }
+            return Ok(Take { skip: length, ready: false, old: true });
+        }
+        let known = self.ended;
+        self.reach(end, ends, flow)?;
+        if offset > self.next {
+            return Ok(Take { skip: 0, ready: false, old: false });
+        }
+        let skip = (self.next - offset) as usize;
+        if skip >= length {
+            // Nothing new, unless it says for the first time that the
+            // stream ends where what has been taken does.
+            let last = ends && end == self.next && !known;
+            return Ok(Take { skip: length, ready: last, old: !last });
+        }
+        Ok(Take { skip, ready: true, old: false })
+    }
+
+    /// Notes that `count` more bytes were taken in order.
+    pub fn took(&mut self, count: usize) {
+        self.next = self.next.saturating_add(count as u64);
+        if self.next > self.highest {
+            self.next = self.highest;
+        }
+    }
+
+    /// The peer gives the stream up at `size` bytes. What was not taken
+    /// counts as done with.
+    pub fn abandon(&mut self, size: u64, flow: &mut Flow) -> Result<(), u64> {
+        if self.reset {
+            if size != self.size {
+                return Err(frame::FINAL_SIZE_ERROR);
+            }
+            return Ok(());
+        }
+        self.reach(size, true, flow)?;
+        flow.consumed = flow.consumed.saturating_add(size - self.next);
+        self.reset = true;
+        Ok(())
+    }
+}
+
+/// How many separate runs of bytes each list below holds.
+pub const RUNS: usize = 8;
+
+// Where the end of a stream is, on its way out.
+/// The stream has not ended, or its end has not been sent.
+pub const OPEN: u8 = 0;
+pub const SENT: u8 = 1;
+pub const ACKED: u8 = 2;
+
+/// The half that sends. The caller keeps the stream's bytes from `base`
+/// on, and writes the frames. This keeps track of which bytes to write.
+pub struct Send {
+    /// Everything below this is acknowledged.
+    pub base: u64,
+    /// Everything below this has been sent at least once.
+    pub sent: u64,
+    /// The peer takes nothing at or past this.
+    pub limit: u64,
+    /// Bytes past `base` that are acknowledged, lowest first.
+    acked: [(u64, u64); RUNS],
+    ackeds: usize,
+    /// Bytes below `sent` that were lost, to be sent again, lowest first.
+    lost: [(u64, u64); RUNS],
+    losts: usize,
+    /// The end of the stream: whether it has gone, and where it is.
+    pub end: u8,
+    pub size: u64,
+}
+
+fn remove(runs: &mut [(u64, u64); RUNS], count: &mut usize, at: usize) {
+    let mut i = at;
+    while i + 1 < *count && i + 1 < RUNS {
+        runs[i] = runs[i + 1];
+        i += 1;
+    }
+    if *count > 0 {
+        *count -= 1;
+    }
+}
+
+/// Adds the bytes from `low` to `high` to runs kept in order, joining
+/// what touches. If there is no room for one more run, the two that lie
+/// closest are joined with what is between them, and the answer is true.
+fn add(runs: &mut [(u64, u64); RUNS], count: &mut usize, low: u64, high: u64) -> bool {
+    if low >= high {
+        return false;
+    }
+    if *count > RUNS {
+        *count = RUNS;
+    }
+    let mut low = low;
+    let mut high = high;
+    // Take out every run that touches the new one.
+    let mut i = 0;
+    while i < *count {
+        if runs[i].1 < low {
+            i += 1;
+        } else if runs[i].0 > high {
+            break;
+        } else {
+            if runs[i].0 < low {
+                low = runs[i].0;
+            }
+            if runs[i].1 > high {
+                high = runs[i].1;
+            }
+            remove(runs, count, i);
+        }
+    }
+    let mut joined = false;
+    if *count == RUNS {
+        // Make room: join the two runs with the least between them.
+        let mut best = 0;
+        let mut least = u64::MAX;
+        let mut j = 0;
+        while j + 1 < RUNS {
+            let between = runs[j + 1].0 - runs[j].1;
+            if between < least {
+                least = between;
+                best = j;
+            }
+            j += 1;
+        }
+        runs[best].1 = runs[best + 1].1;
+        remove(runs, count, best + 1);
+        joined = true;
+        // The new run may now touch the joined one.
+        if runs[best].0 <= high && runs[best].1 >= low {
+            if runs[best].0 < low {
+                low = runs[best].0;
+            }
+            if runs[best].1 > high {
+                high = runs[best].1;
+            }
+            remove(runs, count, best);
+        }
+    }
+    let mut at = 0;
+    while at < *count && runs[at].0 < low {
+        at += 1;
+    }
+    let mut j = *count;
+    while j > at {
+        runs[j] = runs[j - 1];
+        j -= 1;
+    }
+    runs[at] = (low, high);
+    *count += 1;
+    joined
+}
+
+/// Takes the bytes from `low` to `high` out of runs kept in order. A run
+/// cut in two needs room for one more: with none, the upper part is
+/// kept and the lower is not, which is why this is only for bytes that
+/// may be sent again without harm.
+fn cut(runs: &mut [(u64, u64); RUNS], count: &mut usize, low: u64, high: u64) {
+    if *count > RUNS {
+        *count = RUNS;
+    }
+    let mut i = 0;
+    while i < *count {
+        let (from, to) = runs[i];
+        if to <= low {
+            i += 1;
+        } else if from >= high {
+            break;
+        } else if from >= low && to <= high {
+            remove(runs, count, i);
+        } else if from < low && to > high {
+            runs[i] = (from, low);
+            if *count < RUNS {
+                let mut j = *count;
+                while j > i + 1 {
+                    runs[j] = runs[j - 1];
+                    j -= 1;
+                }
+                runs[i + 1] = (high, to);
+                *count += 1;
+            }
+            break;
+        } else if from < low {
+            runs[i] = (from, low);
+            i += 1;
+        } else {
+            runs[i] = (high, to);
+            break;
+        }
+    }
+}
+
+impl Send {
+    pub fn new(limit: u64) -> Send {
+        Send { base: 0, sent: 0, limit, acked: [(0, 0); RUNS], ackeds: 0, lost: [(0, 0); RUNS], losts: 0, end: OPEN, size: 0 }
+    }
+
+    /// Whether all of the stream, its end included, is acknowledged.
+    pub fn done(&self) -> bool {
+        self.end == ACKED && self.base == self.size
+    }
+
+    /// What to write next: an offset, a length and whether the stream
+    /// ends with it. `end` is how many bytes the stream has so far and
+    /// `ends` whether that is all of them. `room` is the most bytes a
+    /// frame can carry now, and `credit` the most bytes never sent
+    /// before that the connection may send. `None` if there is nothing
+    /// to write, or nothing that may be.
+    pub fn next(&self, end: u64, ends: bool, room: usize, credit: u64) -> Option<(u64, usize, bool)> {
+        let last = ends && self.end == OPEN;
+        if self.losts > 0 {
+            let (low, high) = self.lost[0];
+            let length = ((high - low).min(room as u64)) as usize;
+            if length > 0 {
+                return Some((low, length, last && low + length as u64 == end));
+            }
+            return None;
+        }
+        let most = end.min(self.limit).min(self.sent.saturating_add(credit));
+        if most > self.sent {
+            let length = ((most - self.sent).min(room as u64)) as usize;
+            if length > 0 {
+                return Some((self.sent, length, last && self.sent + length as u64 == end));
+            }
+            return None;
+        }
+        if last && self.sent == end {
+            // Only the end is left to say.
+            return Some((end, 0, true));
+        }
+        None
+    }
+
+    /// Notes that the bytes `next` named were written. Returns how many
+    /// of them were never sent before, which is what counts against the
+    /// connection's limit.
+    pub fn wrote(&mut self, offset: u64, length: usize, ends: bool) -> u64 {
+        let high = offset.saturating_add(length as u64);
+        cut(&mut self.lost, &mut self.losts, offset, high);
+        if ends {
+            self.end = SENT;
+            self.size = high;
+        }
+        if high > self.sent {
+            let fresh = high - self.sent.max(offset);
+            self.sent = high;
+            return fresh;
+        }
+        0
+    }
+
+    /// The peer has the bytes of a frame. Returns the new `base`, below
+    /// which the caller may forget the stream's bytes.
+    pub fn acknowledged(&mut self, offset: u64, length: usize, ends: bool) -> u64 {
+        let high = offset.saturating_add(length as u64).min(self.sent);
+        if ends && self.end == SENT && high == self.size {
+            self.end = ACKED;
+        }
+        cut(&mut self.lost, &mut self.losts, offset, high);
+        if high > self.base && offset < high {
+            if add(&mut self.acked, &mut self.ackeds, offset.max(self.base), high) {
+                // Two runs were joined for want of room, and what lay
+                // between them was not acknowledged: it is sent again.
+                self.again();
+            }
+            if self.ackeds > 0 && self.acked[0].0 <= self.base {
+                self.base = self.acked[0].1.max(self.base);
+                remove(&mut self.acked, &mut self.ackeds, 0);
+            }
+        }
+        self.base
+    }
+
+    /// For want of room to remember what was acknowledged out of order,
+    /// forget it: everything past `base` that was sent goes again.
+    fn again(&mut self) {
+        self.ackeds = 0;
+        self.losts = 0;
+        if self.sent > self.base {
+            self.lost[0] = (self.base, self.sent);
+            self.losts = 1;
+        }
+    }
+
+    /// The bytes of a frame were lost, and are to be sent again unless
+    /// the peer has them by another.
+    pub fn lose(&mut self, offset: u64, length: usize, ends: bool) {
+        if ends && self.end == SENT {
+            self.end = OPEN;
+        }
+        let mut low = offset.max(self.base);
+        let high = offset.saturating_add(length as u64).min(self.sent);
+        // What was acknowledged since is not lost.
+        let mut i = 0;
+        while i < self.ackeds && i < RUNS && low < high {
+            let (from, to) = self.acked[i];
+            if to <= low {
+                i += 1;
+                continue;
+            }
+            if from >= high {
+                break;
+            }
+            if from > low {
+                let _ = add(&mut self.lost, &mut self.losts, low, from);
+            }
+            low = to;
+            i += 1;
+        }
+        if low < high {
+            let _ = add(&mut self.lost, &mut self.losts, low, high);
+        }
+    }
+
+    /// Whether anything is waiting to be sent again.
+    pub fn owes(&self) -> bool {
+        self.losts > 0
+    }
+}

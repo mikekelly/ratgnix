@@ -1,0 +1,232 @@
+//! Transport parameters (RFC 9000 sections 7.4 and 18): what each side
+//! tells the other of its limits, in an extension of the TLS handshake.
+#![dialect(Rust)]
+
+use crate::packet::MAX_ID;
+use crate::wire::{self, Writer};
+
+const ORIGINAL_DESTINATION: u64 = 0x00;
+const IDLE_TIMEOUT: u64 = 0x01;
+const RESET_TOKEN: u64 = 0x02;
+const PAYLOAD_SIZE: u64 = 0x03;
+const MAX_DATA: u64 = 0x04;
+const STREAM_BIDI_LOCAL: u64 = 0x05;
+const STREAM_BIDI_REMOTE: u64 = 0x06;
+const STREAM_UNI: u64 = 0x07;
+const STREAMS_BIDI: u64 = 0x08;
+const STREAMS_UNI: u64 = 0x09;
+const ACK_EXPONENT: u64 = 0x0a;
+const MAX_ACK_DELAY: u64 = 0x0b;
+const NO_MIGRATION: u64 = 0x0c;
+const PREFERRED_ADDRESS: u64 = 0x0d;
+const ACTIVE_IDS: u64 = 0x0e;
+const INITIAL_SOURCE: u64 = 0x0f;
+const RETRY_SOURCE: u64 = 0x10;
+
+/// The TLS extension that carries them (RFC 9001 section 8.2).
+pub const EXTENSION: u16 = 0x39;
+
+/// What a client said of itself. The names are the client's: a stream
+/// that is `local` is one the client opened.
+pub struct Params {
+    /// How long the client lets the connection idle, in milliseconds.
+    /// Zero is for ever.
+    pub idle: u64,
+    /// The largest datagram it takes.
+    pub payload: u64,
+    /// How many bytes it takes on all streams together.
+    pub max_data: u64,
+    /// And on each stream: one of two ways that it opened, one of two
+    /// ways that the server opened, and one that only the server writes.
+    pub stream_bidi_local: u64,
+    pub stream_bidi_remote: u64,
+    pub stream_uni: u64,
+    /// How many streams the server may open, of two ways and of one.
+    pub streams_bidi: u64,
+    pub streams_uni: u64,
+    /// How its ACK frames scale their delay, and the longest it delays
+    /// one, in milliseconds.
+    pub ack_exponent: u64,
+    pub max_ack_delay: u64,
+    pub no_migration: bool,
+    /// How many connection IDs of the server's it keeps.
+    pub ids: u64,
+    /// The connection ID it says its first packet came from.
+    pub has_source: bool,
+    pub source: [u8; MAX_ID],
+    pub source_len: usize,
+}
+
+impl Params {
+    /// What a client that says nothing is taken to have said.
+    pub fn new() -> Params {
+        Params {
+            idle: 0,
+            payload: 65527,
+            max_data: 0,
+            stream_bidi_local: 0,
+            stream_bidi_remote: 0,
+            stream_uni: 0,
+            streams_bidi: 0,
+            streams_uni: 0,
+            ack_exponent: 3,
+            max_ack_delay: 25,
+            no_migration: false,
+            ids: 2,
+            has_source: false,
+            source: [0u8; MAX_ID],
+            source_len: 0,
+        }
+    }
+}
+
+/// A parameter that is one integer and nothing else.
+fn whole(value: &[u8]) -> Option<u64> {
+    let mut at = 0;
+    let found = wire::read(value, &mut at)?;
+    if at != value.len() {
+        return None;
+    }
+    Some(found)
+}
+
+/// Reads what a client sent. `None` is a TRANSPORT_PARAMETER_ERROR: a
+/// parameter that is cut short, given twice, out of its range, or one
+/// that only a server may send.
+pub fn read(data: &[u8]) -> Option<Params> {
+    let mut found = Params::new();
+    let mut seen = 0u32;
+    let mut at = 0;
+    while at < data.len() {
+        let id = wire::read(data, &mut at)?;
+        let length = wire::read(data, &mut at)?;
+        if length > (data.len() - at) as u64 {
+            return None;
+        }
+        let value = &data[at..at + length as usize];
+        at += length as usize;
+        if id > RETRY_SOURCE {
+            // Not one of this version's. Clients send some to see that
+            // servers ignore them.
+            continue;
+        }
+        if seen & 1 << id != 0 {
+            return None;
+        }
+        seen |= 1 << id;
+        match id {
+            ORIGINAL_DESTINATION | RESET_TOKEN | PREFERRED_ADDRESS | RETRY_SOURCE => return None,
+            NO_MIGRATION => {
+                if !value.is_empty() {
+                    return None;
+                }
+                found.no_migration = true;
+            }
+            INITIAL_SOURCE => {
+                if value.len() > MAX_ID {
+                    return None;
+                }
+                found.has_source = true;
+                found.source_len = value.len();
+                found.source[..value.len()].copy_from_slice(value);
+            }
+            _ => {
+                let number = whole(value)?;
+                match id {
+                    IDLE_TIMEOUT => found.idle = number,
+                    PAYLOAD_SIZE => {
+                        if number < 1200 {
+                            return None;
+                        }
+                        found.payload = number;
+                    }
+                    MAX_DATA => found.max_data = number,
+                    STREAM_BIDI_LOCAL => found.stream_bidi_local = number,
+                    STREAM_BIDI_REMOTE => found.stream_bidi_remote = number,
+                    STREAM_UNI => found.stream_uni = number,
+                    STREAMS_BIDI => {
+                        if number > 1 << 60 {
+                            return None;
+                        }
+                        found.streams_bidi = number;
+                    }
+                    STREAMS_UNI => {
+                        if number > 1 << 60 {
+                            return None;
+                        }
+                        found.streams_uni = number;
+                    }
+                    ACK_EXPONENT => {
+                        if number > 20 {
+                            return None;
+                        }
+                        found.ack_exponent = number;
+                    }
+                    MAX_ACK_DELAY => {
+                        if number >= 1 << 14 {
+                            return None;
+                        }
+                        found.max_ack_delay = number;
+                    }
+                    ACTIVE_IDS => {
+                        if number < 2 {
+                            return None;
+                        }
+                        found.ids = number;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Some(found)
+}
+
+/// What this server says of itself.
+pub struct Own<'a> {
+    /// The connection ID the client's first packet was sent to.
+    pub original: &'a [u8],
+    /// The connection ID this server's packets come from.
+    pub source: &'a [u8],
+    /// After a Retry, the connection ID that packet came from.
+    pub retried: bool,
+    pub retry: &'a [u8],
+    pub idle: u64,
+    pub payload: u64,
+    pub max_data: u64,
+    /// For each stream the client opens, of two ways and of one.
+    pub stream_bidi: u64,
+    pub stream_uni: u64,
+    pub streams_bidi: u64,
+    pub streams_uni: u64,
+}
+
+fn number(out: &mut Writer, id: u64, value: u64) {
+    out.int(id);
+    out.int(wire::size(value) as u64);
+    out.int(value);
+}
+
+fn bytes(out: &mut Writer, id: u64, value: &[u8]) {
+    out.int(id);
+    out.int(value.len() as u64);
+    out.put(value);
+}
+
+/// Writes the server's parameters. It never moves to another address and
+/// opens no stream of two ways, so it says nothing of those.
+pub fn write(out: &mut Writer, own: &Own) {
+    bytes(out, ORIGINAL_DESTINATION, own.original);
+    bytes(out, INITIAL_SOURCE, own.source);
+    if own.retried {
+        bytes(out, RETRY_SOURCE, own.retry);
+    }
+    number(out, IDLE_TIMEOUT, own.idle);
+    number(out, PAYLOAD_SIZE, own.payload);
+    number(out, MAX_DATA, own.max_data);
+    number(out, STREAM_BIDI_REMOTE, own.stream_bidi);
+    number(out, STREAM_UNI, own.stream_uni);
+    number(out, STREAMS_BIDI, own.streams_bidi);
+    number(out, STREAMS_UNI, own.streams_uni);
+    bytes(out, NO_MIGRATION, &[]);
+}

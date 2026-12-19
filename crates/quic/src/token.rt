@@ -1,0 +1,76 @@
+//! Tokens for Retry (RFC 9000 section 8.1): proof that a client is at
+//! the address it writes from, which costs the server no memory. A
+//! token says when it was made and which connection ID the client first
+//! wrote to, and is signed with a secret together with the address and
+//! the connection ID the client was told to write to next, so that it
+//! is good for nobody and nothing else.
+#![dialect(Rust)]
+
+use crate::packet::MAX_ID;
+use tls::hmac::Hmac;
+
+const TAG: usize = 16;
+/// The longest token.
+pub const MOST: usize = 8 + 1 + MAX_ID + TAG;
+/// The longest address signed.
+pub const ADDRESS: usize = 32;
+
+fn sign(secret: &[u8; 32], address: &[u8], local: &[u8], head: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::new(secret);
+    mac.update(&[address.len() as u8]);
+    mac.update(address);
+    mac.update(&[local.len() as u8]);
+    mac.update(local);
+    mac.update(head);
+    mac.finish()
+}
+
+/// Writes a token at `now`, in milliseconds, for a client at `address`
+/// that wrote to the connection ID `original` and is told to write to
+/// `local`. Returns its length, which is zero if any of them is too long.
+pub fn write(secret: &[u8; 32], address: &[u8], original: &[u8], local: &[u8], now: u64, out: &mut [u8; MOST]) -> usize {
+    if address.len() > ADDRESS || original.len() > MAX_ID || local.len() > MAX_ID {
+        return 0;
+    }
+    out[..8].copy_from_slice(&now.to_be_bytes());
+    out[8] = original.len() as u8;
+    let head = 9 + original.len();
+    out[9..head].copy_from_slice(original);
+    let tag = sign(secret, address, local, &out[..head]);
+    out[head..head + TAG].copy_from_slice(&tag[..TAG]);
+    head + TAG
+}
+
+/// Reads a token that came at `now` from `address` in a packet to the
+/// connection ID `local`. Returns the connection ID the client first
+/// wrote to and its length if the token is this server's, for that
+/// client, and no older than `age` milliseconds.
+pub fn read(secret: &[u8; 32], address: &[u8], local: &[u8], now: u64, age: u64, token: &[u8]) -> Option<([u8; MAX_ID], usize)> {
+    if address.len() > ADDRESS || local.len() > MAX_ID || token.len() < 9 + TAG || token.len() > MOST {
+        return None;
+    }
+    let length = token[8] as usize;
+    let head = 9 + length;
+    if length > MAX_ID || token.len() != head + TAG {
+        return None;
+    }
+    let tag = sign(secret, address, local, &token[..head]);
+    let mut differ = 0u8;
+    let mut i = 0;
+    while i < TAG {
+        differ |= tag[i] ^ token[head + i];
+        i += 1;
+    }
+    if differ != 0 {
+        return None;
+    }
+    let mut made = [0u8; 8];
+    made.copy_from_slice(&token[..8]);
+    let made = u64::from_be_bytes(made);
+    if made > now || now - made > age {
+        return None;
+    }
+    let mut original = [0u8; MAX_ID];
+    original[..length].copy_from_slice(&token[9..head]);
+    Some((original, length))
+}

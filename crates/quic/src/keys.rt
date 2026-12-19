@@ -1,0 +1,183 @@
+//! The keys that protect packets (RFC 9001 section 5).
+//!
+//! The first packets of a connection are protected with AES-128-GCM, under
+//! keys anyone can work out from the connection ID the client chose. They
+//! keep nothing secret and prove nothing: they only make sure that
+//! whoever answers has read the client's packet. Everything after is
+//! protected with the keys the TLS handshake agrees, and this server
+//! agrees only on ChaCha20-Poly1305.
+#![dialect(Rust)]
+
+use tls::aead;
+use tls::aes::Aes128;
+use tls::chacha20;
+use tls::gcm::Gcm;
+use tls::hmac;
+use tls::schedule;
+
+pub const TAG: usize = 16;
+/// How many bytes of a packet header protection is keyed by.
+pub const SAMPLE: usize = 16;
+
+/// The salt of QUIC version 1 (RFC 9001 section 5.2).
+const SALT: [u8; 20] = [
+    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+];
+
+/// The key and nonce every Retry packet of version 1 is signed with
+/// (RFC 9001 section 5.8).
+const RETRY_KEY: [u8; 16] = [0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e];
+const RETRY_NONCE: [u8; 12] = [0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb];
+
+/// The nonce of the packet with this number (RFC 9001 section 5.3).
+fn nonce(iv: &[u8; 12], number: u64) -> [u8; 12] {
+    let mut out = *iv;
+    let bytes = number.to_be_bytes();
+    let mut i = 0;
+    while i < 8 {
+        out[4 + i] ^= bytes[i];
+        i += 1;
+    }
+    out
+}
+
+fn mask5(block: &[u8]) -> [u8; 5] {
+    let mut mask = [0u8; 5];
+    if block.len() >= 5 {
+        mask.copy_from_slice(&block[..5]);
+    }
+    mask
+}
+
+/// One direction's keys for the first packets.
+pub struct First {
+    gcm: Gcm,
+    iv: [u8; 12],
+    hp: Aes128,
+}
+
+impl First {
+    fn new(secret: &[u8; 32]) -> First {
+        let mut key = [0u8; 16];
+        let mut iv = [0u8; 12];
+        let mut hp = [0u8; 16];
+        let _ = hmac::expand_label(secret, b"quic key", b"", &mut key);
+        let _ = hmac::expand_label(secret, b"quic iv", b"", &mut iv);
+        let _ = hmac::expand_label(secret, b"quic hp", b"", &mut hp);
+        First { gcm: Gcm::new(&key), iv, hp: Aes128::new(&hp) }
+    }
+
+    /// What hides the packet number and the low bits of the first byte.
+    pub fn mask(&self, sample: &[u8; SAMPLE]) -> [u8; 5] {
+        mask5(&self.hp.encrypt(sample))
+    }
+
+    /// Encrypts `data` where it is and returns the tag that goes after it.
+    pub fn seal(&self, number: u64, header: &[u8], data: &mut [u8]) -> [u8; TAG] {
+        self.gcm.seal(&nonce(&self.iv, number), header, data)
+    }
+
+    /// Checks `tag` and, only if it is right, decrypts `data` where it is.
+    pub fn open(&self, number: u64, header: &[u8], data: &mut [u8], tag: &[u8]) -> bool {
+        self.gcm.open(&nonce(&self.iv, number), header, data, tag)
+    }
+}
+
+/// The keys of the first packets of a connection whose client first wrote
+/// to the connection ID `destination`: the client's, then the server's.
+pub fn first(destination: &[u8]) -> (First, First) {
+    let initial = hmac::extract(&SALT, destination);
+    let client = schedule::label(&initial, b"client in", b"");
+    let server = schedule::label(&initial, b"server in", b"");
+    (First::new(&client), First::new(&server))
+}
+
+/// One direction's keys from a traffic secret of the TLS handshake.
+pub struct Keys {
+    pub set: bool,
+    secret: [u8; 32],
+    key: [u8; 32],
+    iv: [u8; 12],
+    hp: [u8; 32],
+}
+
+impl Keys {
+    pub fn off() -> Keys {
+        Keys { set: false, secret: [0u8; 32], key: [0u8; 32], iv: [0u8; 12], hp: [0u8; 32] }
+    }
+
+    pub fn new(secret: &[u8; 32]) -> Keys {
+        let mut key = [0u8; 32];
+        let mut iv = [0u8; 12];
+        let mut hp = [0u8; 32];
+        let _ = hmac::expand_label(secret, b"quic key", b"", &mut key);
+        let _ = hmac::expand_label(secret, b"quic iv", b"", &mut iv);
+        let _ = hmac::expand_label(secret, b"quic hp", b"", &mut hp);
+        Keys { set: true, secret: *secret, key, iv, hp }
+    }
+
+    /// The keys that follow these when either side updates them (RFC 9001
+    /// section 6). What protects the header stays as it was.
+    pub fn next(&self) -> Keys {
+        let secret = schedule::label(&self.secret, b"quic ku", b"");
+        let mut key = [0u8; 32];
+        let mut iv = [0u8; 12];
+        let _ = hmac::expand_label(&secret, b"quic key", b"", &mut key);
+        let _ = hmac::expand_label(&secret, b"quic iv", b"", &mut iv);
+        Keys { set: self.set, secret, key, iv, hp: self.hp }
+    }
+
+    /// Forgets the keys.
+    pub fn clear(&mut self) {
+        *self = Keys::off();
+    }
+
+    pub fn mask(&self, sample: &[u8; SAMPLE]) -> [u8; 5] {
+        let counter = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&sample[4..]);
+        let mut block = [0u8; 64];
+        chacha20::block(&self.hp, counter, &nonce, &mut block);
+        mask5(&block)
+    }
+
+    pub fn seal(&self, number: u64, header: &[u8], data: &mut [u8]) -> [u8; TAG] {
+        aead::seal(&self.key, &nonce(&self.iv, number), header, data)
+    }
+
+    pub fn open(&self, number: u64, header: &[u8], data: &mut [u8], tag: &[u8]) -> bool {
+        self.set && aead::open(&self.key, &nonce(&self.iv, number), header, data, tag)
+    }
+}
+
+/// Signs Retry packets (RFC 9001 section 5.8), so that a client can tell
+/// one that answers its own packet from one made by somebody who has not
+/// seen it.
+pub struct Retry {
+    gcm: Gcm,
+}
+
+/// The longest Retry packet signed, without its tag.
+pub const RETRY: usize = 160;
+
+impl Retry {
+    pub fn new() -> Retry {
+        Retry { gcm: Gcm::new(&RETRY_KEY) }
+    }
+
+    /// The tag for `packet`, a Retry packet without one, that answers a
+    /// packet sent to the connection ID `original`. `None` if either is
+    /// longer than any this server makes.
+    pub fn tag(&self, original: &[u8], packet: &[u8]) -> Option<[u8; TAG]> {
+        if original.len() > 20 || packet.len() > RETRY {
+            return None;
+        }
+        let mut signed = [0u8; 1 + 20 + RETRY];
+        signed[0] = original.len() as u8;
+        signed[1..1 + original.len()].copy_from_slice(original);
+        let end = 1 + original.len() + packet.len();
+        signed[1 + original.len()..end].copy_from_slice(packet);
+        let mut nothing = [0u8; 0];
+        Some(self.gcm.seal(&RETRY_NONCE, &signed[..end], &mut nothing))
+    }
+}

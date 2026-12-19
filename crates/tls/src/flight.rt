@@ -108,7 +108,9 @@ impl Flight {
 
     /// Reads `scratch`, which is one whole ClientHello and nothing else.
     /// `second` says that it answers a HelloRetryRequest, and `quic` that
-    /// the handshake is carried by QUIC.
+    /// the handshake is carried by QUIC. There a hello must also have no
+    /// session ID (RFC 9001 section 8.4), which is the caller's to see,
+    /// since it is the transport's error and not this handshake's.
     ///
     /// Returns an alert, or zero and a length. A length that is not zero
     /// is that of a HelloRetryRequest written to `message`, for the caller
@@ -126,11 +128,6 @@ impl Flight {
         }
         if !quic && found.quic {
             return (record::UNSUPPORTED_EXTENSION, 0);
-        }
-        // A session ID asks for the compatibility mode, which QUIC has no
-        // use for (RFC 9001 section 8.4).
-        if quic && found.session != found.session_end {
-            return (record::ILLEGAL_PARAMETER, 0);
         }
         if second {
             // The second hello has to bring the share that was asked for.

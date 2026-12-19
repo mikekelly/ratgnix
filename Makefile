@@ -4,11 +4,11 @@ RATTLE ?= ../rattle/rattle
 OUT ?= build
 BAZEL ?= bazel
 
-.PHONY: all check dev fast h1check h2check tlscheck test loadgen
+.PHONY: all check dev fast h1check h2check tlscheck quiccheck test loadgen
 all: check
 
 check:
-	$(BAZEL) build //:ratgnix //tools/h1check //tools/h2check //tools/tlscheck
+	$(BAZEL) build //:ratgnix //tools/h1check //tools/h2check //tools/tlscheck //tools/quiccheck
 
 libs := $(RATTLE)/library
 inputs := core=$(libs)/core/src/lib.rt \
@@ -22,6 +22,7 @@ inputs := core=$(libs)/core/src/lib.rt \
 crates := http=crates/http/src/lib.rt,core,std \
           h2=crates/h2/src/lib.rt,core,std,http
 secure := tls=crates/tls/src/lib.rt,core,std
+quic := quic=crates/quic/src/lib.rt,core,std,tls
 
 fast: flags = -O3 --whole-program
 dev fast:
@@ -49,12 +50,18 @@ tlscheck:
 		--library-crates core,os,access,heap,global,alloc,std \
 		--output $(OUT)/tlscheck $(inputs) $(secure) tlscheck=tools/tlscheck/src/main.rt,core,std,tls
 
-# Runs the suite against the unproved build. Set RATGNIX, H1CHECK, H2CHECK and
-# TLSCHECK to test other executables, such as the ones `make check` leaves in
-# bazel-bin.
-test: dev h1check h2check tlscheck
+quiccheck:
+	mkdir -p $(OUT)
+	$(RATTLE)/build/rattle build --unproved $(QUICFLAGS) --crate-name quiccheck \
+		--library-crates core,os,access,heap,global,alloc,std \
+		--output $(OUT)/quiccheck $(inputs) $(secure) $(quic) quiccheck=tools/quiccheck/src/main.rt,core,std,tls,quic
+
+# Runs the suite against the unproved build. Set RATGNIX, H1CHECK, H2CHECK,
+# TLSCHECK and QUICCHECK to test other executables, such as the ones
+# `make check` leaves in bazel-bin.
+test: dev h1check h2check tlscheck quiccheck
 	RATGNIX=$(abspath $(OUT))/ratgnix-dev H1CHECK=$(abspath $(OUT))/h1check H2CHECK=$(abspath $(OUT))/h2check \
-		TLSCHECK=$(abspath $(OUT))/tlscheck \
+		TLSCHECK=$(abspath $(OUT))/tlscheck QUICCHECK=$(abspath $(OUT))/quiccheck \
 		python3 -m unittest discover -s tests $(TESTFLAGS)
 
 # A small load generator for tools/bench.py. See its first lines.
