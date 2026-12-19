@@ -54,7 +54,11 @@ http {
         location /empty204 { return 204; }
         location /empty205 { return 205; }
         location /empty304 { return 304; }
-        location /echo/preserve/ { proxy_pass http://solo; proxy_set_header Host $http_host; }
+        location /echo/preserve/ {
+            proxy_pass http://solo;
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Forwarded-Host $http_host;
+        }
         location /gone { return 410; }
     }
     server {
@@ -132,6 +136,10 @@ class Forwarding(ProxyCase):
         seen = self.echo(request(headers=[("X-Forwarded-For", "203.0.113.9"), ("X-Forwarded-For", "198.51.100.2")]))
         values = [value for name, value in seen["headers"] if name.lower() == "x-forwarded-for"]
         self.assertEqual(values, ["203.0.113.9, 198.51.100.2, 127.0.0.1"])
+
+    def test_forwarded_for_skips_empty_values(self):
+        seen = self.echo(request(headers=[("X-Forwarded-For", ""), ("X-Forwarded-For", "  ")]))
+        self.assertEqual([v for n, v in seen["headers"] if n.lower() == "x-forwarded-for"], ["127.0.0.1"])
 
     def test_default_host_is_the_upstream(self):
         seen = self.echo(request(target="/pool/echo"))
@@ -215,6 +223,12 @@ class Forwarding(ProxyCase):
     def test_absolute_form_replaces_host_when_preserving_the_port(self):
         seen = self.echo(request(target="http://example.test:81/echo/preserve/echo", host="ignored.test:82"))
         self.assertEqual([v for n, v in seen["headers"] if n.lower() == "host"], ["example.test:81"])
+        self.assertEqual([v for n, v in seen["headers"] if n.lower() == "x-forwarded-host"], ["example.test:81"])
+
+    def test_normalized_route_preserves_original_target(self):
+        self.assertEqual(self.exchange(request(target="/x%2F%2e%2e//healthz?check=1")).body, b"ok\n")
+        raw = "/echo//a%2Fb/./c?query=%25"
+        self.assertEqual(self.echo(request(target=raw))["target"], raw)
 
     def test_no_body_statuses(self):
         with Client(self.port) as client:

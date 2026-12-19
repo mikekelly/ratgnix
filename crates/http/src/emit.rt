@@ -136,8 +136,7 @@ fn value_of(writer: &mut Writer, head: &[u8], request: &Request, set: &Set, valu
         V_HOST => lowered(writer, host_only(request.authority.of(head))),
         // An absolute target supersedes the received Host even when
         // preserving the spelling and port (RFC 9112 section 3.2.2).
-        V_HTTP_HOST if crate::chars::same(&set.name, b"host") => writer.put(request.authority.of(head)),
-        V_HTTP_HOST => writer.put(request.host_field.of(head)),
+        V_HTTP_HOST => writer.put(request.authority.of(head)),
         V_PROXY_HOST => writer.put(values.proxy_host),
         V_REMOTE_ADDR => writer.put(values.remote_addr),
         V_SCHEME => writer.put(values.scheme),
@@ -145,7 +144,7 @@ fn value_of(writer: &mut Writer, head: &[u8], request: &Request, set: &Set, valu
             let mut i = 0;
             // `count` is public, so it is held to the array's length.
             while i < request.count && i < MAX_FIELDS {
-                if request.fields[i].kind == FORWARDED_FOR {
+                if request.fields[i].kind == FORWARDED_FOR && request.fields[i].value.len() != 0 {
                     writer.put(request.fields[i].value.of(head));
                     writer.put(b", ");
                 }
@@ -159,12 +158,10 @@ fn value_of(writer: &mut Writer, head: &[u8], request: &Request, set: &Set, valu
 
 /// Whether a variable's value is empty for this request, so that the field
 /// is left out, as an empty literal's is.
-fn is_empty(head: &[u8], request: &Request, set: &Set) -> bool {
+fn is_empty(request: &Request, set: &Set) -> bool {
     match set.variable {
         V_LITERAL => set.text.is_empty(),
-        V_HOST => request.authority.len() == 0,
-        V_HTTP_HOST if crate::chars::same(&set.name, b"host") => request.authority.len() == 0,
-        V_HTTP_HOST => request.host_field.len() == 0,
+        V_HOST | V_HTTP_HOST => request.authority.len() == 0,
         _ => false,
     }
 }
@@ -224,7 +221,7 @@ pub fn request(
     i = 0;
     while i < sets.len() {
         let set = &sets[i];
-        if !is_empty(head, request, set) {
+        if !is_empty(request, set) {
             writer.put(&set.name);
             writer.put(b": ");
             value_of(writer, head, request, set, values);

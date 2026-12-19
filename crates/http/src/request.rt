@@ -286,13 +286,15 @@ pub fn parse(head: &[u8], out: &mut Request) -> u16 {
 
 /// Writes the path that routing sees: percent escapes decoded, `.` and `..`
 /// segments resolved and repeated slashes merged. Returns its length, or
-/// `None` for a malformed escape, an encoded NUL, or a path that climbs above
+/// `None` for a bad escape, a control, a backslash, or a path that climbs above
 /// the root. `out` must be at least as long as `path`, plus one: if it is
 /// shorter, the result is `None` once a byte doesn't fit.
-pub fn normalize(path: &[u8], out: &mut [u8]) -> Option<usize> {
+pub fn normalize(path: &[u8], out: &mut [u8]) -> Option<usize>
+    ensures { elim result [ Some kept ↦ kept ≤ length out.old | None ↦ ⊤ ] }
+{
     let length = path.len();
     let mut used = 0usize;
-    if out.len() == 0 {
+    if out.len() == 0 || (length > 0 && path[0] != b'/') {
         return None;
     }
     out[0] = b'/';
@@ -314,10 +316,10 @@ pub fn normalize(path: &[u8], out: &mut [u8]) -> Option<usize> {
             // Both are hexadecimal digits, so this is `high * 16 + low`. The
             // shift can't overflow, whatever `hex_value` returns.
             byte = (chars::hex_value(high) << 4) | chars::hex_value(low);
-            if byte == 0 {
-                return None;
-            }
             i += 2;
+        }
+        if byte < 0x20 || byte == 0x7f || byte == b'\\' {
+            return None;
         }
         if byte == b'/' {
             // Close the segment that just ended.

@@ -276,6 +276,13 @@ class Bodies(unittest.TestCase):
         found = check("body", b"anything at all", "close", "0", "4")
         self.assertEqual((found["state"], found["data"]), (b"0", b"anything at all"))
 
+    def test_chunked_length_is_independent_of_unused_argument(self):
+        raw = b"3\r\nhey\r\n0\r\n\r\nnext"
+        for length in ("0", "1", "18446744073709551615"):
+            found = check("body", raw, "chunked", length, "1")
+            self.assertEqual((found["state"], found["data"], int(found["consumed"])),
+                             (b"1", b"hey", len(raw) - 4), length)
+
 
 class Paths(unittest.TestCase):
     def test_normalize(self):
@@ -295,6 +302,11 @@ class Paths(unittest.TestCase):
             (b"/%2e%2e", b"refused"),
             (b"/%2E./a", b"refused"),
             (b"/a%00", b"refused"),
+            (b"/a%1f", b"refused"),
+            (b"/a%20b", b"/a b"),
+            (b"/a%7f", b"refused"),
+            (b"/a%5Cb", b"refused"),
+            (b"/a\\b", b"refused"),
             (b"/a%", b"refused"),
             (b"/a%4", b"refused"),
             (b"/a%zz", b"refused"),

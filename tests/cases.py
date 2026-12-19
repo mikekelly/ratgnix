@@ -13,7 +13,8 @@ BAD_BODY = {
 }
 
 # The cases whose head parses and whose path is refused when it is normalized.
-BAD_PATH = {"above the root", "encoded above the root", "encoded NUL", "bad escape"}
+BAD_PATH = {"above the root", "encoded above the root", "encoded NUL", "bad escape",
+            "encoded controls", "encoded DEL", "encoded backslash", "backslash"}
 
 REJECTED = [
     # (what, request bytes, status)
@@ -65,6 +66,10 @@ REJECTED = [
     ("above the root", b"GET /../echo HTTP/1.1\r\nHost: a\r\n\r\n", 400),
     ("encoded above the root", b"GET /a/%2e%2e/%2E%2E/echo HTTP/1.1\r\nHost: a\r\n\r\n", 400),
     ("encoded NUL", b"GET /echo%00 HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+    ("encoded controls", b"GET /echo%0d%0a HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+    ("encoded DEL", b"GET /echo%7F HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+    ("encoded backslash", b"GET /echo%5cfoo HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+    ("backslash", b"GET /echo\\foo HTTP/1.1\r\nHost: a\r\n\r\n", 400),
     ("bad escape", b"GET /echo%zz HTTP/1.1\r\nHost: a\r\n\r\n", 400),
     ("long target", b"GET /" + b"a" * 8200 + b" HTTP/1.1\r\nHost: a\r\n\r\n", 414),
     ("long head", b"GET /echo HTTP/1.1\r\nHost: a\r\n" + b"X-Pad: " + b"a" * 4000 + b"\r\n" + (b"X-Pad: " + b"b" * 4000 + b"\r\n") * 4 + b"\r\n", 431),

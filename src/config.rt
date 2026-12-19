@@ -6,6 +6,7 @@
 use crate::sys::Address;
 use http::emit::{self, Set};
 use http::head;
+use http::request;
 
 /// Capacity of each relay buffer, including headers added by the proxy.
 pub const BUFFER: usize = 32768;
@@ -790,6 +791,15 @@ fn server(parser: &mut Parser, line: usize) -> Result<Server, String> {
                 let path = plain(&arguments[arguments.len() - 1], at)?;
                 if path.is_empty() || path[0] != b'/' {
                     return fail(at, "a location starts with '/'");
+                }
+                // Compare the configured spelling with the same path the
+                // worker will match. Never silently rewrite a deny rule.
+                if path.len() > request::MAX_TARGET || path.iter().any(|&b| b == b'?' || b == b'#' || b == b'%') {
+                    return fail(at, "a location needs a literal path of at most 8192 bytes without '?', '#' or '%'");
+                }
+                let mut normalized = [0u8; request::MAX_TARGET + 1];
+                if request::normalize(path, &mut normalized) != Some(path.len()) || &normalized[..path.len()] != path {
+                    return fail(at, "a location must be a normalized path");
                 }
                 if locations.iter().any(|l| l.exact == exact && l.path == path) {
                     return fail(at, "duplicate location");

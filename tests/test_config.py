@@ -64,6 +64,15 @@ class Config(unittest.TestCase):
                 self.check("http { server { listen 8080; location / { proxy_pass http://127.0.0.1; %s; } } }" % directive)
         self.check("http { server { listen 8080; add_header Transfer-Encoding chunked; } }")
 
+    def test_locations_use_normalized_paths(self):
+        for path in ("/x/../admin", "/a//b", "/.", "/a/./", "/..", "/a/..", "/a?b", "/a#b",
+                     "/a%2fb", "/a\\\\b", "/a\\rb", "/" + "a" * 8192):
+            for prefix in ("", "= "):
+                with self.subTest(path=path[:32], prefix=prefix):
+                    self.check('http { server { listen 8080; location %s"%s" { return 403; } } }' % (prefix, path))
+        for path in ("/", "/admin/", "/a/.b/.../x", "/" + "a" * 8191):
+            self.check('http { server { listen 8080; location "%s" { return 200; } } }' % path, valid=True)
+
     def test_unsendable_local_replies(self):
         for directive in (
             'return 200 "%s";' % ("x" * 32768),
