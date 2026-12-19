@@ -688,5 +688,36 @@ class Limits(Live):
         self.assertEqual(self.proxy.wait(), 0)
 
 
+class Fuzz(Live):
+    def test_frames_of_every_kind_leave_the_proxy_answering(self):
+        import importlib.util
+        import os
+        import random
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "h2fuzz.py")
+        spec = importlib.util.spec_from_file_location("h2fuzz", path)
+        fuzz = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fuzz)
+        self.start(slots=64, server="client_header_timeout 2s; client_body_timeout 2s; send_timeout 2s; keepalive_timeout 2s;")
+        rng = random.Random(int(os.environ.get("H2FUZZ_SEED", "7")))
+        for index in range(int(os.environ.get("H2FUZZ_ROUNDS", "300"))):
+            fuzz.one(self.port, rng)
+            self.assertTrue(self.proxy.alive(), "the proxy died at round %d" % index)
+        # Whatever was left half done is given up within the timeouts, and
+        # every slot comes back.
+        deadline = time.time() + 20
+        while True:
+            try:
+                connection = Connection(self.port)
+                streams = [connection.get(b"/slow/50") for _ in range(20)]
+                bodies = [connection.wait(stream).body for stream in streams]
+                connection.close()
+                if bodies == [b"slow\n"] * 20:
+                    break
+            except (Closed, OSError, TimeoutError, AssertionError):
+                pass
+            self.assertLess(time.time(), deadline, "the proxy never recovered its slots")
+            time.sleep(0.2)
+
+
 if __name__ == "__main__":
     unittest.main()

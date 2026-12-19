@@ -11,7 +11,7 @@ The target is a proxy that accepts HTTP/1.1, HTTP/2 and HTTP/3 from untrusted cl
 * [Readiness review](docs/readiness.md) gives the release decision, reproduced defects, proof limits and operational checks.
 * [Build log](docs/log.md) records the work as it happens, including the benchmark workloads chosen before tuning.
 
-**Status.** This is a research prototype. The HTTP/1.1 proxy streams bodies in both directions and supports keep-alive, weighted round robin, `least_conn`, failure marks, retries, timeouts, multiple workers and graceful stop. The HTTP/2 codec and translator have their own test harness. A complete HTTP/2 listener, TLS, HTTP/3 and access logging are outstanding. The checked build covers specific contracts, including no panics in the HTTP/1 core. The server-wide no-panic goal is open. The [build log](docs/log.md) records preliminary measurements.
+**Status.** This is a research prototype. The HTTP/1.1 proxy streams bodies in both directions and supports keep-alive, weighted round robin, `least_conn`, failure marks, retries, timeouts, multiple workers and graceful stop. HTTP/2 is served on plain listeners by prior knowledge, with streams mapped onto the same exchange code, flow control in both directions and limits on resets, empty frames and dribbled windows. TLS (and with it HTTP/2 by ALPN), HTTP/3 and access logging are outstanding. The checked build covers specific contracts, including no panics in the HTTP/1 core. The server-wide no-panic goal is open. The [build log](docs/log.md) records preliminary measurements.
 
 ## Building
 

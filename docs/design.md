@@ -66,7 +66,7 @@ http {
 | upstream | `keepalive N` | 0 | Idle upstream connections kept per worker for this group, 0–1,024. |
 | server | `listen [IP:]PORT [ssl \| quic] [default_server]` | | A TCP listener, a TLS listener, or a UDP listener for HTTP/3. `reuseport` is accepted and always on. At most 16 listeners. |
 | server | `server_name NAME …` | | Exact names and `*.suffix` wildcards, matched without case. The first server on a listener is its default. |
-| server | `http2 on \| off` | off | Offer `h2` by ALPN on `ssl` listeners. On plain listeners, accept the HTTP/2 preface. |
+| server | `http2 on \| off` | off | On a plain listener, serve a connection that opens with the HTTP/2 preface as HTTP/2. The listener's default server decides for the listener. Offering `h2` by ALPN waits for TLS. |
 | server | `ssl_certificate FILE`, `ssl_certificate_key FILE` | | A PEM chain and its ECDSA P-256 private key. Required with `ssl` or `quic`. |
 | server | `ssl_protocols TLSv1.3` | TLSv1.3 | Accepted only with this value. |
 | server | `client_max_body_size SIZE` | 1m | Largest request body. 0 removes the limit. |
@@ -133,7 +133,21 @@ A [205 response](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.6) mus
 
 ### HTTP/2 and HTTP/3 acceptance
 
-A request must satisfy [RFC 9113 §8](https://www.rfc-editor.org/rfc/rfc9113#section-8) or [RFC 9114 §4](https://www.rfc-editor.org/rfc/rfc9114#section-4): pseudo-header fields first and exactly once each, lowercase names, no connection-specific fields, `te` only as `trailers`, no CR, LF or NUL in any value, and a `content-length` equal to the bytes of data. A malformed request resets its stream with a protocol error and never reaches a backend. `cookie` fields are joined with `; `. The body goes to the backend with `Content-Length` when one was declared, and chunked otherwise.
+A request must satisfy [RFC 9113 §8](https://www.rfc-editor.org/rfc/rfc9113#section-8) or [RFC 9114 §4](https://www.rfc-editor.org/rfc/rfc9114#section-4): pseudo-header fields first and exactly once each, lowercase names, no connection-specific fields, `te` only as `trailers`, and no CR, LF or NUL in any value. A malformed request resets its stream with a protocol error and never reaches a backend. `cookie` fields are joined with `; `. The body goes to the backend with `Content-Length` when one was declared, and chunked otherwise. A declared length is enforced while the stream is open: no byte past it is forwarded, and a body that ends short resets the stream and discards the backend connection, so the backend never takes a cut body for a whole one. Once the declared bytes have been forwarded and the response is complete, the stream is closed, with `NO_ERROR` if the client has not ended it, and later frames for it are discarded unexamined. Request trailers are checked and dropped.
+
+### HTTP/2 connections
+
+An HTTP/2 connection is one slot that reads and writes frames. Each stream is another client slot with no socket of its own. The stream's input buffer receives the request as an HTTP/1.1 head, written from the validated header list, followed by the body bytes from `DATA` frames. From there the exchange with a backend is the same code path as for an HTTP/1 client. A response is staged in the stream's output buffer and moved to the connection's output as whole frames, as far as the client's flow-control windows and the output buffer's free space allow.
+
+- **Memory.** A connection holds a session of about 28 KiB (the HPACK table and a buffer for a header block that spans frames), touched on first use. A stream holds two 32 KiB buffers like any client. The stream window of 16 KiB is half a buffer, so the largest head and a full window fit together. This caps upload throughput per stream at one window per round trip, a known cost of the fixed buffers.
+- **Order.** Frames are appended to the connection's output whole or not at all. Streams leave 4 KiB of the output free for frames that cannot wait: resets, acknowledgements and `GOAWAY`. No new frame is read while less than 2 KiB is free, so a client that does not read its answers stops being read.
+- **Fairness.** Streams waiting for output space or for the connection's window are kept in a ring and woken one at a time, starting after the stream served last. One frame from the client buys at most one step of work.
+- **Errors.** A connection error sends `GOAWAY`, drops every stream of the connection and closes once the frame is written. Frames for a stream that has already closed are counted against the connection's window and discarded. A stream that fails after part of its response has been sent is reset with `INTERNAL_ERROR`. A response that fails before any of it has left the stream's buffer is replaced by a `502` or `504`.
+- **Timers.** The connection has a deadline for output the client does not read (`send_timeout`), for a preface, frame or header block that does not finish (`client_header_timeout`, not extended by partial progress), and for having no open stream (`keepalive_timeout`, not extended by `PING`). Each stream keeps the timers of an HTTP/1 exchange.
+- **Stopping.** `SIGTERM` sends `GOAWAY` with `NO_ERROR`. Open streams finish, and the connection closes with the last of them.
+
+Not done: priorities are read and ignored, request trailers are dropped, backend trailers are dropped, and there is no `Upgrade: h2c`, server push or extended `CONNECT`.
+
 
 ## State and resource limits
 
@@ -144,17 +158,21 @@ All HTTP/1 slots and relay buffer capacity are reserved before the first `accept
 | Limit | Value | When reached |
 | --- | ---: | --- |
 | Connections per worker | `worker_connections`, half of them clients | Stop accepting. New TCP connections wait in the kernel's backlog, and new QUIC handshakes are dropped. |
-| Memory per worker | `worker_connections` × 64 KiB of HTTP/1 relay buffers plus metadata, stacks and runtime overhead | — |
+| Memory per worker | `worker_connections` × 64 KiB of relay buffers, and about 28 KiB for each of `worker_connections` / 2 HTTP/2 sessions where a listener takes HTTP/2, plus metadata, stacks and runtime overhead | — |
 | File descriptors | The process's limit, which Rattle can neither read nor raise. Use the `-t` estimate plus headroom for inherited and temporary descriptors. | Stop accepting until a connection closes, or `503` when a backend socket can't be made |
 | Request or response head | 16 KiB, 100 fields | `431` to a client, `502` for a backend |
 | Buffers | Two of 32 KiB for each busy connection, one per direction | Stop reading the faster side |
 | Interim responses from a backend | 8 per request | `502` |
 | Declared lengths | Never an allocation size | — |
 | Pipelined HTTP/1 requests | One in flight; later bytes wait in the head buffer | Stop reading the client |
-| HTTP/2 concurrent streams | 128 | `REFUSED_STREAM` |
-| HTTP/2 header list, frame, table | 16 KiB, 16,384, 4,096 | Stream or connection error |
-| HTTP/2 frames that force a reply or a reset | A budget per connection that refills with completed exchanges † | `GOAWAY` with `ENHANCE_YOUR_CALM` |
-| HTTP/2 header block | One head buffer across `HEADERS` and `CONTINUATION` | `COMPRESSION_ERROR` or `431` |
+| HTTP/2 concurrent streams | 128 for each connection. Each stream takes a client slot, so fewer when the worker is full. | `REFUSED_STREAM` |
+| HTTP/2 request body held for a stream | 16 KiB, the stream's window, returned as the body moves to the backend | The client waits for window. Past its window, `FLOW_CONTROL_ERROR` on the stream. |
+| HTTP/2 frame, HPACK table | 16,384 and 4,096 bytes | `FRAME_SIZE_ERROR` or `COMPRESSION_ERROR` on the connection |
+| HTTP/2 header list and header block | 16 KiB and 128 fields decoded. 16 KiB and 64 frames across `HEADERS` and `CONTINUATION`. | `GOAWAY` with `ENHANCE_YOUR_CALM`, since a block that is not decoded to its end leaves the HPACK table out of step |
+| HTTP/2 streams reset or malformed | 100, plus two for each exchange that completes | `GOAWAY` with `ENHANCE_YOUR_CALM` |
+| HTTP/2 frames that carry no request data | Eight bytes received for each byte of header block or body in either direction, plus 512 KiB | `GOAWAY` with `ENHANCE_YOUR_CALM` |
+| HTTP/2 `DATA` frames cut under 256 bytes by the client's window | 1,000, plus one for each KiB carried | `GOAWAY` with `ENHANCE_YOUR_CALM` |
+| HTTP/2 requests per connection | `keepalive_requests` | `GOAWAY` with `NO_ERROR`. Open streams finish. |
 | QUIC bytes sent to an unvalidated address | 3 × bytes received | Wait for the client |
 | QUIC handshakes in progress per worker | A quarter of the slots † | Answer with `Retry` |
 | QUIC streams, datagram size | 128 request streams, 1,200 bytes † | The client waits for stream credit |
