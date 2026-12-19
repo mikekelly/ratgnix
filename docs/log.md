@@ -552,3 +552,13 @@ The second agent reviewed `main` at `8dc5b46` and listed fourteen faults as seri
 - `Served.test_bytes_of_a_hello_that_come_again_change_nothing` failed on the old code with a decode error.
 - `Limits.test_handshakes_under_pressure` has the token from another port. It passed before any change, which is the point.
 - `Served.test_more_gaps_than_are_remembered` loses every other packet of a flight through the whole server. It passed before the fix too, and is kept for what it covers.
+
+### Two of the lesser ones
+
+- **A client that says it speaks HTTP/2 only after the proxy was told to stop** was served until `worker_shutdown_timeout`: it had not been a connection of that kind when the others were told to go. It is now told as its preface is read, and takes no stream. `Limits.test_a_preface_that_comes_as_the_proxy_stops` got no `GOAWAY` on the code before.
+- **An empty datagram ended a worker's turn at its socket**, and the datagrams behind it waited for the next turn. Anyone can send one. It is now stepped over. Nothing was lost before, only slowed, so no test tells the two apart: `Datagrams.test_what_is_not_a_client_s_first_datagram` already had an empty datagram among its others.
+- Looked at and left as they are:
+  - A datagram the kernel would not take is counted as sent and then as lost, as if the path had dropped it.
+  - A certificate chain of more than about 2.6 KiB waits for the client's next packet, since a server may send three times what it has received before it knows the address. Clients send again.
+  - Bytes of datagrams that do not open still count towards that limit. RFC 9000, section 8.1, says they must.
+  - A client that leaves a stream number out and never uses it stops being heard 256 streams later, where RFC 9000 has the lower streams count as opened. No client tried here does that.

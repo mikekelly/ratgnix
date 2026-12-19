@@ -325,6 +325,12 @@ impl Worker {
             writer.length
         };
         self.h2_put(p, &bytes[..length]);
+        if self.stopping {
+            // It was let in before the worker was told to stop, and only
+            // now says what it speaks. It is told what every other
+            // connection was told then, and takes no stream.
+            self.h2_goaway(p, frame::NO_ERROR);
+        }
         self.h2_step(shared, p);
     }
 

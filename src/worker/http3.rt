@@ -740,9 +740,14 @@ impl Worker {
             if got == sys::EINTR {
                 continue;
             }
-            if got <= 0 {
+            if got < 0 {
                 // Nothing more, or an error that is as good as nothing.
                 break;
+            }
+            if got == 0 {
+                // A datagram with nothing in it, which anyone may send. The
+                // ones behind it are read in this same turn.
+                continue;
             }
             let length = got as usize;
             if length > conn::LARGEST || length > datagram.len() {

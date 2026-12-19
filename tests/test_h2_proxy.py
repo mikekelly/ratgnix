@@ -796,6 +796,29 @@ class Limits(Live):
         self.assertTrue(connection.wait_closed(5))
         self.assertEqual(self.proxy.wait(), 0)
 
+    def test_a_preface_that_comes_as_the_proxy_stops(self):
+        # A client that was let in before the proxy was told to stop and
+        # says only after that it speaks HTTP/2. It is told to go, as
+        # every connection was, and the proxy does not wait for it.
+        self.start()
+        raw = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        self.addCleanup(raw.close)
+        raw.sendall(h2lib.PREFACE[:10])
+        time.sleep(0.3)
+        self.proxy.signal(signal.SIGTERM)
+        started = time.monotonic()
+        time.sleep(0.2)
+        connection = Connection(self.port, preface=False, sock=raw)
+        connection.send(h2lib.PREFACE[10:] + h2lib.settings())
+        stream = connection.get(b"/hello")
+        self.assertEqual(connection.wait_goaway(), NO_ERROR)
+        self.assertEqual(connection.goaway[0], 0)
+        self.assertTrue(connection.closed or connection.wait_closed(5))
+        self.assertEqual(connection.response(stream).heads, [])
+        raw.close()
+        self.assertEqual(self.proxy.wait(), 0)
+        self.assertLess(time.monotonic() - started, 1.5)
+
 
 class Fuzz(Live):
     def test_frames_of_every_kind_leave_the_proxy_answering(self):
