@@ -3,6 +3,7 @@
 //!
 //!   h1check request            parse a request head and write it back out
 //!   h1check requests           the same for many length-prefixed requests
+//!   h1check scans              find delimiters from supplied offsets
 //!   h1check response [head]    parse a response head, to a HEAD request or not
 //!   h1check body KIND N STEP   walk a body fed STEP bytes at a time
 //!   h1check normalize          normalize a path
@@ -165,6 +166,26 @@ fn main() -> ExitCode {
     let mut out = Vec::new();
     if args[1] == "request" {
         check_request(&input, &mut out);
+    } else if args[1] == "scans" {
+        // Little-endian length and scan offset, then the bytes. A zero
+        // result means the scanner is still waiting for the delimiter.
+        let mut at = 0;
+        while input.len() - at >= 8 {
+            let length = u32::from_le_bytes([input[at], input[at+1], input[at+2], input[at+3]]) as usize;
+            let from = u32::from_le_bytes([input[at+4], input[at+5], input[at+6], input[at+7]]) as usize;
+            at += 8;
+            if length > input.len() - at {
+                return ExitCode::FAILURE;
+            }
+            let part = &input[at..at + length];
+            let end = head::find_end(part, from).unwrap_or(0) as u32;
+            out.extend_from_slice(&end.to_le_bytes());
+            out.push(head::bare_lf(part, from) as u8);
+            at += length;
+        }
+        if at != input.len() {
+            return ExitCode::FAILURE;
+        }
     } else if args[1] == "requests" {
         // Many requests in one run: each is four bytes of length, low byte
         // first, and then the request. The answers are separated by `--`.
@@ -173,11 +194,14 @@ fn main() -> ExitCode {
             let length = input[at] as usize | (input[at + 1] as usize) << 8 | (input[at + 2] as usize) << 16 | (input[at + 3] as usize) << 24;
             at += 4;
             if length > input.len() - at {
-                break;
+                return ExitCode::FAILURE;
             }
             check_request(&input[at..at + length], &mut out);
             out.extend_from_slice(b"--\n");
             at += length;
+        }
+        if at != input.len() {
+            return ExitCode::FAILURE;
         }
     } else if args[1] == "response" {
         check_response(&input, args.len() > 2, &mut out);

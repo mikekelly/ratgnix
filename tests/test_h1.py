@@ -4,6 +4,7 @@ These run without sockets, so they can try far more inputs than the
 end-to-end tests: every answer here is one call into the `http` crate.
 """
 
+import itertools
 import random
 import re
 import struct
@@ -64,6 +65,36 @@ def strict_head(head):
         assert re.fullmatch(rb"[\t\x20-\x7e\x80-\xff]*", value), line
         fields.append((name.lower(), value.strip(b" \t")))
     return method, target, fields
+
+
+class HeadScanner(unittest.TestCase):
+    def verify(self, cases):
+        packed = bytearray()
+        expected = []
+        for data, start in cases:
+            packed += struct.pack("<II", len(data), start) + data
+            index = data.find(b"\r\n\r\n", start)
+            bare = re.compile(rb"(?<!\r)\n").search(data, start)
+            expected.append((index + 4 if index >= 0 else 0, bool(bare)))
+        output = subprocess.check_output([H1CHECK, "scans"], input=packed, timeout=15)
+        self.assertEqual(len(output), 5 * len(expected))
+        for i, result in enumerate(struct.iter_unpack("<IB", output)):
+            self.assertEqual(result, expected[i], cases[i])
+
+    def test_exhaustive_short_inputs_at_every_offset(self):
+        # These are the three distinct behavior classes of a scanned byte.
+        self.verify([(bytes(text), offset) for n in range(8)
+                     for text in itertools.product(b"\r\nX", repeat=n) for offset in range(n + 2)])
+
+    def test_resume_at_every_split(self):
+        cases = []
+        for text in (request() + b"\n", request() + request(), b"a\r\r\n\r\n\r\n",
+                     b"GET / HTTP/1.1\nHost: x\r\n\r\n", b"abc\r\nx\r", bytes(range(256)) + request()):
+            for cut in range(len(text) + 1):
+                cases.append((text[:cut], 0))
+                if b"\r\n\r\n" not in text[:cut]:
+                    cases.append((text, max(0, cut - 3)))
+        self.verify(cases)
 
 
 class Requests(unittest.TestCase):
