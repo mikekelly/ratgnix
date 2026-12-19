@@ -4,6 +4,7 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 rattle_binary(
     name = "ratgnix",
     deps = [
+        "//crates/h2",
         "//crates/http",
         "@rattle//library/std",
     ],

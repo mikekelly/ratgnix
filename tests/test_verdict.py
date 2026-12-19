@@ -33,7 +33,7 @@ class Verdict(unittest.TestCase):
             program.parent.mkdir(exist_ok=True, parents=True)
             program.write_bytes(name.encode())
             program.with_suffix(".verdict").write_bytes(name.encode())
-            deps = libs if name == "h2check" else libs - {"h2"}
+            deps = libs - {"h2"} if name == "h1check" else libs
             inputs = [self.proofs[dep]["arguments"][5] for dep in sorted(deps | {name})]
             self.executables[name] = action(name, "verdict", "-O3", "--whole-program", *inputs)
         self.graph = {"actions": list(self.proofs.values()) + list(self.executables.values())}
@@ -43,7 +43,7 @@ class Verdict(unittest.TestCase):
 
     def test_checks_actual_bytes(self):
         report = self.verify()
-        self.assertEqual(set(report["theorem_actions"]), verifier.LIBRARY | {"ratgnix", "http"})
+        self.assertEqual(set(report["theorem_actions"]), verifier.LIBRARY | {"ratgnix", "http", "h2"})
         self.assertIn("h2", report["test_programs"]["h2check"]["theorem_actions"])
         self.program.write_bytes(b"substituted")
         with self.assertRaisesRegex(ValueError, "differs"):

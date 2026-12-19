@@ -353,14 +353,14 @@ class Connection:
             last = at + size == len(body)
             if size > 0:
                 deadline = time.time() + self.timeout
-                while min(self.window, self.windows.get(stream, 65535)) < size:
+                while min(self.window, self.windows.get(stream, self.settings.get(4, 65535))) < size:
                     if time.time() > deadline:
                         raise TimeoutError("no window for stream %d" % stream)
                     self.read_some()
                     if self.response(stream).reset is not None or self.response(stream).ended:
                         return
                 self.window -= size
-                self.windows[stream] = self.windows.get(stream, 65535) - size
+                self.windows[stream] = self.windows.get(stream, self.settings.get(4, 65535)) - size
             self.send(frame(DATA, END_STREAM if last and end_stream else 0, stream, body[at : at + size]))
             at += size
             if last:

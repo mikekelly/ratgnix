@@ -1,0 +1,1583 @@
+//! HTTP/2 on the worker's slots. A connection is a slot of kind `H2` that
+//! reads and writes frames. Each of its streams is a slot of kind `STREAM`
+//! with no socket: its input buffer is given the request as an HTTP/1.1 head
+//! that `h2::request` writes from the checked header list, followed by the
+//! body as it comes, so the exchange with a backend runs exactly as it does
+//! for an HTTP/1 client. What the exchange writes to a stream is staged in
+//! the stream's output buffer and moved into the connection's output as
+//! frames, as far as the client's flow-control windows and the buffer's
+//! space allow.
+//!
+//! A frame is appended to a connection's output whole or not at all, because
+//! the streams and the connection itself take turns writing there.
+#![dialect(Rust)]
+
+use super::{gap, Buf, Conn, Shared, Worker, EXCHANGE, FLUSH, H2, HEAD, LINGER, NEVER, NONE, STREAM};
+use h2::frame::{self, Header};
+use h2::hpack::{self, List, Table};
+use http::emit::{self, Set, Writer};
+use http::response::Response;
+
+/// Streams a client may have open at once on one connection.
+const MAX_STREAMS: u32 = 128;
+/// What a client may send on a stream before the proxy has moved it on:
+/// half a buffer, so that the largest head and a full window fit in one.
+const STREAM_WINDOW: i64 = 16384;
+/// What a client assumes of a stream until it has read this server's settings.
+const DEFAULT_WINDOW: i64 = 65535;
+/// Space in a connection's output that streams leave free, for the frames
+/// that can't wait their turn: resets, acknowledgements and a GOAWAY.
+const STREAM_RESERVE: usize = 4096;
+/// Less free space than this, and no more frames are read: each may need an
+/// answer, and so may every stream that ends before the output drains.
+const FRAME_RESERVE: usize = 2048;
+/// The longest header block, over all the frames that carry it.
+const MAX_BLOCK: usize = 16384;
+const MAX_BLOCK_FRAMES: u32 = 64;
+/// Room for the header block of a response.
+pub const HEAD_BLOCK: usize = 24576;
+/// The connection's window is given back in steps of this many bytes.
+const CREDIT_STEP: i64 = 1 << 20;
+/// A stream's window is given back once this much has been moved on.
+const STREAM_CREDIT: i64 = 4096;
+const FRAMES_PER_STEP: u32 = 32;
+/// A DATA frame carries at least this much, or all there is, unless the
+/// client's window is what limits it.
+const SMALLEST: usize = 1024;
+/// A frame that a window cut shorter than this is a dribble.
+const DRIBBLE: usize = 256;
+/// Dribbles a client may ask for, beyond one for each KiB that moves.
+const DRIBBLES: u64 = 1000;
+/// Bytes of frames that carried nothing, before the proxy asks whether a
+/// client is sending anything else.
+const NOISE: u64 = 65536;
+/// Streams a client may reset, beyond two for each one answered.
+const RESETS: u32 = 100;
+
+// What handling a frame leads to.
+const NEXT: u8 = 0;
+/// The frame stays where it is until a stream has made room.
+const WAIT: u8 = 1;
+/// The connection has failed. Nothing more of its input is read.
+const STOP: u8 = 2;
+
+// What a stream with more to write is waiting for.
+const RUNNING: u8 = 0;
+const FOR_SPACE: u8 = 1;
+const FOR_CONNECTION: u8 = 2;
+const FOR_STREAM: u8 = 3;
+
+/// What one HTTP/2 connection keeps beyond its slot.
+pub struct Session {
+    table: Table,
+    /// A header block that came in more than one frame.
+    block: Vec<u8>,
+    block_len: usize,
+    block_open: bool,
+    block_stream: u32,
+    block_ends: bool,
+    /// Its HEADERS frame made the stream depend on itself.
+    block_bad: bool,
+    block_frames: u32,
+    /// One of the open streams, which form a ring, or `NONE`.
+    first: u32,
+    streams: u32,
+    /// The highest stream the client has opened.
+    last_stream: u32,
+    /// The stream named in the first GOAWAY, which later ones repeat.
+    promised: u32,
+    opened: u32,
+    completed: u32,
+    resets: u32,
+    dribbles: u64,
+    /// What this server may still send on the connection.
+    send_window: i64,
+    /// What the client may still send on the connection.
+    recv_window: i64,
+    credit: i64,
+    /// The window the client gives each new stream.
+    peer_window: i64,
+    /// Streams waiting for space in the output, and for the connection's
+    /// window.
+    need_space: u32,
+    need_window: u32,
+    /// The client's first SETTINGS frame has come.
+    prefaced: bool,
+    /// The client has acknowledged this server's settings.
+    acked: bool,
+    /// No new stream is taken. The connection ends with its last one.
+    closing: bool,
+    /// A GOAWAY with an error is queued. The rest of the input is dropped.
+    failed: bool,
+    /// A frame didn't fit in the output. The connection is closed as it is.
+    broken: bool,
+    /// The client makes this server work for nothing.
+    abusive: bool,
+    /// The input ends inside a frame.
+    partial: bool,
+    /// The stream whose buffer must drain before the next frame is read.
+    blocked: u32,
+    received: u64,
+    useful: u64,
+    send_deadline: u64,
+    head_deadline: u64,
+    idle_deadline: u64,
+}
+
+impl Session {
+    /// A session whose memory is set aside and not yet touched.
+    pub fn reserved() -> Option<Session> {
+        let mut block = Vec::new();
+        block.try_reserve_exact(MAX_BLOCK).ok()?;
+        Some(Session {
+            table: Table::reserved()?,
+            block,
+            block_len: 0,
+            block_open: false,
+            block_stream: 0,
+            block_ends: false,
+            block_bad: false,
+            block_frames: 0,
+            first: NONE,
+            streams: 0,
+            last_stream: 0,
+            promised: 0,
+            opened: 0,
+            completed: 0,
+            resets: 0,
+            dribbles: 0,
+            send_window: DEFAULT_WINDOW,
+            recv_window: frame::MAX_WINDOW,
+            credit: 0,
+            peer_window: DEFAULT_WINDOW,
+            need_space: 0,
+            need_window: 0,
+            prefaced: false,
+            acked: false,
+            closing: false,
+            failed: false,
+            broken: false,
+            abusive: false,
+            partial: false,
+            blocked: NONE,
+            received: 0,
+            useful: 0,
+            send_deadline: NEVER,
+            head_deadline: NEVER,
+            idle_deadline: NEVER,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.table.reset();
+        self.block_len = 0;
+        self.block_open = false;
+        self.block_stream = 0;
+        self.block_ends = false;
+        self.block_bad = false;
+        self.block_frames = 0;
+        self.first = NONE;
+        self.streams = 0;
+        self.last_stream = 0;
+        self.promised = 0;
+        self.opened = 0;
+        self.completed = 0;
+        self.resets = 0;
+        self.dribbles = 0;
+        self.send_window = DEFAULT_WINDOW;
+        self.recv_window = frame::MAX_WINDOW;
+        self.credit = 0;
+        self.peer_window = DEFAULT_WINDOW;
+        self.need_space = 0;
+        self.need_window = 0;
+        self.prefaced = false;
+        self.acked = false;
+        self.closing = false;
+        self.failed = false;
+        self.broken = false;
+        self.abusive = false;
+        self.partial = false;
+        self.blocked = NONE;
+        self.received = 0;
+        self.useful = 0;
+        self.send_deadline = NEVER;
+        self.head_deadline = NEVER;
+        self.idle_deadline = NEVER;
+    }
+}
+
+/// Notes what a stream is waiting for, and keeps its connection's counts.
+fn stall(state: &mut Session, conn: &mut Conn, reason: u8) {
+    if conn.stalled == reason {
+        return;
+    }
+    if conn.stalled == FOR_SPACE {
+        state.need_space = state.need_space.saturating_sub(1);
+    }
+    if conn.stalled == FOR_CONNECTION {
+        state.need_window = state.need_window.saturating_sub(1);
+    }
+    if reason == FOR_SPACE {
+        state.need_space += 1;
+    }
+    if reason == FOR_CONNECTION {
+        state.need_window += 1;
+    }
+    conn.stalled = reason;
+}
+
+/// Makes `size` bytes free in a connection's output beyond what streams
+/// must leave, if they can be.
+fn room(out: &mut Buf, size: usize) -> bool {
+    if out.space() < size + STREAM_RESERVE {
+        out.compact();
+    }
+    out.space() >= size + STREAM_RESERVE
+}
+
+/// Whether a header list asks for a head alone.
+fn asks_head(list: &List) -> bool {
+    let mut i = 0;
+    while i < list.count {
+        if list.name(i) == b":method" {
+            return list.value(i) == b"HEAD";
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Writes a backend's response head as the frames of a stream. Returns
+/// false if it doesn't fit.
+pub fn response_frames(
+    out: &mut Writer,
+    scratch: &mut [u8],
+    stream: u32,
+    head: &[u8],
+    response: &Response,
+    added: &[Set],
+    ends: bool,
+) -> bool {
+    let (size, full) = {
+        let mut block = Writer::new(scratch, 0);
+        h2::respond::head(&mut block, head, response, added);
+        (block.length, block.full)
+    };
+    if full {
+        return false;
+    }
+    frame::headers(out, stream, &scratch[..size], ends);
+    !out.full
+}
+
+impl Worker {
+    /// Whether a new connection's first bytes are the HTTP/2 preface: 0 if
+    /// they aren't, 1 if they are as far as they go, 2 if they are.
+    pub fn h2_preface(&self, shared: &Shared, c: usize) -> u8 {
+        let conn = &self.conns[c];
+        if self.sessions.is_empty() || conn.requests != 0 || conn.leading != 0 {
+            return 0;
+        }
+        let server = shared.config.listeners[conn.listener as usize].servers[0];
+        if !shared.config.servers[server].http2 {
+            return 0;
+        }
+        let input = &conn.input.mem[conn.input.start..conn.input.end];
+        let wanted = frame::PREFACE;
+        let count = if input.len() < wanted.len() { input.len() } else { wanted.len() };
+        let mut i = 0;
+        while i < count {
+            if input[i] != wanted[i] {
+                return 0;
+            }
+            i += 1;
+        }
+        if count < wanted.len() { 1 } else { 2 }
+    }
+
+    /// Turns a client whose input starts with the preface into an HTTP/2
+    /// connection, and greets it.
+    pub fn h2_start(&mut self, shared: &Shared, p: usize) {
+        let session = match self.session_free.pop() {
+            Some(session) => session,
+            None => {
+                self.close(p);
+                return;
+            }
+        };
+        self.sessions[session as usize].reset();
+        let conn = &mut self.conns[p];
+        conn.kind = H2;
+        conn.state = HEAD;
+        conn.session = session;
+        conn.input.consume(frame::PREFACE.len());
+        let mut bytes = [0u8; 48];
+        let length = {
+            let mut writer = Writer::new(&mut bytes, 0);
+            frame::greeting(&mut writer, MAX_STREAMS, STREAM_WINDOW as u32, hpack::MAX_LIST as u32);
+            writer.length
+        };
+        self.h2_put(p, &bytes[..length]);
+        self.h2_step(shared, p);
+    }
+
+    /// The connection a stream belongs to, if it is still there.
+    fn parent_of(&self, s: usize) -> Option<usize> {
+        let conn = &self.conns[s];
+        let p = conn.parent as usize;
+        if p < self.conns.len()
+            && self.conns[p].kind == H2
+            && self.conns[p].generation == conn.parent_generation
+            && (self.conns[p].session as usize) < self.sessions.len()
+        {
+            Some(p)
+        } else {
+            None
+        }
+    }
+
+    /// Makes `size` bytes free in a connection's output, if they can be.
+    fn h2_room(&mut self, p: usize, size: usize) -> bool {
+        self.attach(p);
+        let out = &mut self.conns[p].output;
+        if out.space() < size {
+            out.compact();
+        }
+        out.space() >= size
+    }
+
+    /// Whether a connection's output has room worth waking a stream for.
+    fn h2_spare(&self, p: usize) -> bool {
+        let out = &self.conns[p].output;
+        out.mem.len() - out.len() >= STREAM_RESERVE + frame::HEADER + SMALLEST
+    }
+
+    /// Appends whole frames to a connection's output. There is always room
+    /// for what the reserves were kept for. If there isn't, the connection
+    /// can't be kept in step, and it is closed.
+    fn h2_put(&mut self, p: usize, bytes: &[u8]) {
+        if !self.h2_room(p, bytes.len()) {
+            let session = self.conns[p].session as usize;
+            self.sessions[session].broken = true;
+        } else {
+            self.conns[p].output.put(bytes);
+        }
+        self.enqueue(p);
+    }
+
+    fn h2_rst(&mut self, p: usize, stream: u32, code: u32) {
+        let mut bytes = [0u8; 16];
+        let (length, full) = {
+            let mut writer = Writer::new(&mut bytes, 0);
+            frame::rst_stream(&mut writer, stream, code);
+            (writer.length, writer.full)
+        };
+        if !full {
+            self.h2_put(p, &bytes[..length]);
+        }
+    }
+
+    fn h2_window_update(&mut self, p: usize, stream: u32, increment: u32) {
+        let mut bytes = [0u8; 16];
+        let (length, full) = {
+            let mut writer = Writer::new(&mut bytes, 0);
+            frame::window_update(&mut writer, stream, increment);
+            (writer.length, writer.full)
+        };
+        if !full {
+            self.h2_put(p, &bytes[..length]);
+        }
+    }
+
+    /// Says that no new stream will be taken. The connection ends once
+    /// those that are open have ended.
+    pub fn h2_goaway(&mut self, p: usize, code: u32) {
+        let session = &mut self.sessions[self.conns[p].session as usize];
+        if !session.closing {
+            session.promised = session.last_stream;
+        }
+        session.closing = true;
+        let last = session.promised;
+        let mut bytes = [0u8; 24];
+        let length = {
+            let mut writer = Writer::new(&mut bytes, 0);
+            frame::goaway(&mut writer, last, code);
+            writer.length
+        };
+        self.h2_put(p, &bytes[..length]);
+    }
+
+    /// Ends every stream of a connection without a word to the client:
+    /// the caller says what there is to say for the connection as a whole.
+    fn h2_drop_streams(&mut self, shared: &Shared, p: usize) {
+        let session = self.conns[p].session as usize;
+        let mut count = 0;
+        loop {
+            let first = self.sessions[session].first;
+            if first == NONE || (first as usize) >= self.conns.len() || count > MAX_STREAMS {
+                break;
+            }
+            let s = first as usize;
+            self.conns[s].reset = true;
+            self.release_backend(shared, s, false);
+            self.close(s);
+            count += 1;
+        }
+        let state = &mut self.sessions[session];
+        state.first = NONE;
+        state.streams = 0;
+        state.need_space = 0;
+        state.need_window = 0;
+        state.blocked = NONE;
+    }
+
+    /// A connection error: every stream ends, the client is told why, and
+    /// the connection closes once that is written.
+    fn h2_fail(&mut self, shared: &Shared, p: usize, code: u32) {
+        let session = self.conns[p].session as usize;
+        if self.sessions[session].failed {
+            return;
+        }
+        self.h2_drop_streams(shared, p);
+        self.h2_goaway(p, code);
+        let state = &mut self.sessions[session];
+        state.failed = true;
+        state.block_open = false;
+        state.partial = false;
+        let conn = &mut self.conns[p];
+        conn.input.start = 0;
+        conn.input.end = 0;
+    }
+
+    /// Closes a connection and its streams as they are.
+    pub fn h2_shut(&mut self, shared: &Shared, p: usize) {
+        self.h2_drop_streams(shared, p);
+        self.close(p);
+    }
+
+    /// Gives a connection's session back as its slot closes.
+    pub fn session_release(&mut self, p: usize) {
+        let session = self.conns[p].session;
+        if (session as usize) < self.sessions.len() {
+            self.session_free.push(session);
+        }
+        self.conns[p].session = NONE;
+    }
+
+    /// The open stream with an identifier, if there is one.
+    fn h2_find(&self, p: usize, stream: u32) -> Option<usize> {
+        let first = self.sessions[self.conns[p].session as usize].first;
+        let mut at = first;
+        let mut count = 0;
+        while at != NONE && (at as usize) < self.conns.len() && count <= MAX_STREAMS {
+            let conn = &self.conns[at as usize];
+            if conn.stream == stream {
+                return Some(at as usize);
+            }
+            at = conn.next;
+            count += 1;
+            if at == first {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Gives one stream that is waiting for `reason` its turn. The ring
+    /// then starts after it, so that no stream is always served first.
+    fn h2_wake(&mut self, p: usize, reason: u8) {
+        let session = self.conns[p].session as usize;
+        let first = self.sessions[session].first;
+        let mut at = first;
+        let mut count = 0;
+        while at != NONE && (at as usize) < self.conns.len() && count <= MAX_STREAMS {
+            let s = at as usize;
+            let next = self.conns[s].next;
+            if self.conns[s].stalled == reason {
+                stall(&mut self.sessions[session], &mut self.conns[s], RUNNING);
+                self.sessions[session].first = next;
+                self.enqueue(s);
+                return;
+            }
+            at = next;
+            count += 1;
+            if at == first {
+                break;
+            }
+        }
+    }
+
+    /// Passes the turn on, after a stream has written or has gone: if there
+    /// is still space or window to be had, one more waiting stream is woken.
+    /// One at a time, so that a client can't buy many steps with one frame.
+    fn h2_pass(&mut self, p: usize) {
+        let state = &self.sessions[self.conns[p].session as usize];
+        let space = state.need_space > 0;
+        let window = state.need_window > 0 && state.send_window > 0;
+        if space && self.h2_spare(p) {
+            self.h2_wake(p, FOR_SPACE);
+        }
+        if window {
+            self.h2_wake(p, FOR_CONNECTION);
+        }
+    }
+
+    /// Lets a connection read on, if it was waiting for this stream.
+    fn stream_unblock(&mut self, s: usize) {
+        if let Some(p) = self.parent_of(s) {
+            let session = self.conns[p].session as usize;
+            if self.sessions[session].blocked == s as u32 {
+                self.sessions[session].blocked = NONE;
+                self.enqueue(p);
+            }
+        }
+    }
+
+    /// Counts one more stream that ended for a fault of the client's or at
+    /// its word. A client that does little else is told to stop.
+    fn h2_misuse(&mut self, shared: &Shared, p: usize) -> u8 {
+        let state = &mut self.sessions[self.conns[p].session as usize];
+        state.resets = state.resets.saturating_add(1);
+        if state.resets > RESETS.saturating_add(state.completed.saturating_mul(2)) {
+            self.h2_fail(shared, p, frame::ENHANCE_YOUR_CALM);
+            return STOP;
+        }
+        NEXT
+    }
+
+    /// Ends a stream for a fault of the client's in that stream alone.
+    fn stream_error(&mut self, shared: &Shared, p: usize, s: usize, code: u32) -> u8 {
+        let stream = self.conns[s].stream;
+        self.h2_rst(p, stream, code);
+        self.conns[s].reset = true;
+        self.release_backend(shared, s, false);
+        self.close(s);
+        self.h2_misuse(shared, p)
+    }
+
+    /// What a stream owes its connection as its slot closes: a reset, if
+    /// it ends before its response or its request has, and its place in
+    /// the ring.
+    pub fn stream_closing(&mut self, s: usize) {
+        let p = match self.parent_of(s) {
+            Some(p) => p,
+            None => return,
+        };
+        let session = self.conns[p].session as usize;
+        stall(&mut self.sessions[session], &mut self.conns[s], RUNNING);
+        let conn = &self.conns[s];
+        let stream = conn.stream;
+        let complete = conn.end_queued && conn.output.len() == 0;
+        let owed = if conn.reset {
+            None
+        } else if !complete {
+            Some(frame::INTERNAL_ERROR)
+        } else if !conn.ended {
+            // The response is whole. The rest of the request isn't wanted.
+            Some(frame::NO_ERROR)
+        } else {
+            None
+        };
+        let (next, prev) = (conn.next, conn.prev);
+        let alone = next == s as u32
+            || next == NONE
+            || prev == NONE
+            || (next as usize) >= self.conns.len()
+            || (prev as usize) >= self.conns.len();
+        if alone {
+            self.sessions[session].first = NONE;
+        } else {
+            self.conns[prev as usize].next = next;
+            self.conns[next as usize].prev = prev;
+            if self.sessions[session].first == s as u32 {
+                self.sessions[session].first = next;
+            }
+        }
+        let state = &mut self.sessions[session];
+        state.streams = state.streams.saturating_sub(1);
+        if complete {
+            state.completed = state.completed.saturating_add(1);
+        }
+        if state.blocked == s as u32 {
+            state.blocked = NONE;
+        }
+        if let Some(code) = owed {
+            self.h2_rst(p, stream, code);
+        }
+        self.enqueue(p);
+        self.h2_pass(p);
+    }
+
+    /// Moves what a stream has staged into its connection's output: first
+    /// the frames already made, then the body as DATA frames, as far as the
+    /// windows and the space allow. Returns 1 if anything moved, 0 if not
+    /// and -1 if the connection is gone.
+    pub fn stream_flush(&mut self, c: usize) -> i8 {
+        let p = match self.parent_of(c) {
+            Some(p) => p,
+            None => return -1,
+        };
+        let session = self.conns[p].session as usize;
+        if self.sessions[session].broken || self.sessions[session].failed {
+            return -1;
+        }
+        self.attach(p);
+        let mut out = std::mem::replace(&mut self.conns[p].output, Buf::empty());
+        let state = &mut self.sessions[session];
+        let conn = &mut self.conns[c];
+        let mut progress = false;
+        let mut reason = RUNNING;
+        let mut moved = 0usize;
+
+        // The window the client is owed for what has been moved on.
+        if conn.ended {
+            conn.credit = 0;
+        } else if conn.credit >= STREAM_CREDIT || (conn.credit > 0 && conn.cursor == conn.input.end) {
+            if room(&mut out, 13) {
+                let end = out.end;
+                let (length, full) = {
+                    let mut writer = Writer::new(&mut out.mem, end);
+                    frame::window_update(&mut writer, conn.stream, conn.credit as u32);
+                    (writer.length, writer.full)
+                };
+                if !full {
+                    out.end = length;
+                    conn.recv_window += conn.credit;
+                    progress = true;
+                }
+                conn.credit = 0;
+            } else {
+                reason = FOR_SPACE;
+            }
+        }
+
+        // Frames already made: the response head, or an interim one.
+        let framed = if conn.framed < conn.output.len() { conn.framed } else { conn.output.len() };
+        if framed > 0 && reason == RUNNING {
+            if room(&mut out, framed) {
+                let start = conn.output.start;
+                out.put(&conn.output.mem[start..start + framed]);
+                conn.output.consume(framed);
+                conn.framed = 0;
+                moved += framed;
+                progress = true;
+            } else {
+                reason = FOR_SPACE;
+            }
+        }
+
+        // The body.
+        while reason == RUNNING {
+            let left = conn.output.len();
+            let ends = conn.response_done && !conn.end_queued;
+            if left == 0 && !ends {
+                break;
+            }
+            let least = if left < SMALLEST { left } else { SMALLEST };
+            if !room(&mut out, frame::HEADER + least) {
+                reason = FOR_SPACE;
+                break;
+            }
+            let mut size = out.space() - STREAM_RESERVE - frame::HEADER;
+            if size > left {
+                size = left;
+            }
+            if size > frame::MAX_PAYLOAD {
+                size = frame::MAX_PAYLOAD;
+            }
+            if left > 0 {
+                if conn.send_window <= 0 {
+                    reason = FOR_STREAM;
+                    break;
+                }
+                if state.send_window <= 0 {
+                    reason = FOR_CONNECTION;
+                    break;
+                }
+                let window = if conn.send_window < state.send_window { conn.send_window } else { state.send_window };
+                if (size as i64) > window {
+                    size = window as usize;
+                    if size < DRIBBLE {
+                        state.dribbles = state.dribbles.saturating_add(1);
+                    }
+                }
+            }
+            let last = ends && size == left;
+            let end = out.end;
+            let start = conn.output.start;
+            let (length, full) = {
+                let mut writer = Writer::new(&mut out.mem, end);
+                frame::put_header(&mut writer, size, frame::DATA, if last { frame::END_STREAM } else { 0 }, conn.stream);
+                writer.put(&conn.output.mem[start..start + size]);
+                (writer.length, writer.full)
+            };
+            if full {
+                reason = FOR_SPACE;
+                break;
+            }
+            out.end = length;
+            conn.output.consume(size);
+            conn.send_window -= size as i64;
+            state.send_window -= size as i64;
+            state.useful = state.useful.saturating_add(size as u64);
+            moved += size;
+            progress = true;
+            if last {
+                conn.end_queued = true;
+                break;
+            }
+        }
+        stall(state, conn, reason);
+        conn.writable = reason == RUNNING;
+        conn.sent = conn.sent.saturating_add(moved as u64);
+        if state.dribbles > DRIBBLES.saturating_add(state.useful / 1024) {
+            state.abusive = true;
+        }
+        self.conns[p].output = out;
+        if progress {
+            self.enqueue(p);
+            self.h2_pass(p);
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Notes how much of a stream's request body has been sent on, which
+    /// is what its window is given back for, and lets its connection read
+    /// on if it was waiting for room in this stream. A body that is sent
+    /// again to a second backend earns nothing until it is past where the
+    /// first try got to.
+    pub fn stream_consumed(&mut self, c: usize) {
+        let conn = &mut self.conns[c];
+        let total = conn.request_body.total;
+        if total <= conn.credited {
+            return;
+        }
+        let more = total - conn.credited;
+        conn.credited = total;
+        conn.credit = conn.credit.saturating_add(if more > frame::MAX_WINDOW as u64 { frame::MAX_WINDOW } else { more as i64 });
+        self.stream_unblock(c);
+    }
+
+    /// Stages the head that tells a client to send the body it is holding
+    /// back. Returns its length.
+    pub fn stream_proceed(&mut self, c: usize) -> u64 {
+        self.attach(c);
+        let mut block = [0u8; 8];
+        let size = {
+            let mut inner = Writer::new(&mut block, 0);
+            h2::respond::proceed(&mut inner);
+            inner.length
+        };
+        let conn = &mut self.conns[c];
+        let end = conn.output.end;
+        let (length, full) = {
+            let mut writer = Writer::new(&mut conn.output.mem, end);
+            frame::headers(&mut writer, conn.stream, &block[..size], false);
+            (writer.length, writer.full)
+        };
+        if full || length < end {
+            return 0;
+        }
+        conn.output.end = length;
+        conn.framed += length - end;
+        (length - end) as u64
+    }
+
+    /// Stages a response of the proxy's own for a stream: a head, and a
+    /// body unless the status or the method has none.
+    pub fn stream_local(&mut self, shared: &Shared, c: usize, status: u16, location: usize) {
+        self.attach(c);
+        self.stream_unblock(c);
+        let server = &shared.config.servers[self.conns[c].server as usize];
+        let none: &[Set] = &[];
+        let (text, added) = if location != usize::MAX {
+            let found = &server.locations[location];
+            let text = match &found.text {
+                Some(text) => Some(text.as_slice()),
+                None => None,
+            };
+            (text, found.added.as_slice())
+        } else {
+            (None, none)
+        };
+        let phrase = emit::reason(status);
+        let length = match text {
+            Some(body) => body.len(),
+            None => phrase.len() + 1,
+        };
+        let (size, overflow) = {
+            let mut block = Writer::new(&mut self.block, 0);
+            h2::respond::local(&mut block, status, length, &self.date, added);
+            (block.length, block.full)
+        };
+        if overflow {
+            self.close(c);
+            return;
+        }
+        let conn = &mut self.conns[c];
+        let with_body = !conn.to_head && status != 204 && status != 205 && status != 304 && length > 0;
+        let end = conn.output.end;
+        let (framed, length, full) = {
+            let mut writer = Writer::new(&mut conn.output.mem, end);
+            frame::headers(&mut writer, conn.stream, &self.block[..size], !with_body);
+            let framed = writer.length;
+            if with_body {
+                match text {
+                    Some(body) => writer.put(body),
+                    None => {
+                        writer.put(phrase);
+                        writer.byte(b'\n');
+                    }
+                }
+            }
+            (framed, writer.length, writer.full)
+        };
+        if full || framed < end {
+            self.close(c);
+            return;
+        }
+        conn.output.end = length;
+        conn.framed += framed - end;
+        conn.response_done = true;
+        conn.end_queued = !with_body;
+        conn.state = FLUSH;
+        conn.deadline = self.now.saturating_add(server.send_timeout_ms);
+        self.flush_client(shared, c);
+    }
+
+    /// One turn for an HTTP/2 connection: write what is queued, read, and
+    /// handle the frames that are whole.
+    pub fn h2_step(&mut self, shared: &Shared, p: usize) {
+        if self.conns[p].state == LINGER {
+            self.linger(p);
+            return;
+        }
+        let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            self.close(p);
+            return;
+        }
+        self.attach(p);
+        if self.sessions[session].abusive {
+            self.h2_fail(shared, p, frame::ENHANCE_YOUR_CALM);
+        }
+        let mut wrote_any = false;
+        let mut rounds = 0;
+        loop {
+            rounds += 1;
+            let mut progress = false;
+            let wrote = self.flush(p);
+            if wrote < 0 || self.sessions[session].broken {
+                self.h2_shut(shared, p);
+                return;
+            }
+            if wrote > 0 {
+                wrote_any = true;
+                progress = true;
+                if self.sessions[session].need_space > 0 && self.h2_spare(p) {
+                    self.h2_wake(p, FOR_SPACE);
+                }
+            }
+            let over = self.sessions[session].closing && self.sessions[session].streams == 0;
+            if over {
+                // Nothing is left but to say so.
+                if self.conns[p].output.len() == 0 {
+                    self.end_client(p);
+                    return;
+                }
+                if !self.sessions[session].failed {
+                    // Still read, so that a client that is itself waiting to
+                    // write can't hold the last frames back.
+                    self.conns[p].input.start = 0;
+                    self.conns[p].input.end = 0;
+                    let filled = self.fill(p);
+                    if filled < 0 || self.conns[p].eof {
+                        self.h2_shut(shared, p);
+                        return;
+                    }
+                    if filled > 0 {
+                        progress = true;
+                    }
+                }
+            } else {
+                if self.conns[p].input.space() == 0 && self.conns[p].input.start > 0 {
+                    self.conns[p].input.compact();
+                }
+                let filled = self.fill(p);
+                if filled < 0 || self.conns[p].eof {
+                    // The client is gone, and with it anyone to answer.
+                    self.h2_shut(shared, p);
+                    return;
+                }
+                if filled > 0 {
+                    progress = true;
+                }
+                if self.h2_frames(shared, p) {
+                    progress = true;
+                }
+                if self.sessions[session].broken {
+                    self.h2_shut(shared, p);
+                    return;
+                }
+            }
+            if !progress {
+                break;
+            }
+            if rounds == 4 {
+                self.enqueue(p);
+                break;
+            }
+        }
+        self.h2_deadline(shared, p, wrote_any);
+    }
+
+    /// Sets a connection's deadline to the nearest of what it is waiting
+    /// for: the client to read, the rest of a frame or of a header block,
+    /// or a first stream.
+    fn h2_deadline(&mut self, shared: &Shared, p: usize, wrote: bool) {
+        let session = &mut self.sessions[self.conns[p].session as usize];
+        let conn = &mut self.conns[p];
+        let server = &shared.config.servers[shared.config.listeners[conn.listener as usize].servers[0]];
+        let sending = conn.output.len() > 0;
+        let reading = session.partial || session.block_open || !session.prefaced;
+        let idle = session.streams == 0 && !reading;
+        session.send_deadline = gap(session.send_deadline, self.now, server.send_timeout_ms, sending, wrote);
+        session.head_deadline = gap(session.head_deadline, self.now, server.header_timeout_ms, reading, false);
+        session.idle_deadline = gap(session.idle_deadline, self.now, server.keepalive_timeout_ms, idle, false);
+        let mut deadline = session.send_deadline;
+        if session.head_deadline < deadline {
+            deadline = session.head_deadline;
+        }
+        if session.idle_deadline < deadline {
+            deadline = session.idle_deadline;
+        }
+        conn.deadline = deadline;
+        if idle && !sending && conn.input.len() == 0 && !conn.readable {
+            // An idle connection holds no buffer.
+            self.detach(p);
+        }
+    }
+
+    /// A connection has waited too long.
+    pub fn h2_expire(&mut self, shared: &Shared, p: usize) {
+        let session = self.conns[p].session as usize;
+        if session >= self.sessions.len() {
+            self.close(p);
+            return;
+        }
+        let state = &self.sessions[session];
+        if self.conns[p].state == LINGER || state.send_deadline <= self.now || state.failed {
+            // The client isn't reading, so there is no telling it anything.
+            self.h2_shut(shared, p);
+            return;
+        }
+        self.h2_fail(shared, p, frame::NO_ERROR);
+        self.h2_step(shared, p);
+    }
+
+    /// Handles the whole frames in a connection's input. Returns whether
+    /// any was handled.
+    fn h2_frames(&mut self, shared: &Shared, p: usize) -> bool {
+        let session = self.conns[p].session as usize;
+        let mut progress = false;
+        let mut count = 0;
+        loop {
+            let state = &self.sessions[session];
+            if state.failed || state.broken || state.blocked != NONE {
+                break;
+            }
+            if count == FRAMES_PER_STEP {
+                self.enqueue(p);
+                break;
+            }
+            if !self.h2_room(p, FRAME_RESERVE) {
+                break;
+            }
+            let conn = &self.conns[p];
+            let start = conn.input.start;
+            let end = conn.input.end;
+            let header = match frame::header(&conn.input.mem[start..end]) {
+                Some(header) => header,
+                None => {
+                    self.sessions[session].partial = end > start;
+                    break;
+                }
+            };
+            let state = &self.sessions[session];
+            let mut error = frame::precheck(&header);
+            if error.is_none() {
+                let continues = header.kind == frame::CONTINUATION;
+                if !state.prefaced && (header.kind != frame::SETTINGS || header.flags & frame::ACK != 0) {
+                    error = Some(frame::PROTOCOL_ERROR);
+                } else if state.block_open != continues || (continues && header.stream != state.block_stream) {
+                    error = Some(frame::PROTOCOL_ERROR);
+                } else if continues && state.block_len + header.length > MAX_BLOCK {
+                    error = Some(frame::ENHANCE_YOUR_CALM);
+                }
+            }
+            if let Some(code) = error {
+                self.h2_fail(shared, p, code);
+                return true;
+            }
+            let size = frame::HEADER + header.length;
+            if end - start < size {
+                // The rest hasn't come. It fits once what is here starts
+                // the buffer.
+                if start > 0 {
+                    self.conns[p].input.compact();
+                }
+                self.sessions[session].partial = true;
+                break;
+            }
+            self.sessions[session].partial = false;
+            let at = start + frame::HEADER;
+            let step = match header.kind {
+                frame::DATA => self.h2_data(shared, p, &header, at),
+                frame::HEADERS => self.h2_headers(shared, p, &header, at),
+                frame::PRIORITY => self.h2_priority(shared, p, &header, at),
+                frame::RST_STREAM => self.h2_reset(shared, p, &header),
+                frame::SETTINGS => self.h2_settings(shared, p, &header, at),
+                frame::PING => self.h2_ping(p, &header, at),
+                frame::GOAWAY => {
+                    // The client will open no more streams.
+                    let state = &mut self.sessions[session];
+                    if !state.closing {
+                        state.promised = state.last_stream;
+                        state.closing = true;
+                    }
+                    NEXT
+                }
+                frame::WINDOW_UPDATE => self.h2_window(shared, p, &header, at),
+                frame::CONTINUATION => self.h2_continuation(shared, p, &header, at),
+                _ => NEXT,
+            };
+            if step == WAIT {
+                break;
+            }
+            if step == STOP || self.sessions[session].failed {
+                return true;
+            }
+            self.conns[p].input.consume(size);
+            progress = true;
+            count += 1;
+            let state = &mut self.sessions[session];
+            state.received = state.received.saturating_add(size as u64);
+            if state.received / 8 > state.useful.saturating_add(NOISE) {
+                // Frame after frame that carries nothing.
+                self.h2_fail(shared, p, frame::ENHANCE_YOUR_CALM);
+                return true;
+            }
+        }
+        progress
+    }
+
+    /// Counts a DATA frame against the connection's window, and gives the
+    /// window back in large steps: each stream's own window is what bounds
+    /// memory. Returns false if the connection failed.
+    fn h2_counted(&mut self, shared: &Shared, p: usize, length: usize) -> bool {
+        let session = self.conns[p].session as usize;
+        let state = &mut self.sessions[session];
+        state.recv_window -= length as i64;
+        if state.recv_window < 0 {
+            self.h2_fail(shared, p, frame::FLOW_CONTROL_ERROR);
+            return false;
+        }
+        state.credit += length as i64;
+        if state.credit >= CREDIT_STEP {
+            let credit = state.credit;
+            state.credit = 0;
+            state.recv_window += credit;
+            self.h2_window_update(p, 0, credit as u32);
+        }
+        true
+    }
+
+    /// Makes room in a stream's input for `count` more bytes of body, if
+    /// that can be done by giving up the copy kept for a second try.
+    fn stream_fits(&mut self, s: usize, count: usize) -> bool {
+        let conn = &mut self.conns[s];
+        if conn.input.space() >= count {
+            return true;
+        }
+        if conn.cursor > conn.input.end {
+            return false;
+        }
+        if conn.retained && conn.cursor <= conn.head_len {
+            // Nothing has been sent on yet, and the first try may fail.
+            return false;
+        }
+        let keep = conn.input.end - conn.cursor;
+        if keep + count > conn.input.mem.len() {
+            return false;
+        }
+        conn.input.mem.copy_within(conn.cursor..conn.input.end, 0);
+        conn.input.start = 0;
+        conn.input.end = keep;
+        conn.cursor = 0;
+        conn.retained = false;
+        conn.head_len = 0;
+        true
+    }
+
+    /// The request on a stream has ended, with or without a body.
+    fn stream_ended(&mut self, shared: &Shared, p: usize, s: usize) -> u8 {
+        let conn = &mut self.conns[s];
+        if conn.has_declared && conn.received != conn.declared {
+            // Shorter than it said. The backend must not take it for whole.
+            return self.stream_error(shared, p, s, frame::PROTOCOL_ERROR);
+        }
+        conn.ended = true;
+        conn.fed = true;
+        self.enqueue(s);
+        NEXT
+    }
+
+    fn h2_data(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
+        let session = self.conns[p].session as usize;
+        let length = header.length;
+        let found = frame::content(&self.conns[p].input.mem[at..at + length], header.flags, false);
+        let (from, to) = match found {
+            Some((start, end)) => (at + start, at + end),
+            None => {
+                self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
+                return STOP;
+            }
+        };
+        let count = to - from;
+        let ends = header.flags & frame::END_STREAM != 0;
+        let s = match self.h2_find(p, header.stream) {
+            Some(s) => s,
+            None => {
+                let state = &self.sessions[session];
+                if header.stream > state.last_stream {
+                    self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
+                    return STOP;
+                }
+                // A stream that has ended, which the client may not know
+                // yet, or one that came after this server said to stop.
+                let unseen = state.closing && header.stream > state.promised;
+                if !self.h2_counted(shared, p, length) {
+                    return STOP;
+                }
+                if !unseen {
+                    self.h2_rst(p, header.stream, frame::STREAM_CLOSED);
+                }
+                return NEXT;
+            }
+        };
+        if self.conns[s].ended {
+            if !self.h2_counted(shared, p, length) {
+                return STOP;
+            }
+            return self.stream_error(shared, p, s, frame::STREAM_CLOSED);
+        }
+        // Until the client has read this server's settings, it may send
+        // what the default window allows.
+        let floor = if self.sessions[session].acked { 0 } else { STREAM_WINDOW - DEFAULT_WINDOW };
+        if self.conns[s].recv_window - (length as i64) < floor {
+            if !self.h2_counted(shared, p, length) {
+                return STOP;
+            }
+            return self.stream_error(shared, p, s, frame::FLOW_CONTROL_ERROR);
+        }
+        // A stream that the proxy itself is answering has no use for a body.
+        let wanted = self.conns[s].state == EXCHANGE && count > 0;
+        if wanted && !self.stream_fits(s, count) {
+            // The frame waits here until the stream has moved its body on.
+            self.sessions[session].blocked = s as u32;
+            return WAIT;
+        }
+        if !self.h2_counted(shared, p, length) {
+            return STOP;
+        }
+        let conn = &mut self.conns[s];
+        conn.recv_window -= length as i64;
+        conn.received = conn.received.saturating_add(count as u64);
+        if conn.has_declared && conn.received > conn.declared {
+            return self.stream_error(shared, p, s, frame::PROTOCOL_ERROR);
+        }
+        // Padding is used up as it comes.
+        conn.credit += (length - count) as i64;
+        if wanted {
+            let mut input = std::mem::replace(&mut self.conns[s].input, Buf::empty());
+            input.put(&self.conns[p].input.mem[from..to]);
+            self.conns[s].input = input;
+            self.conns[s].fed = true;
+            let state = &mut self.sessions[session];
+            state.useful = state.useful.saturating_add(count as u64);
+        }
+        if ends {
+            return self.stream_ended(shared, p, s);
+        }
+        if wanted || length > count {
+            // The stream has a body to move on, or padding to give the
+            // window back for.
+            self.enqueue(s);
+        }
+        NEXT
+    }
+
+    fn h2_headers(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
+        let session = self.conns[p].session as usize;
+        let found = {
+            let payload = &self.conns[p].input.mem[at..at + header.length];
+            match frame::content(payload, header.flags, true) {
+                Some((start, end)) => {
+                    // A stream that depends on itself is an error in it.
+                    let depends = header.flags & frame::HAS_PRIORITY != 0
+                        && start >= 5
+                        && frame::word(payload, start - 5) & 0x7fff_ffff == header.stream;
+                    Some((at + start, at + end, depends))
+                }
+                None => None,
+            }
+        };
+        let (from, to, bad) = match found {
+            Some(found) => found,
+            None => {
+                self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
+                return STOP;
+            }
+        };
+        let ends = header.flags & frame::END_STREAM != 0;
+        if header.flags & frame::END_HEADERS != 0 {
+            return self.h2_block(shared, p, header.stream, ends, bad, Some((from, to)));
+        }
+        let state = &mut self.sessions[session];
+        let length = to - from;
+        if state.block.len() != MAX_BLOCK {
+            state.block.resize(MAX_BLOCK, 0u8);
+        }
+        if length > state.block.len() {
+            self.h2_fail(shared, p, frame::ENHANCE_YOUR_CALM);
+            return STOP;
+        }
+        state.block[..length].copy_from_slice(&self.conns[p].input.mem[from..to]);
+        state.block_len = length;
+        state.block_open = true;
+        state.block_stream = header.stream;
+        state.block_ends = ends;
+        state.block_bad = bad;
+        state.block_frames = 1;
+        NEXT
+    }
+
+    fn h2_continuation(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
+        let session = self.conns[p].session as usize;
+        let state = &mut self.sessions[session];
+        let have = state.block_len;
+        let length = header.length;
+        state.block_frames += 1;
+        if have + length > state.block.len() || state.block_frames > MAX_BLOCK_FRAMES {
+            self.h2_fail(shared, p, frame::ENHANCE_YOUR_CALM);
+            return STOP;
+        }
+        state.block[have..have + length].copy_from_slice(&self.conns[p].input.mem[at..at + length]);
+        state.block_len = have + length;
+        if header.flags & frame::END_HEADERS == 0 {
+            return NEXT;
+        }
+        state.block_open = false;
+        let (stream, ends, bad) = (state.block_stream, state.block_ends, state.block_bad);
+        self.h2_block(shared, p, stream, ends, bad, None)
+    }
+
+    /// A whole header block: a new request, or the trailers of one. It is
+    /// decoded whatever becomes of it, so that the table stays the client's.
+    fn h2_block(&mut self, shared: &Shared, p: usize, stream: u32, ends: bool, bad: bool, range: Option<(usize, usize)>) -> u8 {
+        let session = self.conns[p].session as usize;
+        let (status, size) = {
+            let state = &mut self.sessions[session];
+            match range {
+                Some((from, to)) => {
+                    (hpack::decode(&self.conns[p].input.mem[from..to], &mut state.table, &mut self.list), to - from)
+                }
+                None => {
+                    let length = state.block_len;
+                    (hpack::decode(&state.block[..length], &mut state.table, &mut self.list), length)
+                }
+            }
+        };
+        if status != hpack::DECODED {
+            let code = if status == hpack::MALFORMED { frame::COMPRESSION_ERROR } else { frame::ENHANCE_YOUR_CALM };
+            self.h2_fail(shared, p, code);
+            return STOP;
+        }
+        let state = &mut self.sessions[session];
+        state.useful = state.useful.saturating_add(size as u64);
+
+        if let Some(s) = self.h2_find(p, stream) {
+            // An open stream: these are trailers, which must end it.
+            if self.conns[s].ended {
+                return self.stream_error(shared, p, s, frame::STREAM_CLOSED);
+            }
+            if !ends || bad || !h2::request::valid_trailers(&self.list) {
+                return self.stream_error(shared, p, s, frame::PROTOCOL_ERROR);
+            }
+            return self.stream_ended(shared, p, s);
+        }
+        let state = &mut self.sessions[session];
+        if stream <= state.last_stream {
+            // A stream that has ended. The client may not know yet.
+            self.h2_rst(p, stream, frame::STREAM_CLOSED);
+            return NEXT;
+        }
+        state.last_stream = stream;
+        if state.closing {
+            // The GOAWAY named a lower stream, so the client knows that
+            // this one was never looked at and can send it elsewhere.
+            return NEXT;
+        }
+        if bad {
+            self.h2_rst(p, stream, frame::PROTOCOL_ERROR);
+            return self.h2_misuse(shared, p);
+        }
+        let over = state.streams >= MAX_STREAMS;
+        let told = state.acked;
+        if over || !self.has_room() {
+            self.h2_rst(p, stream, frame::REFUSED_STREAM);
+            // A client that was told the limit and passes it is at fault.
+            // One that meets a full worker is not.
+            return if over && told { self.h2_misuse(shared, p) } else { NEXT };
+        }
+        if self.free.is_empty() {
+            self.evict_idle();
+        }
+        let s = match self.free.pop() {
+            Some(s) => s as usize,
+            None => {
+                self.h2_rst(p, stream, frame::REFUSED_STREAM);
+                return NEXT;
+            }
+        };
+
+        let generation = self.conns[s].generation;
+        let mut conn = Conn::new();
+        // A slot may be reused while its last turn is still queued.
+        conn.queued = self.conns[s].queued;
+        conn.kind = STREAM;
+        conn.generation = generation;
+        conn.fd = u32::MAX;
+        conn.writable = true;
+        conn.listener = self.conns[p].listener;
+        conn.remote = self.conns[p].remote;
+        conn.remote_len = self.conns[p].remote_len;
+        conn.server = shared.config.listeners[conn.listener as usize].servers[0] as u16;
+        conn.parent = p as u32;
+        conn.parent_generation = self.conns[p].generation;
+        conn.stream = stream;
+        conn.send_window = self.sessions[session].peer_window;
+        conn.recv_window = STREAM_WINDOW;
+        conn.ended = ends;
+        conn.to_head = asks_head(&self.list);
+        let first = self.sessions[session].first;
+        if first == NONE || (first as usize) >= self.conns.len() {
+            conn.next = s as u32;
+            conn.prev = s as u32;
+            self.sessions[session].first = s as u32;
+        } else {
+            let last = self.conns[first as usize].prev;
+            conn.next = first;
+            conn.prev = last;
+            self.conns[last as usize].next = s as u32;
+            self.conns[first as usize].prev = s as u32;
+        }
+        self.conns[s] = conn;
+        self.clients += 1;
+        let state = &mut self.sessions[session];
+        state.streams += 1;
+        state.opened = state.opened.saturating_add(1);
+        let limit = shared.config.servers[self.conns[s].server as usize].keepalive_requests;
+        let last_one = state.opened >= limit;
+        self.attach(s);
+
+        let (built, length) = {
+            let conn = &mut self.conns[s];
+            let mut writer = Writer::new(&mut conn.input.mem, 0);
+            let built = h2::request::build(&self.list, ends, &mut writer);
+            (built, writer.length)
+        };
+        let conn = &mut self.conns[s];
+        conn.has_declared = built.has_length;
+        conn.declared = built.length;
+        let mut step = NEXT;
+        if built.status == h2::request::MALFORMED {
+            step = self.stream_error(shared, p, s, frame::PROTOCOL_ERROR);
+        } else if built.status != h2::request::READY {
+            self.refuse(shared, s, built.status);
+        } else {
+            conn.input.end = length;
+            self.begin(shared, s, length);
+        }
+        if step == NEXT && last_one {
+            // As many requests as one connection may carry.
+            self.h2_goaway(p, frame::NO_ERROR);
+        }
+        step
+    }
+
+    fn h2_reset(&mut self, shared: &Shared, p: usize, header: &Header) -> u8 {
+        let session = self.conns[p].session as usize;
+        match self.h2_find(p, header.stream) {
+            Some(s) => {
+                self.conns[s].reset = true;
+                self.release_backend(shared, s, false);
+                self.close(s);
+                self.h2_misuse(shared, p)
+            }
+            None => {
+                if header.stream > self.sessions[session].last_stream {
+                    self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
+                    return STOP;
+                }
+                NEXT
+            }
+        }
+    }
+
+    fn h2_priority(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
+        // Priorities are read and not used. A malformed one is still an
+        // error in its stream.
+        let code = if header.length != 5 {
+            frame::FRAME_SIZE_ERROR
+        } else if frame::word(&self.conns[p].input.mem[at..at + 5], 0) & 0x7fff_ffff == header.stream {
+            frame::PROTOCOL_ERROR
+        } else {
+            return NEXT;
+        };
+        match self.h2_find(p, header.stream) {
+            Some(s) => self.stream_error(shared, p, s, code),
+            None => {
+                self.h2_rst(p, header.stream, code);
+                self.h2_misuse(shared, p)
+            }
+        }
+    }
+
+    fn h2_settings(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
+        let session = self.conns[p].session as usize;
+        if header.flags & frame::ACK != 0 {
+            self.sessions[session].acked = true;
+            return NEXT;
+        }
+        self.sessions[session].prefaced = true;
+        let count = header.length / 6;
+        let mut i = 0;
+        while i < count {
+            let (key, value) = frame::setting(&self.conns[p].input.mem[at..at + header.length], i);
+            i += 1;
+            if key == frame::SETTINGS_ENABLE_PUSH && value > 1 {
+                self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
+                return STOP;
+            }
+            if key == frame::SETTINGS_MAX_FRAME_SIZE && (value < 16384 || value > 0xff_ffff) {
+                self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
+                return STOP;
+            }
+            if key == frame::SETTINGS_INITIAL_WINDOW_SIZE {
+                if value as i64 > frame::MAX_WINDOW {
+                    self.h2_fail(shared, p, frame::FLOW_CONTROL_ERROR);
+                    return STOP;
+                }
+                // Every open stream's window moves by the difference.
+                let change = value as i64 - self.sessions[session].peer_window;
+                self.sessions[session].peer_window = value as i64;
+                let first = self.sessions[session].first;
+                let mut next = first;
+                let mut seen = 0;
+                let mut over = false;
+                while next != NONE && (next as usize) < self.conns.len() && seen <= MAX_STREAMS {
+                    let s = next as usize;
+                    let conn = &mut self.conns[s];
+                    conn.send_window += change;
+                    if conn.send_window > frame::MAX_WINDOW {
+                        over = true;
+                    }
+                    next = conn.next;
+                    if conn.stalled == FOR_STREAM && conn.send_window > 0 {
+                        conn.stalled = RUNNING;
+                        self.enqueue(s);
+                    }
+                    seen += 1;
+                    if next == first {
+                        break;
+                    }
+                }
+                if over {
+                    self.h2_fail(shared, p, frame::FLOW_CONTROL_ERROR);
+                    return STOP;
+                }
+            }
+        }
+        let mut bytes = [0u8; 16];
+        let length = {
+            let mut writer = Writer::new(&mut bytes, 0);
+            frame::settings_ack(&mut writer);
+            writer.length
+        };
+        self.h2_put(p, &bytes[..length]);
+        NEXT
+    }
+
+    fn h2_ping(&mut self, p: usize, header: &Header, at: usize) -> u8 {
+        if header.flags & frame::ACK != 0 {
+            return NEXT;
+        }
+        let mut bytes = [0u8; 24];
+        let (length, full) = {
+            let mut writer = Writer::new(&mut bytes, 0);
+            frame::ping_ack(&mut writer, &self.conns[p].input.mem[at..at + header.length]);
+            (writer.length, writer.full)
+        };
+        if !full {
+            self.h2_put(p, &bytes[..length]);
+        }
+        NEXT
+    }
+
+    fn h2_window(&mut self, shared: &Shared, p: usize, header: &Header, at: usize) -> u8 {
+        let session = self.conns[p].session as usize;
+        let increment = (frame::word(&self.conns[p].input.mem[at..at + header.length], 0) & 0x7fff_ffff) as i64;
+        if header.stream == 0 {
+            if increment == 0 {
+                self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
+                return STOP;
+            }
+            let state = &mut self.sessions[session];
+            state.send_window += increment;
+            if state.send_window > frame::MAX_WINDOW {
+                self.h2_fail(shared, p, frame::FLOW_CONTROL_ERROR);
+                return STOP;
+            }
+            if state.need_window > 0 && state.send_window > 0 {
+                self.h2_wake(p, FOR_CONNECTION);
+            }
+            return NEXT;
+        }
+        let s = match self.h2_find(p, header.stream) {
+            Some(s) => s,
+            None => {
+                if header.stream > self.sessions[session].last_stream {
+                    self.h2_fail(shared, p, frame::PROTOCOL_ERROR);
+                    return STOP;
+                }
+                return NEXT;
+            }
+        };
+        if increment == 0 {
+            return self.stream_error(shared, p, s, frame::PROTOCOL_ERROR);
+        }
+        let conn = &mut self.conns[s];
+        conn.send_window += increment;
+        if conn.send_window > frame::MAX_WINDOW {
+            return self.stream_error(shared, p, s, frame::FLOW_CONTROL_ERROR);
+        }
+        if conn.stalled == FOR_STREAM && conn.send_window > 0 {
+            conn.stalled = RUNNING;
+            self.enqueue(s);
+        }
+        NEXT
+    }
+}

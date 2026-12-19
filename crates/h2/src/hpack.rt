@@ -66,7 +66,26 @@ impl Table {
         }
     }
 
+    /// A table whose memory is set aside and not yet touched. `reset`
+    /// makes it ready.
+    pub fn reserved() -> Option<Table> {
+        let mut space = Vec::new();
+        space.try_reserve_exact(SPACE).ok()?;
+        Some(Table {
+            space,
+            entries: [Entry { start: 0, name: 0, value: 0 }; MAX_ENTRIES],
+            oldest: 0,
+            count: 0,
+            used: 0,
+            size: 0,
+            limit: MAX_TABLE,
+        })
+    }
+
     pub fn reset(&mut self) {
+        if self.space.len() != SPACE {
+            self.space.resize(SPACE, 0u8);
+        }
         self.oldest = 0;
         self.count = 0;
         self.used = 0;

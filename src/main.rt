@@ -72,10 +72,6 @@ fn main() -> ExitCode {
         }
     }
     for server in &parsed.servers {
-        if server.http2 {
-            say("ratgnix: http2 is not implemented yet\n");
-            return ExitCode::FAILURE;
-        }
         if server.access_log.is_some() {
             say("ratgnix: access_log is not implemented yet\n");
             return ExitCode::FAILURE;

@@ -125,7 +125,7 @@ def verify(graph, bindir):
     for crate, path in PROGRAMS.items():
         output, args = verdicts[crate]
         required_inputs = LIBRARY | {crate, "http"}
-        if crate == "h2check":
+        if crate != "h1check":
             required_inputs.add("h2")
         linked = set()
         for dep, theorem in theorems.items():

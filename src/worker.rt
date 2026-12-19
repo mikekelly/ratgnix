@@ -18,6 +18,8 @@ use http::request::{self, Request};
 use http::response::{self, Response};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod http2;
+
 /// The least free space worth moving payload into.
 const ROOM: usize = 64;
 const NONE: u32 = u32::MAX;
@@ -27,6 +29,10 @@ const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 const FREE: u8 = 0;
 const CLIENT: u8 = 1;
 const BACKEND: u8 = 2;
+/// An HTTP/2 connection, and one of its streams. A stream has no socket:
+/// it reads and writes through its connection. See `http2`.
+const H2: u8 = 3;
+const STREAM: u8 = 4;
 
 // A client's states.
 const HEAD: u8 = 0;
@@ -246,6 +252,39 @@ struct Conn {
     sent: u64,
     /// Whether the current exchange is counted in the backend's `active`.
     held: Option<Reservation>,
+
+    // An HTTP/2 connection.
+    session: u32,
+
+    // A stream.
+    /// The stream's connection, and that slot's generation then.
+    parent: u32,
+    parent_generation: u32,
+    stream: u32,
+    /// The ring of a connection's streams.
+    next: u32,
+    prev: u32,
+    /// What the stream is waiting for before it can write more.
+    stalled: u8,
+    /// Leading bytes of `output` that are whole frames. A body follows.
+    framed: usize,
+    /// The frame that ends the response has been made.
+    end_queued: bool,
+    /// The client has ended the request.
+    ended: bool,
+    /// Body bytes have come since the exchange last looked.
+    fed: bool,
+    /// The stream ends without a reset from this server.
+    reset: bool,
+    /// Body bytes moved on, for which the client is owed window, and how
+    /// far into the body window has been given back.
+    credit: i64,
+    credited: u64,
+    recv_window: i64,
+    send_window: i64,
+    has_declared: bool,
+    declared: u64,
+    received: u64,
 }
 
 impl Conn {
@@ -300,7 +339,36 @@ impl Conn {
             reused: false,
             sent: 0,
             held: None,
+            session: NONE,
+            parent: NONE,
+            parent_generation: 0,
+            stream: 0,
+            next: NONE,
+            prev: NONE,
+            stalled: 0,
+            framed: 0,
+            end_queued: false,
+            ended: false,
+            fed: false,
+            reset: false,
+            credit: 0,
+            credited: 0,
+            recv_window: 0,
+            send_window: 0,
+            has_declared: false,
+            declared: 0,
+            received: 0,
         }
+    }
+
+    /// Whether all of the response so far is on its way: nothing is left
+    /// in `output`, and a stream whose response is whole has said so.
+    fn drained(&self) -> bool {
+        self.output.len() == 0 && (self.kind != STREAM || !self.response_done || self.end_queued)
+    }
+
+    fn is_client(&self) -> bool {
+        self.kind == CLIENT || self.kind == STREAM
     }
 
     fn earliest(&mut self) {
@@ -327,7 +395,7 @@ impl Conn {
     fn client_timers(&mut self, server: &Server, now: u64, can_read: bool, read: bool, wrote: bool) {
         let want_body = can_read && !self.request_done;
         self.timers.client_body = gap(self.timers.client_body, now, server.body_timeout_ms, want_body, read);
-        self.timers.client_send = gap(self.timers.client_send, now, server.send_timeout_ms, self.output.len() > 0, wrote);
+        self.timers.client_send = gap(self.timers.client_send, now, server.send_timeout_ms, !self.drained(), wrote);
     }
 }
 
@@ -363,6 +431,25 @@ pub struct Worker {
     path: Vec<u8>,
     date: [u8; 29],
     date_second: u64,
+    /// One for each HTTP/2 connection there can be, if any listener takes
+    /// them, and the ones not in use.
+    sessions: Vec<http2::Session>,
+    session_free: Vec<u32>,
+    /// The header list of the request being read, and room for the header
+    /// block of a response.
+    list: h2::hpack::List,
+    block: Vec<u8>,
+}
+
+/// The framing of a request's body as it lies in the client's input. A
+/// stream's body is there as it came in DATA frames, ended by the stream.
+fn body_framing(kind: u8, request: &Request) -> u8 {
+    let framing = response::request_body(request.has_length, request.chunked);
+    if kind == STREAM && framing == response::BY_CHUNKS {
+        response::BY_CLOSE
+    } else {
+        framing
+    }
 }
 
 fn remote_text(address: &Address, out: &mut [u8; 40]) -> u8 {
@@ -585,6 +672,22 @@ impl Worker {
                 idle_count: 0,
             });
         }
+        // A connection takes a slot, and half the slots are for clients.
+        let mut wanted = false;
+        for listener in &shared.config.listeners {
+            if shared.config.servers[listener.servers[0]].http2 {
+                wanted = true;
+            }
+        }
+        let session_count = if wanted { slots / 2 } else { 0 };
+        let mut sessions = reserved(session_count)?;
+        let mut session_free = reserved(session_count)?;
+        i = 0;
+        while i < session_count {
+            sessions.push(http2::Session::reserved()?);
+            session_free.push((session_count - 1 - i) as u32);
+            i += 1;
+        }
         let now = sys::now_ms();
         let mut worker = Worker {
             poller: poller as u32,
@@ -608,6 +711,10 @@ impl Worker {
             path: vec![0u8; request::MAX_TARGET + 1],
             date: [0u8; 29],
             date_second: NEVER,
+            sessions,
+            session_free,
+            list: h2::hpack::List::new(),
+            block: vec![0u8; if wanted { http2::HEAD_BLOCK } else { 0 }],
         };
         worker.accept_more(true);
         if worker.poll_failed {
@@ -650,7 +757,9 @@ impl Worker {
                 if let Some(held) = conn.held.take() {
                     shared.health[conn.group as usize].finish(held, None);
                 }
-                sys::close(conn.fd);
+                if conn.kind != STREAM {
+                    sys::close(conn.fd);
+                }
             }
         }
         sys::close(self.poller);
@@ -775,6 +884,11 @@ impl Worker {
                 self.close(i);
             } else if conn.kind == BACKEND && conn.state == IDLE {
                 self.drop_idle(i);
+            } else if conn.kind == H2 && conn.state == LINGER {
+                self.close(i);
+            } else if conn.kind == H2 {
+                // Its streams run to their ends, and no more are taken.
+                self.h2_goaway(i, h2::frame::NO_ERROR);
             }
             i += 1;
         }
@@ -874,13 +988,21 @@ impl Worker {
     /// Closes a slot's socket and frees the slot. The caller has already
     /// unlinked it from its peer.
     fn close(&mut self, index: usize) {
-        if self.conns[index].kind == FREE {
+        let kind = self.conns[index].kind;
+        if kind == FREE {
             return;
         }
-        if self.conns[index].kind == CLIENT {
+        if kind == STREAM {
+            self.stream_closing(index);
+        } else if kind == H2 {
+            self.session_release(index);
+        }
+        if kind != BACKEND {
             self.clients -= 1;
         }
-        sys::close(self.conns[index].fd);
+        if kind != STREAM {
+            sys::close(self.conns[index].fd);
+        }
         self.detach(index);
         let conn = &mut self.conns[index];
         conn.kind = FREE;
@@ -898,6 +1020,12 @@ impl Worker {
     /// for an error. An orderly close sets `eof`.
     fn fill(&mut self, index: usize) -> i8 {
         let conn = &mut self.conns[index];
+        if conn.kind == STREAM {
+            // Its connection has put what came into the input already.
+            let fed = conn.fed;
+            conn.fed = false;
+            return if fed { 1 } else { 0 };
+        }
         if !conn.readable || conn.eof {
             return 0;
         }
@@ -935,6 +1063,9 @@ impl Worker {
     /// Writes a slot's output. Returns 1 for bytes, 0 for none and -1 for an
     /// error.
     fn flush(&mut self, index: usize) -> i8 {
+        if self.conns[index].kind == STREAM {
+            return self.stream_flush(index);
+        }
         let conn = &mut self.conns[index];
         if conn.output.len() == 0 || !conn.writable {
             return 0;
@@ -961,7 +1092,8 @@ impl Worker {
 
     fn step(&mut self, shared: &Shared, index: usize) {
         match self.conns[index].kind {
-            CLIENT => self.client_step(shared, index),
+            CLIENT | STREAM => self.client_step(shared, index),
+            H2 => self.h2_step(shared, index),
             BACKEND => {
                 if self.conns[index].state == IDLE {
                     // Its client may have completed the exchange earlier in
@@ -983,7 +1115,12 @@ impl Worker {
 
     fn client_step(&mut self, shared: &Shared, c: usize) {
         match self.conns[c].state {
-            HEAD => self.read_head(shared, c),
+            HEAD => {
+                // A stream's head comes whole, from its connection.
+                if self.conns[c].kind == CLIENT {
+                    self.read_head(shared, c);
+                }
+            }
             EXCHANGE => self.pump(shared, c),
             FLUSH => self.flush_client(shared, c),
             DRAIN => self.drain(shared, c),
@@ -997,6 +1134,29 @@ impl Worker {
         let filled = self.fill(c);
         if filled < 0 {
             self.close(c);
+            return;
+        }
+        let preface = self.h2_preface(shared, c);
+        if preface == 2 {
+            self.h2_start(shared, c);
+            return;
+        }
+        if preface == 1 && self.conns[c].input.len() > 0 {
+            // It may be the start of the HTTP/2 preface, which no HTTP/1
+            // request starts with. The rest is due as a head's is.
+            let conn = &mut self.conns[c];
+            if conn.eof {
+                self.close(c);
+                return;
+            }
+            if !conn.head_started {
+                conn.head_started = true;
+                let server = shared.config.listeners[conn.listener as usize].servers[0];
+                conn.deadline = self.now + shared.config.servers[server].header_timeout_ms;
+            }
+            if conn.readable {
+                self.enqueue(c);
+            }
             return;
         }
         // An empty line before a request line is ignored.
@@ -1078,6 +1238,10 @@ impl Worker {
     fn local(&mut self, shared: &Shared, c: usize, status: u16, location: usize, close: bool) {
         self.today();
         self.attach(c);
+        if self.conns[c].kind == STREAM {
+            self.stream_local(shared, c, status, location);
+            return;
+        }
         let conn = &mut self.conns[c];
         let server = &shared.config.servers[conn.server as usize];
         let close_after = close || conn.close_after || self.stopping;
@@ -1165,7 +1329,7 @@ impl Worker {
             self.local(shared, c, found.status, location, close);
             return;
         }
-        let framing = response::request_body(request.has_length, request.chunked);
+        let framing = body_framing(conn.kind, request);
         let expects = request.minor == 1 && request.expect_continue && request.has_body();
         conn.location = location as u16;
         conn.head_len = end;
@@ -1186,10 +1350,14 @@ impl Worker {
         conn.interim_len = if expects { CONTINUE.len() as u64 } else { 0 };
         if expects {
             self.attach(c);
-            self.conns[c].output.put(CONTINUE);
+            if self.conns[c].kind == STREAM {
+                self.conns[c].interim_len = self.stream_proceed(c);
+            } else {
+                self.conns[c].output.put(CONTINUE);
+            }
         }
         self.connect(shared, c, false);
-        if self.conns[c].kind == CLIENT && self.conns[c].state == EXCHANGE {
+        if self.conns[c].is_client() && self.conns[c].state == EXCHANGE {
             self.pump(shared, c);
         }
     }
@@ -1345,7 +1513,7 @@ impl Worker {
             let client = &mut self.conns[c];
             client.peer = b as u32;
             client.cursor = head_len;
-            client.request_body = Decoder::new(response::request_body(self.request.has_length, self.request.chunked), self.request.length);
+            client.request_body = Decoder::new(body_framing(client.kind, &self.request), self.request.length);
             client.request_done = client.request_body.ended();
             client.interims = 0;
             client.timers = Deadlines::new();
@@ -1451,7 +1619,7 @@ impl Worker {
         }
         if can_replay(conn.retained, sent, conn.idempotent) {
             self.connect(shared, c, stale);
-            if self.conns[c].kind == CLIENT && self.conns[c].state == EXCHANGE {
+            if self.conns[c].is_client() && self.conns[c].state == EXCHANGE {
                 self.enqueue(c);
             }
             return;
@@ -1470,7 +1638,8 @@ impl Worker {
         }
         conn.output.start = 0;
         conn.output.end = 0;
-        if conn.sent != 0 && conn.sent < conn.interim_len {
+        conn.framed = 0;
+        if conn.kind == CLIENT && conn.sent != 0 && conn.sent < conn.interim_len {
             // An interrupted interim head must finish before the error.
             conn.output.put(&CONTINUE[conn.sent as usize..]);
         }
@@ -1526,14 +1695,23 @@ impl Worker {
                 let mut out = std::mem::replace(&mut self.conns[b].output, Buf::empty());
                 let conn = &mut self.conns[c];
                 let before = conn.cursor;
-                let chunked = conn.request_body.kind == response::BY_CHUNKS;
+                // A stream's body of unknown length goes on in chunks.
+                let unframed = conn.kind == STREAM && conn.request_body.kind == response::BY_CLOSE;
+                let chunked = conn.request_body.kind == response::BY_CHUNKS || unframed;
                 let end = conn.input.end;
-                let state = transfer(&conn.input.mem[..end], &mut conn.cursor, &mut out, &mut conn.request_body, chunked);
+                let mut state = transfer(&conn.input.mem[..end], &mut conn.cursor, &mut out, &mut conn.request_body, chunked);
+                if unframed && state == body::MORE && conn.ended && conn.cursor == end && out.space() >= 5 {
+                    out.put(b"0\r\n\r\n");
+                    state = body::DONE;
+                }
                 if conn.cursor != before {
                     progress = true;
                 }
                 let too_large = server.max_body != 0 && conn.request_body.total > server.max_body;
                 self.conns[b].output = out;
+                if self.conns[c].kind == STREAM {
+                    self.stream_consumed(c);
+                }
                 if state == body::BAD || too_large {
                     self.fail_exchange(shared, c, if too_large { 413 } else { 400 });
                     return;
@@ -1668,7 +1846,7 @@ impl Worker {
             }
 
             if self.conns[c].response_done {
-                if self.conns[c].output.len() == 0 && self.conns[c].request_done && self.conns[b].output.len() == 0 {
+                if self.conns[c].drained() && self.conns[c].request_done && self.conns[b].output.len() == 0 {
                     self.finish(shared, c);
                     return;
                 }
@@ -1721,7 +1899,9 @@ impl Worker {
         let framing = response::response_body(self.conns[c].to_head, self.response.status, self.response.has_length, self.response.chunked);
         let unknown_length = framing == response::BY_CHUNKS || framing == response::BY_CLOSE;
         let conn = &mut self.conns[c];
-        conn.chunk_out = unknown_length && conn.minor == 1;
+        let stream = conn.kind == STREAM;
+        // A stream's frames say where its body ends.
+        conn.chunk_out = unknown_length && conn.minor == 1 && !stream;
         if unknown_length && conn.minor == 0 {
             // An HTTP/1.0 client learns the length from the close.
             conn.close_after = true;
@@ -1748,19 +1928,32 @@ impl Worker {
         out.compact();
         let close_after = self.conns[c].close_after;
         let chunk_out = self.conns[c].chunk_out;
+        let id = self.conns[c].stream;
+        let ends = self.conns[c].response_body.ended();
+        let before = out.end;
         let full = {
             let backend = &self.conns[b];
             let start = backend.input.start;
             let head = &backend.input.mem[start..start + end];
             let length = out.end;
             let mut writer = Writer::new(&mut out.mem, length);
-            emit::response(&mut writer, head, &self.response, &location.added, chunk_out, close_after);
+            if stream {
+                if !http2::response_frames(&mut writer, &mut self.block, id, head, &self.response, &location.added, ends) {
+                    writer.full = true;
+                }
+            } else {
+                emit::response(&mut writer, head, &self.response, &location.added, chunk_out, close_after);
+            }
             let (length, full) = (writer.length, writer.full);
             if !full {
                 out.end = length;
             }
             full
         };
+        if stream && !full {
+            self.conns[c].framed += out.end - before;
+            self.conns[c].end_queued = ends;
+        }
         self.conns[c].output = out;
         if full {
             // The head doesn't fit with what the proxy adds to it.
@@ -1788,6 +1981,11 @@ impl Worker {
     /// The exchange is over for the client: the response is written and the
     /// request has been read to its end.
     fn settle(&mut self, shared: &Shared, c: usize) {
+        if self.conns[c].kind == STREAM {
+            // A stream carries one exchange.
+            self.close(c);
+            return;
+        }
         let conn = &mut self.conns[c];
         conn.requests += 1;
         // Everything up to the cursor was this request.
@@ -1810,7 +2008,7 @@ impl Worker {
     fn begin_drain(&mut self, shared: &Shared, c: usize) {
         self.release_backend(shared, c, false);
         let conn = &mut self.conns[c];
-        if conn.close_after || self.stopping {
+        if conn.close_after || self.stopping || conn.kind == STREAM {
             // No subsequent request needs alignment. Flush the response
             // and shut down the write side even if the upload has stopped.
             conn.close_after = true;
@@ -1938,7 +2136,7 @@ impl Worker {
     /// sending, then discard what it still sends for a short while.
     fn end_client(&mut self, c: usize) {
         let conn = &mut self.conns[c];
-        if conn.eof {
+        if conn.eof || conn.kind == STREAM {
             self.close(c);
             return;
         }
@@ -1975,11 +2173,15 @@ impl Worker {
             self.close(c);
             return;
         }
-        if self.conns[c].output.len() > 0 {
+        if !self.conns[c].drained() {
             if wrote > 0 {
                 let conn = &mut self.conns[c];
                 conn.deadline = self.now.saturating_add(shared.config.servers[conn.server as usize].send_timeout_ms);
             }
+            return;
+        }
+        if self.conns[c].kind == STREAM {
+            self.close(c);
             return;
         }
         self.conns[c].requests += 1;
@@ -2015,9 +2217,13 @@ impl Worker {
             }
             return;
         }
+        if conn.kind == H2 {
+            self.h2_expire(shared, index);
+            return;
+        }
         match conn.state {
             HEAD => {
-                if conn.input.len() > 0 {
+                if conn.input.len() > 0 && conn.kind == CLIENT {
                     // A head that never finished.
                     self.refuse(shared, index, 408);
                 } else {
