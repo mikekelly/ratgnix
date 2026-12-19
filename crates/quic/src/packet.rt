@@ -281,12 +281,14 @@ pub fn least(draft: &Draft) -> usize {
 /// bytes to follow it: writes the length a long header states. False if
 /// the packet can't be.
 pub fn finish(out: &mut [u8], draft: &Draft, end: usize) -> bool {
-    if end < draft.payload || end > out.len() || out.len() - end < TAG || end - draft.payload < least(draft) {
+    if draft.size == 0 || draft.size > 4 || draft.payload < draft.start
+        || end < draft.payload || end > out.len() || out.len() - end < TAG || end - draft.payload < least(draft)
+    {
         return false;
     }
     if draft.long {
         let length = draft.size + (end - draft.payload) + TAG;
-        if length >= 1 << 14 || draft.length + 2 > out.len() {
+        if length >= 1 << 14 || draft.length > out.len() || out.len() - draft.length < 2 {
             return false;
         }
         out[draft.length] = 0x40 | (length >> 8) as u8;
@@ -297,18 +299,19 @@ pub fn finish(out: &mut [u8], draft: &Draft, end: usize) -> bool {
 
 /// The sample of a packet written, once its tag is in place after `end`.
 pub fn written_sample(out: &[u8], draft: &Draft, end: usize) -> Option<[u8; SAMPLE]> {
-    let from = draft.number + 4;
-    if end > out.len() || out.len() - end < TAG || from + SAMPLE > end + TAG {
+    let from = draft.number.checked_add(4)?;
+    let stop = from.checked_add(SAMPLE)?;
+    if end > out.len() || out.len() - end < TAG || stop > end + TAG {
         return None;
     }
     let mut found = [0u8; SAMPLE];
-    found.copy_from_slice(&out[from..from + SAMPLE]);
+    found.copy_from_slice(&out[from..stop]);
     Some(found)
 }
 
 /// Protects the first byte and the number of a packet written.
 pub fn protect(out: &mut [u8], draft: &Draft, mask: &[u8; 5]) {
-    if draft.start >= out.len() || draft.size > 4 || draft.number > out.len() || out.len() - draft.number < draft.size {
+    if draft.start >= out.len() || draft.size == 0 || draft.size > 4 || draft.number > out.len() || out.len() - draft.number < draft.size {
         return;
     }
     out[draft.start] ^= mask[0] & (if draft.long { 0x0f } else { 0x1f });

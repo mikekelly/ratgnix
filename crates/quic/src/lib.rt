@@ -2,6 +2,7 @@
 //! takes bytes and the time and returns a decision or bytes to send.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
+#![never_panics]
 
 pub mod conn;
 pub mod frame;

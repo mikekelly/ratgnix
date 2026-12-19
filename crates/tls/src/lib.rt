@@ -6,6 +6,7 @@
 //! branches or table lookups on secret values all the same.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
+#![never_panics]
 
 pub mod aead;
 pub mod aes;

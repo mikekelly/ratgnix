@@ -107,7 +107,7 @@ impl Direction {
     /// record that holds `kind`. False if this cannot be done, and then
     /// `out` is as it was before `begin`.
     pub fn finish(&mut self, kind: u8, out: &mut Vec<u8>, start: usize) -> bool {
-        if !self.on || self.sequence == u64::MAX || start + HEADER > out.len() {
+        if !self.on || self.sequence == u64::MAX || start > out.len() || out.len() - start < HEADER {
             out.truncate(start);
             return false;
         }

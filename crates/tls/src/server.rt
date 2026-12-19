@@ -117,12 +117,21 @@ impl Session {
     }
 
     fn fail(&mut self, alert: u8) -> Step {
+        self.read.clear();
+        self.client = [0u8; 32];
+        self.server = [0u8; 32];
         self.state = DEAD;
         Step { kind: FAILED, used: 0, start: 0, length: 0, alert }
     }
 
     /// The peer ended it, cleanly or with an alert: nothing is owed back.
     fn ended(&mut self, state: u8, used: usize) -> Step {
+        self.read.clear();
+        self.client = [0u8; 32];
+        if state == DEAD {
+            self.write.clear();
+            self.server = [0u8; 32];
+        }
         self.state = state;
         step(END, used)
     }
@@ -130,7 +139,7 @@ impl Session {
     /// A change_cipher_spec record, which means nothing in TLS 1.3 and is
     /// dropped (RFC 8446 section 5), a few times.
     fn change(&mut self, record: &[u8]) -> Step {
-        self.changes += 1;
+        self.changes = self.changes.saturating_add(1);
         if record.len() != record::HEADER + 1 || record[record::HEADER] != 1 || self.changes > 4 {
             return self.fail(record::UNEXPECTED_MESSAGE);
         }
@@ -140,7 +149,7 @@ impl Session {
     /// Early data this server did not agree to take (RFC 8446 section
     /// 4.2.10): stepped over, up to a limit.
     fn skip(&mut self, used: usize) -> Step {
-        self.skipped += used;
+        self.skipped = self.skipped.saturating_add(used);
         if self.skipped > EARLY {
             return self.fail(record::BAD_RECORD_MAC);
         }
@@ -291,7 +300,11 @@ impl Session {
         if self.held > scratch.len() {
             return record::INTERNAL_ERROR;
         }
-        if chain.len() + FLIGHT > record::LARGEST || record::room(out) < chain.len() + FLIGHT + flight::HELLO + 40 {
+        if chain.len() > record::LARGEST - FLIGHT {
+            return record::INTERNAL_ERROR;
+        }
+        let need = chain.len() + FLIGHT + flight::HELLO + 40;
+        if record::room(out) < need {
             return record::INTERNAL_ERROR;
         }
         let mut message = [0u8; flight::HELLO];
@@ -354,7 +367,7 @@ impl Session {
                     return self.fail(record::UNEXPECTED_MESSAGE);
                 }
                 let body = &record[record::HEADER..record::HEADER + opened.length];
-                if self.held + body.len() > 36 || scratch.len() < 36 {
+                if self.held > 36 || body.len() > 36 - self.held || scratch.len() < 36 {
                     return self.fail(record::UNEXPECTED_MESSAGE);
                 }
                 scratch[self.held..self.held + body.len()].copy_from_slice(body);
@@ -401,12 +414,12 @@ impl Session {
         if opened.alert != 0 {
             return self.fail(opened.alert);
         }
-        self.records += 1;
+        self.records = self.records.saturating_add(1);
         match opened.kind {
             record::DATA => {
                 if opened.length == 0 {
                     // Legal, and of no use: a run of them is refused.
-                    self.empties += 1;
+                    self.empties = self.empties.saturating_add(1);
                     if self.empties > 32 {
                         return self.fail(record::UNEXPECTED_MESSAGE);
                     }
@@ -436,7 +449,7 @@ impl Session {
                 }
                 let requested = body[4] == 1;
                 // A client has no reason to change keys this often.
-                self.updates += 1;
+                self.updates = self.updates.saturating_add(1);
                 if self.updates > 8 + self.records / 1024 {
                     return self.fail(record::UNEXPECTED_MESSAGE);
                 }

@@ -87,7 +87,9 @@ fn block(text: &[u8], from: usize) -> Option<Block> {
     let body_end = find(text, body, b"-----END ")?;
     let closing = body_end + 9;
     let length = label_end - label;
-    if text.len() - closing < length + 5 || text[closing..closing + length] != text[label..label_end] {
+    if length == 0 || text.len() < closing || text.len() - closing < 5 || text.len() - closing - 5 < length
+        || text[closing..closing + length] != text[label..label_end]
+    {
         return None;
     }
     if &text[closing + length..closing + length + 5] != b"-----" {
@@ -108,10 +110,18 @@ fn element(data: &[u8], at: usize, end: usize) -> Option<(u8, usize, usize)> {
         first
     } else if first == 0x81 && end - start >= 1 {
         start += 1;
-        data[start - 1] as usize
+        let len = data[start - 1] as usize;
+        if len < 0x80 {
+            return None;
+        }
+        len
     } else if first == 0x82 && end - start >= 2 {
         start += 2;
-        (data[start - 2] as usize) << 8 | data[start - 1] as usize
+        let len = (data[start - 2] as usize) << 8 | data[start - 1] as usize;
+        if len < 0x100 {
+            return None;
+        }
+        len
     } else {
         return None;
     };
@@ -264,6 +274,9 @@ pub fn chain(text: &[u8]) -> Result<(Vec<u8>, usize, usize), &'static str> {
             Some((0x30, _, end)) if end == der.len() => {}
             _ => return Err(NOT_A_CERTIFICATE),
         }
+        if list.len() > CHAIN || CHAIN - list.len() < 5 || CHAIN - list.len() - 5 < der.len() {
+            return Err("the certificate chain in ssl_certificate is over 15 KiB, more than one flight holds");
+        }
         push24(&mut list, der.len());
         if count == 0 {
             first = (list.len(), list.len() + der.len());
@@ -273,9 +286,6 @@ pub fn chain(text: &[u8]) -> Result<(Vec<u8>, usize, usize), &'static str> {
         list.push(0);
         list.push(0);
         count += 1;
-        if list.len() > CHAIN {
-            return Err("the certificate chain in ssl_certificate is over 15 KiB, more than one flight holds");
-        }
     }
     if count == 0 {
         return Err(NOT_A_CERTIFICATE);
@@ -297,7 +307,7 @@ pub fn load(table: &Table, certificates: &[u8], key: &[u8]) -> Result<Identity, 
     let number = private(key)?;
     let key = Key::new(table, &number).ok_or(NOT_A_KEY)?;
     let (chain, start, end) = chain(certificates)?;
-    if find(&chain[start..end], 0, &key.public).is_none() {
+    if start > end || end > chain.len() || find(&chain[start..end], 0, &key.public).is_none() {
         return Err("ssl_certificate_key is not the key of the first certificate in ssl_certificate");
     }
     Ok(Identity { key, chain })
