@@ -349,7 +349,7 @@ pub fn normalize(path: &[u8], out: &mut [u8]) -> Option<usize> {
 /// Resolves a trailing `.` or `..` segment of `out[..used]`.
 fn close_segment(out: &mut [u8], used: usize) -> Option<usize>
     requires { used ≤ length out.old }
-    ensures { (kept : ℕ) → result ≡ Some kept → kept ≤ used }
+    ensures { elim result [ Some kept ↦ kept ≤ used | None ↦ ⊤ ] }
 {
     // Find the start of the last segment.
     let mut start = used;

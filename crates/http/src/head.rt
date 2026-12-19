@@ -133,7 +133,7 @@ pub fn bare_lf(buffer: &[u8], from: usize) -> bool {
 /// value and CRLF. Returns the index after the CRLF. Anything else is refused,
 /// including a space before the colon and a folded line.
 pub fn field_line(head: &[u8], at: usize, field: &mut Field) -> Option<usize>
-    ensures { (next : ℕ) → result ≡ Some next → next ≤ length head.now }
+    ensures { elim result [ Some next ↦ next ≤ length head.now | None ↦ ⊤ ] }
 {
     let length = head.len();
     let mut i = at;
