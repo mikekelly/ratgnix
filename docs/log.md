@@ -447,7 +447,7 @@ At startup the tool checks that each row is on the suite it claims: a client tha
 
 The builder is a virtual machine with two cores of an i5-12600H and Linux 7.0, shared with other jobs. Everything is on loopback with the kernel's default socket buffers. `worker_processes 1` and `worker_connections 4096` for both proxies.
 
-There were two runs of five rounds. The first began with the builder idle and ended with other jobs on it, on the build of `8dc5b46`. The second ran while other jobs filled both cores throughout, on the build of `f8bd289`, which is the same proxy with four faults fixed. Rates in the second run are about a third of the first. The processor time for each unit of work moved by less than a tenth between the runs in 24 of the 35 cells and by a quarter at most, so both are given, the first run before the stroke.
+There were two runs of five rounds. The first began with the builder idle and ended with other jobs on it, on the build of `8dc5b46`. The second ran while other jobs filled both cores throughout, on the build of `f8bd289`, which is the same proxy with four faults fixed. Rates in the second run are a third to two thirds of the first, but for ratgnix with one request at a time, which had no one-second waits in the second run and went from 1,283 to 1,356 a second. The processor time for each unit of work moved by less than a tenth between the runs in 24 of the 35 cells and by 26% at most, so both are given, the first run before the stroke.
 
 Proxy processor time for each GiB, request or connection:
 
@@ -516,3 +516,39 @@ curl's own processor time in the same run, since a proxy can make the same clien
 - The 16 KiB upload window and the 32 KiB a stream may have on its way were chosen for memory, and the upload and sixteen-stream rows are what they cost on loopback. On a path with a real round trip they will cost more.
 - Memory is written at startup and not as it is used. That fails early when there is not enough, and it is why an idle ratgnix is larger than a busy nginx. Whether to keep it is a decision that has not been made.
 - The hosted job cannot run this benchmark: its curl has no HTTP/3.
+
+## 2026-12-19 · A review of TLS, QUIC and HTTP/3, checked
+
+### What was done
+
+The second agent reviewed `main` at `8dc5b46` and listed fourteen faults as serious: five where the worker joins the protocols, five in `crates/quic`, one in `crates/tls` and three in HTTP/1 and health marking. Each of the first eleven was read against the code before anything was changed, and where a fault could be reached from outside, a test was written that fails on the old code.
+
+### What held up and was fixed
+
+- **A stream could forget bytes it still owed.** A stream's account of what it sent keeps eight runs of lost bytes. When an acknowledgment fell inside a run and there was no room for the two runs that leaves, the upper one was dropped. Bytes that no packet in flight carried were then never sent again, and the stream stopped for good. The run is now left whole, which sends some bytes twice. Runs joined for want of room could also hold bytes below the base, which the worker has let go of and cannot send, and those are now cut away as the base moves. This needs more than eight gaps at once and so a path that loses a good deal, which loopback never does.
+- **An early answer waited behind a body nobody wanted.** An HTTP/2 connection stops reading while a frame of a request body waits for room in its stream. If the backend then answered and the stream went on to flush the answer, nothing told the connection to read on, so the `WINDOW_UPDATE` that a large answer needs was never read, and the answer waited for `send_timeout`. The stream now lets its connection read on when it gives the backend up. A backend that answers, keeps its connection and reads no more held the connection the same way: it is now given up as soon as a frame waits on it.
+- **Bytes of a ClientHello could be replaced.** A `CRYPTO` frame that brought again a place that had already come overwrote it. First packets are under keys that anyone who sees them can make. What came first is now kept.
+- **A handshake that failed late left half a record.** If the rest of a TLS flight could not be made, the start of a protected record stayed in front of the alert. Nothing outside reaches that, so there is no test for it.
+
+### What did not hold up, or is rated lower
+
+- **A Retry token is not signed over the address without the port.** It is signed over the whole socket address. A test now takes one client's token to another port and is sent away. That no table of used tokens is needed follows from this by reasoning, not by test: the same token from the same address and port finds the same handshake.
+- **Forged first packets that push the packet-number floor up, and a probe that counts its two oldest packets as lost.** Anyone who can forge a first packet can end the handshake with a `CONNECTION_CLOSE`, which QUIC does not defend against, so the first adds nothing. The second is a simplification that costs a spurious retransmission at each probe.
+- **Key updates.** A packet that opens under the next keys is the peer's, since nothing else has them. Packets of the phase before that arrive late are dropped and counted as forgeries, which is harsher than it need be and no more.
+- **Two connections of 128 streams fill a worker of 512.** They do. A stream is a slot, as the design says, and nginx spends a connection on each proxied stream too. It is a limit to size against and not a fault.
+
+### What held up and is open
+
+- **Memory is written at startup**, about 30 KiB for each QUIC connection there could be. The benchmark above shows what that costs. Whether to write it only as it is used is undecided.
+- **`http2` is taken from a listener's first server**, where nginx takes it from the server the handshake names. Changing it changes what a worker reserves, which belongs with the startup checks.
+- **Before a client has acknowledged the proxy's settings it may send a stream 65,535 bytes**, twice what a stream holds. A frame that does not fit holds the connection's reading until the backend takes the body or a timer ends the wait.
+- **A backend that answers early and reads no more, while its client stays inside its window, has not been tried.** Before the second change above, such a backend with a frame waiting on it ran into `proxy_send_timeout`, and the stream was then reset with 1,000 of 5,000 bytes delivered though the proxy had the rest. With the change the answer arrives whole at once. Where no frame waits, the timer still ends the exchange, and what the client has by then was not looked at.
+- The three faults in HTTP/1 and health marking, and the review's longer list of lesser ones, have not been gone through here.
+
+### Evidence
+
+- `quiccheck sends` drives a stream's account from a script. `Codec.test_what_a_stream_sent_is_all_acknowledged_in_the_end` runs 151 scripts beside an account of its own: every byte must go until it is acknowledged, and none below the base may go again. On the old code a stream stops at 17,661 of 40,624 bytes.
+- `Faults.test_an_early_answer_while_the_body_is_held_back` and `test_an_early_answer_from_a_backend_that_keeps_its_connection` in `tests/test_h2_proxy.py` hold a frame back the way a client can before it acknowledges settings. Each timed out on the code before its fix.
+- `Served.test_bytes_of_a_hello_that_come_again_change_nothing` failed on the old code with a decode error.
+- `Limits.test_handshakes_under_pressure` has the token from another port. It passed before any change, which is the point.
+- `Served.test_more_gaps_than_are_remembered` loses every other packet of a flight through the whole server. It passed before the fix too, and is kept for what it covers.

@@ -529,6 +529,15 @@ impl Worker {
         }
     }
 
+    /// Whether a connection has stopped reading for want of room in this
+    /// stream.
+    pub fn stream_holds(&self, s: usize) -> bool {
+        match self.parent_of(s) {
+            Some(p) => self.sessions[self.conns[p].session as usize].blocked == s as u32,
+            None => false,
+        }
+    }
+
     /// Lets a connection read on, if it was waiting for this stream.
     pub fn stream_unblock(&mut self, s: usize) {
         if let Some(p) = self.parent_of(s) {
@@ -1205,6 +1214,11 @@ impl Worker {
         if wanted && !self.stream_fits(s, count) {
             // The frame waits here until the stream has moved its body on.
             self.sessions[session].blocked = s as u32;
+            if self.conns[s].response_done {
+                // Its backend has answered and is not taking the rest:
+                // the stream decides whether to go on waiting for it.
+                self.enqueue(s);
+            }
             return WAIT;
         }
         if !self.h2_counted(shared, p, length) {

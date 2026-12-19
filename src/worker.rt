@@ -2046,8 +2046,12 @@ impl Worker {
                 }
                 // The backend answered before the request ended. While it
                 // keeps its connection, it is owed the rest of the body.
-                // Otherwise the rest is read and dropped here.
-                if !self.conns[c].reusable || self.conns[b].eof || self.conns[b].failed {
+                // Otherwise the rest is read and dropped here. So it is
+                // when an HTTP/2 connection has stopped reading until this
+                // stream's body moves on: a backend that has answered and
+                // takes no more may not hold a client's other streams, or
+                // the window update its own answer waits for.
+                if !self.conns[c].reusable || self.conns[b].eof || self.conns[b].failed || self.stream_holds(c) {
                     self.conns[c].client_timers(server, self.now, true, client_read, client_wrote);
                     self.begin_drain(shared, c);
                     return;

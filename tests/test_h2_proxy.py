@@ -585,6 +585,14 @@ class Faults(Live):
         self.usable(connection)
 
     def test_an_early_answer_while_the_body_is_held_back(self):
+        self.early_answer(b"Connection: close\r\n")
+
+    def test_an_early_answer_from_a_backend_that_keeps_its_connection(self):
+        # It keeps it and reads no more. The proxy owes such a backend the
+        # rest of the body, but not at the price of its client's connection.
+        self.early_answer(b"")
+
+    def early_answer(self, fields):
         # A backend that takes the head, leaves the body, and then answers
         # with more than the client's window for the stream. The client
         # has sent all that the window it began with allows, which is more
@@ -610,7 +618,7 @@ class Faults(Live):
                         return
                     head += byte
                 answer.wait(30)
-                backend.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n" + pattern(5000))
+                backend.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 5000\r\n" + fields + b"\r\n" + pattern(5000))
                 over.wait(30)
 
         thread = threading.Thread(target=serve, daemon=True)
