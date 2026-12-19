@@ -25,7 +25,7 @@ class Verdict(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.bin = pathlib.Path(temp.name)
         self.program = self.bin / "ratgnix"
-        libs = verifier.LIBRARY | {"http", "h2"}
+        libs = verifier.LIBRARY | {"http", "h2", "tls"}
         self.proofs = {name: action(name, "theorem") for name in libs | set(verifier.PROGRAMS)}
         self.executables = {}
         for name, path in verifier.PROGRAMS.items():
@@ -33,7 +33,7 @@ class Verdict(unittest.TestCase):
             program.parent.mkdir(exist_ok=True, parents=True)
             program.write_bytes(name.encode())
             program.with_suffix(".verdict").write_bytes(name.encode())
-            deps = libs - {"h2"} if name == "h1check" else libs
+            deps = verifier.LIBRARY | verifier.CRATES[name]
             inputs = [self.proofs[dep]["arguments"][5] for dep in sorted(deps | {name})]
             self.executables[name] = action(name, "verdict", "-O3", "--whole-program", *inputs)
         self.graph = {"actions": list(self.proofs.values()) + list(self.executables.values())}

@@ -4,11 +4,11 @@ RATTLE ?= ../rattle/rattle
 OUT ?= build
 BAZEL ?= bazel
 
-.PHONY: all check dev fast h1check h2check test loadgen
+.PHONY: all check dev fast h1check h2check tlscheck test loadgen
 all: check
 
 check:
-	$(BAZEL) build //:ratgnix //tools/h1check //tools/h2check
+	$(BAZEL) build //:ratgnix //tools/h1check //tools/h2check //tools/tlscheck
 
 libs := $(RATTLE)/library
 inputs := core=$(libs)/core/src/lib.rt \
@@ -42,10 +42,18 @@ h2check:
 		--library-crates core,os,access,heap,global,alloc,std \
 		--output $(OUT)/h2check $(inputs) $(crates) h2check=tools/h2check/src/main.rt,core,std,http,h2
 
-# Runs the suite against the unproved build. Set RATGNIX, H1CHECK and H2CHECK
-# to test other executables, such as the ones `make check` leaves in bazel-bin.
-test: dev h1check h2check
+tlscheck:
+	mkdir -p $(OUT)
+	$(RATTLE)/build/rattle build --unproved $(TLSFLAGS) --crate-name tlscheck \
+		--library-crates core,os,access,heap,global,alloc,std \
+		--output $(OUT)/tlscheck $(inputs) tls=crates/tls/src/lib.rt,core,std tlscheck=tools/tlscheck/src/main.rt,core,std,tls
+
+# Runs the suite against the unproved build. Set RATGNIX, H1CHECK, H2CHECK and
+# TLSCHECK to test other executables, such as the ones `make check` leaves in
+# bazel-bin.
+test: dev h1check h2check tlscheck
 	RATGNIX=$(abspath $(OUT))/ratgnix-dev H1CHECK=$(abspath $(OUT))/h1check H2CHECK=$(abspath $(OUT))/h2check \
+		TLSCHECK=$(abspath $(OUT))/tlscheck \
 		python3 -m unittest discover -s tests $(TESTFLAGS)
 
 # A small load generator for tools/bench.py. See its first lines.

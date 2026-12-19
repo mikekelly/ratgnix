@@ -1,0 +1,56 @@
+//! AEAD_CHACHA20_POLY1305 (RFC 8439 section 2.8).
+#![dialect(Rust)]
+
+use crate::chacha20;
+use crate::poly1305::Poly1305;
+
+pub const TAG: usize = 16;
+
+fn tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; TAG] {
+    let mut first = [0u8; 64];
+    chacha20::block(key, 0, nonce, &mut first);
+    let mut one_time = [0u8; 32];
+    one_time.copy_from_slice(&first[..32]);
+    let mut mac = Poly1305::new(&one_time);
+    mac.update(aad);
+    mac.pad16();
+    mac.update(ciphertext);
+    mac.pad16();
+    let mut lengths = [0u8; 16];
+    let a = aad.len() as u64;
+    let c = ciphertext.len() as u64;
+    let mut i = 0;
+    while i < 8 {
+        lengths[i] = (a >> (8 * i as u32)) as u8;
+        lengths[8 + i] = (c >> (8 * i as u32)) as u8;
+        i += 1;
+    }
+    mac.update(&lengths);
+    mac.finish()
+}
+
+/// Encrypts `data` where it is and returns the tag that goes after it.
+pub fn seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; TAG] {
+    chacha20::apply(key, 1, nonce, data);
+    tag(key, nonce, aad, data)
+}
+
+/// Checks `tag` and, only if it is right, decrypts `data` where it is.
+/// The comparison looks at every byte whatever it finds.
+pub fn open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8], given: &[u8]) -> bool {
+    if given.len() != TAG {
+        return false;
+    }
+    let expected = tag(key, nonce, aad, data);
+    let mut difference = 0u8;
+    let mut i = 0;
+    while i < TAG {
+        difference |= expected[i] ^ given[i];
+        i += 1;
+    }
+    if difference != 0 {
+        return false;
+    }
+    chacha20::apply(key, 1, nonce, data);
+    true
+}

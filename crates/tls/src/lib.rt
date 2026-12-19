@@ -1,0 +1,15 @@
+//! TLS 1.3 with no IO, from the primitives up. Everything here takes bytes
+//! and returns bytes or a decision. Nothing allocates.
+//!
+//! Rattle says nothing about how long code takes to run, so nothing here
+//! is claimed to be free of timing channels. The code is written without
+//! branches or table lookups on secret values all the same.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod aead;
+pub mod chacha20;
+pub mod hmac;
+pub mod poly1305;
+pub mod sha256;
+pub mod x25519;

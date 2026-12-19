@@ -1,0 +1,283 @@
+//! X25519 (RFC 7748). A field element is five limbs of 51 bits, so that a
+//! product of two limbs fits 128 bits with room to sum five of them.
+//!
+//! Limb arithmetic wraps where it could in principle overflow. The bounds
+//! in the comments say it never does. If one of them were wrong, the cost
+//! would be a wrong answer for the peer that found the input, and not an
+//! abort of the process.
+#![dialect(Rust)]
+
+type Field = [u64; 5];
+
+const MASK: u64 = (1 << 51) - 1;
+
+fn load(bytes: &[u8; 32], at: usize) -> u64 {
+    let mut value = 0u64;
+    let mut i = 0;
+    while i < 8 {
+        value |= (bytes[at + i] as u64) << (8 * i as u32);
+        i += 1;
+    }
+    value
+}
+
+/// The low 255 bits of `n`. The top bit is dropped, as the RFC requires.
+fn unpack(n: &[u8; 32]) -> Field {
+    let l0 = load(n, 0);
+    let l1 = load(n, 8);
+    let l2 = load(n, 16);
+    let l3 = load(n, 24);
+    [
+        l0 & MASK,
+        ((l0 >> 51) | (l1 << 13)) & MASK,
+        ((l1 >> 38) | (l2 << 26)) & MASK,
+        ((l2 >> 25) | (l3 << 39)) & MASK,
+        (l3 >> 12) & MASK,
+    ]
+}
+
+/// One pass of carries. Limbs under 2^63 come out under 2^51, except the
+/// lowest, which can exceed it by 19 times the carry out of the top.
+fn carry(t: &mut Field) {
+    t[1] = t[1].wrapping_add(t[0] >> 51);
+    t[0] &= MASK;
+    t[2] = t[2].wrapping_add(t[1] >> 51);
+    t[1] &= MASK;
+    t[3] = t[3].wrapping_add(t[2] >> 51);
+    t[2] &= MASK;
+    t[4] = t[4].wrapping_add(t[3] >> 51);
+    t[3] &= MASK;
+    t[0] = t[0].wrapping_add((t[4] >> 51).wrapping_mul(19));
+    t[4] &= MASK;
+}
+
+/// The one representative below 2^255 - 19, as 32 bytes.
+fn pack(f: &Field) -> [u8; 32] {
+    let mut t = *f;
+    carry(&mut t);
+    carry(&mut t);
+    // Now t is under 2^255 + 19. It is at least p exactly when adding 19
+    // carries out of bit 255.
+    let mut q = t[0].wrapping_add(19) >> 51;
+    q = t[1].wrapping_add(q) >> 51;
+    q = t[2].wrapping_add(q) >> 51;
+    q = t[3].wrapping_add(q) >> 51;
+    q = t[4].wrapping_add(q) >> 51;
+    t[0] = t[0].wrapping_add(q.wrapping_mul(19));
+    t[1] = t[1].wrapping_add(t[0] >> 51);
+    t[0] &= MASK;
+    t[2] = t[2].wrapping_add(t[1] >> 51);
+    t[1] &= MASK;
+    t[3] = t[3].wrapping_add(t[2] >> 51);
+    t[2] &= MASK;
+    t[4] = t[4].wrapping_add(t[3] >> 51);
+    t[3] &= MASK;
+    t[4] &= MASK;
+    let words = [
+        t[0] | (t[1] << 51),
+        (t[1] >> 13) | (t[2] << 38),
+        (t[2] >> 26) | (t[3] << 25),
+        (t[3] >> 39) | (t[4] << 12),
+    ];
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        out[i] = (words[i / 8] >> (8 * (i % 8) as u32)) as u8;
+        i += 1;
+    }
+    out
+}
+
+/// Limbs under 2^53 in, under 2^54 out.
+fn add(a: &Field, b: &Field) -> Field {
+    [
+        a[0].wrapping_add(b[0]),
+        a[1].wrapping_add(b[1]),
+        a[2].wrapping_add(b[2]),
+        a[3].wrapping_add(b[3]),
+        a[4].wrapping_add(b[4]),
+    ]
+}
+
+/// `a - b`, with twice the modulus added so that no limb goes below zero.
+/// The limbs of `b` must be under 2^52 - 38, which holds for every product.
+/// With limbs of `a` under 2^52, the result is under 2^53.
+fn sub(a: &Field, b: &Field) -> Field {
+    const LOW: u64 = (1 << 52) - 38;
+    const REST: u64 = (1 << 52) - 2;
+    [
+        a[0].wrapping_add(LOW).wrapping_sub(b[0]),
+        a[1].wrapping_add(REST).wrapping_sub(b[1]),
+        a[2].wrapping_add(REST).wrapping_sub(b[2]),
+        a[3].wrapping_add(REST).wrapping_sub(b[3]),
+        a[4].wrapping_add(REST).wrapping_sub(b[4]),
+    ]
+}
+
+/// Carries five sums of products, each under 2^115, into limbs under
+/// 2^51, but for the second, which is under 2^51 + 2^20.
+fn reduce(r0: u128, r1: u128, r2: u128, r3: u128, r4: u128) -> Field {
+    let r1 = r1.wrapping_add(r0 >> 51);
+    let r2 = r2.wrapping_add(r1 >> 51);
+    let r3 = r3.wrapping_add(r2 >> 51);
+    let r4 = r4.wrapping_add(r3 >> 51);
+    let low = ((r0 as u64) & MASK) as u128;
+    let folded = low.wrapping_add((r4 >> 51).wrapping_mul(19));
+    [
+        (folded as u64) & MASK,
+        ((r1 as u64) & MASK).wrapping_add((folded >> 51) as u64),
+        (r2 as u64) & MASK,
+        (r3 as u64) & MASK,
+        (r4 as u64) & MASK,
+    ]
+}
+
+/// Limbs under 2^54 in. Each sum is at most 5 * 19 * 2^108, under 2^115.
+fn mul(f: &Field, g: &Field) -> Field {
+    let f0 = f[0] as u128;
+    let f1 = f[1] as u128;
+    let f2 = f[2] as u128;
+    let f3 = f[3] as u128;
+    let f4 = f[4] as u128;
+    let g0 = g[0] as u128;
+    let g1 = g[1] as u128;
+    let g2 = g[2] as u128;
+    let g3 = g[3] as u128;
+    let g4 = g[4] as u128;
+    let h1 = g[1].wrapping_mul(19) as u128;
+    let h2 = g[2].wrapping_mul(19) as u128;
+    let h3 = g[3].wrapping_mul(19) as u128;
+    let h4 = g[4].wrapping_mul(19) as u128;
+    let r0 = (f0 * g0).wrapping_add(f1 * h4).wrapping_add(f2 * h3).wrapping_add(f3 * h2).wrapping_add(f4 * h1);
+    let r1 = (f0 * g1).wrapping_add(f1 * g0).wrapping_add(f2 * h4).wrapping_add(f3 * h3).wrapping_add(f4 * h2);
+    let r2 = (f0 * g2).wrapping_add(f1 * g1).wrapping_add(f2 * g0).wrapping_add(f3 * h4).wrapping_add(f4 * h3);
+    let r3 = (f0 * g3).wrapping_add(f1 * g2).wrapping_add(f2 * g1).wrapping_add(f3 * g0).wrapping_add(f4 * h4);
+    let r4 = (f0 * g4).wrapping_add(f1 * g3).wrapping_add(f2 * g2).wrapping_add(f3 * g1).wrapping_add(f4 * g0);
+    reduce(r0, r1, r2, r3, r4)
+}
+
+fn square(f: &Field) -> Field {
+    let f0 = f[0] as u128;
+    let f1 = f[1] as u128;
+    let f2 = f[2] as u128;
+    let f3 = f[3] as u128;
+    let f4 = f[4] as u128;
+    let d0 = f[0].wrapping_mul(2) as u128;
+    let d1 = f[1].wrapping_mul(2) as u128;
+    let s3 = f[3].wrapping_mul(19) as u128;
+    let s4 = f[4].wrapping_mul(19) as u128;
+    let t3 = f[3].wrapping_mul(38) as u128;
+    let t4 = f[4].wrapping_mul(38) as u128;
+    let r0 = (f0 * f0).wrapping_add(f1 * t4).wrapping_add(f2 * t3);
+    let r1 = (d0 * f1).wrapping_add(f2 * t4).wrapping_add(f3 * s3);
+    let r2 = (d0 * f2).wrapping_add(f1 * f1).wrapping_add(f3 * t4);
+    let r3 = (d0 * f3).wrapping_add(d1 * f2).wrapping_add(f4 * s4);
+    let r4 = (d0 * f4).wrapping_add(d1 * f3).wrapping_add(f2 * f2);
+    reduce(r0, r1, r2, r3, r4)
+}
+
+fn times_121665(f: &Field) -> Field {
+    const A24: u128 = 121665;
+    reduce(f[0] as u128 * A24, f[1] as u128 * A24, f[2] as u128 * A24, f[3] as u128 * A24, f[4] as u128 * A24)
+}
+
+fn squarings(f: &Field, count: u32) -> Field {
+    let mut out = *f;
+    let mut i = 0;
+    while i < count {
+        out = square(&out);
+        i += 1;
+    }
+    out
+}
+
+/// `z` to the power 2^255 - 21, its inverse if it is not zero.
+fn invert(z: &Field) -> Field {
+    let z2 = square(z);
+    let z9 = mul(z, &squarings(&z2, 2));
+    let z11 = mul(&z2, &z9);
+    let a5 = mul(&z9, &square(&z11));
+    let a10 = mul(&squarings(&a5, 5), &a5);
+    let a20 = mul(&squarings(&a10, 10), &a10);
+    let a40 = mul(&squarings(&a20, 20), &a20);
+    let a50 = mul(&squarings(&a40, 10), &a10);
+    let a100 = mul(&squarings(&a50, 50), &a50);
+    let a200 = mul(&squarings(&a100, 100), &a100);
+    let a250 = mul(&squarings(&a200, 50), &a50);
+    mul(&squarings(&a250, 5), &z11)
+}
+
+/// Swaps `p` and `q` if `bit` is 1, and not if it is 0, by the same steps.
+fn swap(p: &mut Field, q: &mut Field, bit: u64) {
+    let mask = 0u64.wrapping_sub(bit);
+    let mut i = 0;
+    while i < 5 {
+        let t = mask & (p[i] ^ q[i]);
+        p[i] ^= t;
+        q[i] ^= t;
+        i += 1;
+    }
+}
+
+/// The u-coordinate of `scalar` times the point with u-coordinate `point`.
+pub fn multiply(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
+    let mut k = *scalar;
+    k[0] &= 248;
+    k[31] = (k[31] & 127) | 64;
+    let x1 = unpack(point);
+    let mut x2: Field = [1, 0, 0, 0, 0];
+    let mut z2: Field = [0, 0, 0, 0, 0];
+    let mut x3 = x1;
+    let mut z3: Field = [1, 0, 0, 0, 0];
+    let mut swapped = 0u64;
+    let mut t = 255usize;
+    while t > 0 {
+        t -= 1;
+        let bit = ((k[t >> 3] >> ((t & 7) as u32)) & 1) as u64;
+        swapped ^= bit;
+        swap(&mut x2, &mut x3, swapped);
+        swap(&mut z2, &mut z3, swapped);
+        swapped = bit;
+        let a = add(&x2, &z2);
+        let aa = square(&a);
+        let b = sub(&x2, &z2);
+        let bb = square(&b);
+        let e = sub(&aa, &bb);
+        let c = add(&x3, &z3);
+        let d = sub(&x3, &z3);
+        let da = mul(&d, &a);
+        let cb = mul(&c, &b);
+        x3 = square(&add(&da, &cb));
+        z3 = mul(&x1, &square(&sub(&da, &cb)));
+        x2 = mul(&aa, &bb);
+        z2 = mul(&e, &add(&aa, &times_121665(&e)));
+    }
+    swap(&mut x2, &mut x3, swapped);
+    swap(&mut z2, &mut z3, swapped);
+    pack(&mul(&x2, &invert(&z2)))
+}
+
+/// The public value that goes with a private one.
+pub fn public(private: &[u8; 32]) -> [u8; 32] {
+    let mut base = [0u8; 32];
+    base[0] = 9;
+    multiply(private, &base)
+}
+
+/// The secret shared with the holder of `peer`. None if it is all zeros,
+/// which a peer can force with a point of small order (RFC 8446 section
+/// 7.4.2).
+pub fn shared(private: &[u8; 32], peer: &[u8; 32]) -> Option<[u8; 32]> {
+    let secret = multiply(private, peer);
+    let mut any = 0u8;
+    let mut i = 0;
+    while i < 32 {
+        any |= secret[i];
+        i += 1;
+    }
+    if any == 0 {
+        None
+    } else {
+        Some(secret)
+    }
+}

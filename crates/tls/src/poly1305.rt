@@ -1,0 +1,193 @@
+//! The Poly1305 one-time authenticator (RFC 8439 section 2.5), with the
+//! accumulator in five limbs of 26 bits.
+#![dialect(Rust)]
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    bytes[at] as u32 | (bytes[at + 1] as u32) << 8 | (bytes[at + 2] as u32) << 16 | (bytes[at + 3] as u32) << 24
+}
+
+const LIMB: u32 = 0x3ffffff;
+
+pub struct Poly1305 {
+    r: [u32; 5],
+    h: [u32; 5],
+    pad: [u32; 4],
+    buffer: [u8; 16],
+    held: usize,
+}
+
+impl Poly1305 {
+    pub fn new(key: &[u8; 32]) -> Poly1305 {
+        Poly1305 {
+            r: [
+                word(key, 0) & 0x3ffffff,
+                (word(key, 3) >> 2) & 0x3ffff03,
+                (word(key, 6) >> 4) & 0x3ffc0ff,
+                (word(key, 9) >> 6) & 0x3f03fff,
+                (word(key, 12) >> 8) & 0x00fffff,
+            ],
+            h: [0u32; 5],
+            pad: [word(key, 16), word(key, 20), word(key, 24), word(key, 28)],
+            buffer: [0u8; 16],
+            held: 0,
+        }
+    }
+
+    /// Adds one block of 16 bytes and multiplies by the key. `high` is the
+    /// bit above the block: set for a whole block, clear for the padded last.
+    fn block(&mut self, m: &[u8], high: u32) {
+        if m.len() < 16 {
+            return;
+        }
+        let r0 = self.r[0] as u64;
+        let r1 = self.r[1] as u64;
+        let r2 = self.r[2] as u64;
+        let r3 = self.r[3] as u64;
+        let r4 = self.r[4] as u64;
+        let s1 = r1 * 5;
+        let s2 = r2 * 5;
+        let s3 = r3 * 5;
+        let s4 = r4 * 5;
+        let h0 = (self.h[0] + (word(m, 0) & LIMB)) as u64;
+        let h1 = (self.h[1] + ((word(m, 3) >> 2) & LIMB)) as u64;
+        let h2 = (self.h[2] + ((word(m, 6) >> 4) & LIMB)) as u64;
+        let h3 = (self.h[3] + ((word(m, 9) >> 6) & LIMB)) as u64;
+        let h4 = (self.h[4] + ((word(m, 12) >> 8) | high)) as u64;
+        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+        let mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+        let mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+        let mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+        let mut d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+        d1 += d0 >> 26;
+        d2 += d1 >> 26;
+        d3 += d2 >> 26;
+        d4 += d3 >> 26;
+        let carry = (d4 >> 26) * 5 + (d0 & LIMB as u64);
+        self.h[0] = (carry & LIMB as u64) as u32;
+        self.h[1] = ((d1 & LIMB as u64) + (carry >> 26)) as u32;
+        self.h[2] = (d2 & LIMB as u64) as u32;
+        self.h[3] = (d3 & LIMB as u64) as u32;
+        self.h[4] = (d4 & LIMB as u64) as u32;
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        let mut at = 0;
+        if self.held > 0 && self.held < 16 {
+            let mut take = 16 - self.held;
+            if take > data.len() {
+                take = data.len();
+            }
+            let held = self.held;
+            self.buffer[held..held + take].copy_from_slice(&data[..take]);
+            self.held = held + take;
+            at = take;
+            if self.held < 16 {
+                return;
+            }
+            let buffer = self.buffer;
+            self.block(&buffer, 1 << 24);
+            self.held = 0;
+        }
+        while data.len() - at >= 16 {
+            self.block(&data[at..at + 16], 1 << 24);
+            at += 16;
+        }
+        let left = data.len() - at;
+        if left > 0 {
+            self.buffer[..left].copy_from_slice(&data[at..]);
+            self.held = left;
+        }
+    }
+
+    /// Zeros up to the next multiple of 16 bytes, as the AEAD pads its parts.
+    pub fn pad16(&mut self) {
+        if self.held > 0 && self.held < 16 {
+            let zeros = [0u8; 16];
+            let count = 16 - self.held;
+            self.update(&zeros[..count]);
+        }
+    }
+
+    pub fn finish(&mut self) -> [u8; 16] {
+        if self.held > 0 && self.held < 16 {
+            let mut last = [0u8; 16];
+            let held = self.held;
+            last[..held].copy_from_slice(&self.buffer[..held]);
+            last[held] = 1;
+            self.block(&last, 0);
+            self.held = 0;
+        }
+        // Carry fully, so that every limb is under 26 bits.
+        let mut h0 = self.h[0];
+        let mut h1 = self.h[1];
+        let mut h2 = self.h[2];
+        let mut h3 = self.h[3];
+        let mut h4 = self.h[4];
+        let mut c = h1 >> 26;
+        h1 &= LIMB;
+        h2 += c;
+        c = h2 >> 26;
+        h2 &= LIMB;
+        h3 += c;
+        c = h3 >> 26;
+        h3 &= LIMB;
+        h4 += c;
+        c = h4 >> 26;
+        h4 &= LIMB;
+        h0 += c * 5;
+        c = h0 >> 26;
+        h0 &= LIMB;
+        h1 += c;
+        // g = h - (2^130 - 5), taken in place of h if it is not negative.
+        let mut g0 = h0 + 5;
+        c = g0 >> 26;
+        g0 &= LIMB;
+        let mut g1 = h1 + c;
+        c = g1 >> 26;
+        g1 &= LIMB;
+        let mut g2 = h2 + c;
+        c = g2 >> 26;
+        g2 &= LIMB;
+        let mut g3 = h3 + c;
+        c = g3 >> 26;
+        g3 &= LIMB;
+        let g4 = (h4 + c).wrapping_sub(1 << 26);
+        let keep_g = (g4 >> 31).wrapping_sub(1);
+        let keep_h = !keep_g;
+        h0 = (h0 & keep_h) | (g0 & keep_g);
+        h1 = (h1 & keep_h) | (g1 & keep_g);
+        h2 = (h2 & keep_h) | (g2 & keep_g);
+        h3 = (h3 & keep_h) | (g3 & keep_g);
+        h4 = (h4 & keep_h) | (g4 & keep_g);
+        // Four words of 32 bits, plus the second half of the key.
+        let w0 = h0 | (h1 << 26);
+        let w1 = (h1 >> 6) | (h2 << 20);
+        let w2 = (h2 >> 12) | (h3 << 14);
+        let w3 = (h3 >> 18) | (h4 << 8);
+        let mut f = w0 as u64 + self.pad[0] as u64;
+        let o0 = f as u32;
+        f = w1 as u64 + self.pad[1] as u64 + (f >> 32);
+        let o1 = f as u32;
+        f = w2 as u64 + self.pad[2] as u64 + (f >> 32);
+        let o2 = f as u32;
+        f = w3 as u64 + self.pad[3] as u64 + (f >> 32);
+        let o3 = f as u32;
+        let words = [o0, o1, o2, o3];
+        let mut out = [0u8; 16];
+        let mut i = 0;
+        while i < 4 {
+            out[i * 4] = words[i] as u8;
+            out[i * 4 + 1] = (words[i] >> 8) as u8;
+            out[i * 4 + 2] = (words[i] >> 16) as u8;
+            out[i * 4 + 3] = (words[i] >> 24) as u8;
+            i += 1;
+        }
+        out
+    }
+}
+
+pub fn mac(key: &[u8; 32], message: &[u8]) -> [u8; 16] {
+    let mut state = Poly1305::new(key);
+    state.update(message);
+    state.finish()
+}

@@ -1,0 +1,222 @@
+//! A test harness for the `tls` crate. It reads bytes on standard input and
+//! prints what the crate computes, one answer per line in hex, for tests to
+//! compare with test vectors and with other implementations.
+//!
+//! The input is a run of byte strings, each four bytes of length, low byte
+//! first, and then its bytes. A mode takes them in groups:
+//!
+//!   tlscheck sha256 [N]    message, fed N bytes at a time if N is given
+//!   tlscheck hmac          key, message
+//!   tlscheck extract       salt, input
+//!   tlscheck expand        key, info, two bytes of output length
+//!   tlscheck label         secret, label, context, two bytes of length
+//!   tlscheck chacha20      key, nonce, four bytes of counter, data
+//!   tlscheck poly1305      key, message
+//!   tlscheck seal          key, nonce, associated data, plaintext
+//!   tlscheck open          key, nonce, associated data, ciphertext, tag
+//!   tlscheck x25519        scalar, point
+//!   tlscheck x25519-loop   scalar and point as one, four bytes of rounds
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+use tls::{aead, chacha20, hmac, poly1305, sha256, x25519};
+
+fn hex(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8] = b"0123456789abcdef";
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize]);
+        out.push(HEX[(byte & 15) as usize]);
+    }
+    out.push(b'\n');
+}
+
+fn refused(out: &mut Vec<u8>) {
+    out.extend_from_slice(b"refused\n");
+}
+
+fn inputs(input: &[u8]) -> Vec<&[u8]> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at + 4 <= input.len() {
+        let length = input[at] as usize | (input[at + 1] as usize) << 8 | (input[at + 2] as usize) << 16 | (input[at + 3] as usize) << 24;
+        at += 4;
+        if length > input.len() - at {
+            break;
+        }
+        found.push(&input[at..at + length]);
+        at += length;
+    }
+    found
+}
+
+fn key32(bytes: &[u8]) -> Option<[u8; 32]> {
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(bytes);
+    Some(key)
+}
+
+fn nonce12(bytes: &[u8]) -> Option<[u8; 12]> {
+    if bytes.len() != 12 {
+        return None;
+    }
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(bytes);
+    Some(nonce)
+}
+
+fn number(bytes: &[u8]) -> usize {
+    let mut value = 0usize;
+    let mut i = 0;
+    while i < bytes.len() && i < 4 {
+        value |= (bytes[i] as usize) << (8 * i as u32);
+        i += 1;
+    }
+    value
+}
+
+fn check(mode: &str, pieces: usize, group: &[&[u8]], out: &mut Vec<u8>) {
+    match mode {
+        "sha256" => {
+            let message = group[0];
+            if pieces == 0 {
+                hex(out, &sha256::digest(message));
+            } else {
+                let mut hash = sha256::Sha256::new();
+                let mut at = 0;
+                while at < message.len() {
+                    let mut end = at + pieces;
+                    if end > message.len() {
+                        end = message.len();
+                    }
+                    hash.update(&message[at..end]);
+                    // Taking the hash so far must not disturb the rest.
+                    let _ = hash.finish();
+                    at = end;
+                }
+                hex(out, &hash.finish());
+            }
+        }
+        "hmac" => hex(out, &hmac::mac(group[0], group[1])),
+        "extract" => hex(out, &hmac::extract(group[0], group[1])),
+        "expand" => {
+            let mut made = vec![0xaau8; number(group[2])];
+            if hmac::expand(group[0], group[1], &mut made) {
+                hex(out, &made);
+            } else {
+                refused(out);
+            }
+        }
+        "label" => {
+            let mut made = vec![0xaau8; number(group[3])];
+            if hmac::expand_label(group[0], group[1], group[2], &mut made) {
+                hex(out, &made);
+            } else {
+                refused(out);
+            }
+        }
+        "chacha20" => match (key32(group[0]), nonce12(group[1])) {
+            (Some(key), Some(nonce)) => {
+                let mut data = group[3].to_vec();
+                chacha20::apply(&key, number(group[2]) as u32, &nonce, &mut data);
+                hex(out, &data);
+            }
+            _ => refused(out),
+        },
+        "poly1305" => match key32(group[0]) {
+            Some(key) => hex(out, &poly1305::mac(&key, group[1])),
+            None => refused(out),
+        },
+        "seal" => match (key32(group[0]), nonce12(group[1])) {
+            (Some(key), Some(nonce)) => {
+                let mut data = group[3].to_vec();
+                let tag = aead::seal(&key, &nonce, group[2], &mut data);
+                data.extend_from_slice(&tag);
+                hex(out, &data);
+            }
+            _ => refused(out),
+        },
+        "open" => match (key32(group[0]), nonce12(group[1])) {
+            (Some(key), Some(nonce)) => {
+                let mut data = group[3].to_vec();
+                if aead::open(&key, &nonce, group[2], &mut data, group[4]) {
+                    hex(out, &data);
+                } else if data.as_slice() == group[3] {
+                    refused(out);
+                } else {
+                    out.extend_from_slice(b"refused but changed\n");
+                }
+            }
+            _ => refused(out),
+        },
+        "x25519" => match (key32(group[0]), key32(group[1])) {
+            (Some(scalar), Some(point)) => {
+                hex(out, &x25519::multiply(&scalar, &point));
+                match x25519::shared(&scalar, &point) {
+                    Some(secret) => hex(out, &secret),
+                    None => refused(out),
+                }
+            }
+            _ => refused(out),
+        },
+        "x25519-loop" => match key32(group[0]) {
+            Some(start) => {
+                let mut k = start;
+                let mut u = start;
+                let mut round = 0;
+                let rounds = number(group[1]);
+                while round < rounds {
+                    let next = x25519::multiply(&k, &u);
+                    u = k;
+                    k = next;
+                    round += 1;
+                }
+                hex(out, &k);
+            }
+            None => refused(out),
+        },
+        _ => {}
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = if args.len() >= 2 { args[1].as_str() } else { "" };
+    let arity = match mode {
+        "sha256" => 1,
+        "hmac" | "extract" | "poly1305" | "x25519" | "x25519-loop" => 2,
+        "expand" => 3,
+        "label" | "chacha20" | "seal" => 4,
+        "open" => 5,
+        _ => {
+            let _ = io::stderr().write_all(b"usage: tlscheck MODE < inputs (see tools/tlscheck/src/main.rt)\n");
+            return ExitCode::from(2);
+        }
+    };
+    let mut pieces = 0usize;
+    if args.len() >= 3 {
+        pieces = match args[2].parse::<usize>() {
+            Ok(value) => value,
+            Err(_) => return ExitCode::from(2),
+        };
+    }
+    let mut input = Vec::new();
+    if io::stdin().read_to_end(&mut input).is_err() {
+        return ExitCode::from(1);
+    }
+    let found = inputs(&input);
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + arity <= found.len() {
+        check(mode, pieces, &found[at..at + arity], &mut out);
+        at += arity;
+    }
+    if io::stdout().write_all(&out).is_err() {
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}

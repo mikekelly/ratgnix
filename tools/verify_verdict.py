@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Match the three tested executables to the pinned Rattle rule's actions.
+"""Match the tested executables to the pinned Rattle rule's actions.
 
 Read Bazel aquery JSON from stdin. This guards against build/configuration
 drift. The compiler, Bazel and the integrity of the build host remain trusted.
@@ -20,7 +20,10 @@ OMISSIONS = {
     "std": {"error-unproved", "object-unproved", "rc-object-counts-unproved",
             "string-unproved", "sync-arc-object-counts-unproved"},
 }
-PROGRAMS = {"ratgnix": "ratgnix", "h1check": "tools/h1check/h1check", "h2check": "tools/h2check/h2check"}
+PROGRAMS = {"ratgnix": "ratgnix", "h1check": "tools/h1check/h1check", "h2check": "tools/h2check/h2check",
+            "tlscheck": "tools/tlscheck/tlscheck"}
+# The project crates each program must be linked with, and so proved with.
+CRATES = {"ratgnix": {"http", "h2"}, "h1check": {"http"}, "h2check": {"http", "h2"}, "tlscheck": {"tls"}}
 COMPILER_PATH = "external/rattle+/rattle"
 
 
@@ -114,7 +117,7 @@ def verify(graph, bindir):
 
     if set(verdicts) != set(PROGRAMS):
         raise ValueError("missing executable verdict")
-    if not (LIBRARY | set(PROGRAMS) | {"http", "h2"}) <= set(theorems):
+    if not (LIBRARY | set(PROGRAMS) | set().union(*CRATES.values())) <= set(theorems):
         raise ValueError("missing required theorem")
     for crate, (_, args) in typings.items():
         if crate not in theorems or args.count(theorems[crate]) != 1:
@@ -124,9 +127,7 @@ def verify(graph, bindir):
     programs = {}
     for crate, path in PROGRAMS.items():
         output, args = verdicts[crate]
-        required_inputs = LIBRARY | {crate, "http"}
-        if crate != "h1check":
-            required_inputs.add("h2")
+        required_inputs = LIBRARY | {crate} | CRATES[crate]
         linked = set()
         for dep, theorem in theorems.items():
             if theorem in args or (dep in typings and typings[dep][0] in args):
