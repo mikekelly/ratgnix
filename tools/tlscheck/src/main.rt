@@ -267,7 +267,14 @@ fn check(mode: &str, pieces: usize, table: &Option<Table>, group: &[&[u8]], out:
             } else {
                 let mut line = b"name=".to_vec();
                 line.extend_from_slice(&message[found.name..found.name_end]);
-                line.extend_from_slice(format!(" alpn={} h2={} http1={} early={} session=", found.alpn, found.h2, found.http1, found.early).as_bytes());
+                line.extend_from_slice(format!(" alpn={} h2={} http1={} h3={} early={} quic=", found.alpn, found.h2, found.http1, found.h3, found.early).as_bytes());
+                if found.quic {
+                    hex(&mut line, &message[found.parameters..found.parameters_end]);
+                    let _ = line.pop();
+                } else {
+                    line.extend_from_slice(b"none");
+                }
+                line.extend_from_slice(b" session=");
                 out.extend_from_slice(&line);
                 hex(out, &message[found.session..found.session_end]);
                 if found.has_share {
@@ -366,7 +373,7 @@ fn serve(args: &[String]) -> ExitCode {
                 server::HELLO => {
                     let mut line = b"hello name=".to_vec();
                     line.extend_from_slice(session.name(&scratch));
-                    line.extend_from_slice(if session.hello.early { b" early=1" } else { b" early=0" });
+                    line.extend_from_slice(if session.flight.hello.early { b" early=1" } else { b" early=0" });
                     say(&String::from_utf8_lossy(&line));
                     let named = !session.name(&scratch).is_empty();
                     let mut random = [0u8; 64];
@@ -385,7 +392,7 @@ fn serve(args: &[String]) -> ExitCode {
                         return ExitCode::from(4);
                     }
                 }
-                server::OPENED => say(&format!("open protocol={}", session.protocol)),
+                server::OPENED => say(&format!("open protocol={}", session.flight.protocol)),
                 server::DATA => {
                     let start = at + found.start;
                     let body = input[start..start + found.length].to_vec();

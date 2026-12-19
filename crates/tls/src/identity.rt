@@ -5,7 +5,7 @@
 
 use crate::ecdsa::Key;
 use crate::p256::Table;
-use crate::server::{Identity, FLIGHT};
+use crate::flight::{Identity, FLIGHT};
 
 /// The most a file may hold, and the longest chain that fits one flight.
 pub const TEXT: usize = 65536;

@@ -30,6 +30,7 @@ pub const PROTOCOL_VERSION: u8 = 70;
 pub const INTERNAL_ERROR: u8 = 80;
 pub const USER_CANCELED: u8 = 90;
 pub const MISSING_EXTENSION: u8 = 109;
+pub const UNSUPPORTED_EXTENSION: u8 = 110;
 pub const NO_APPLICATION_PROTOCOL: u8 = 120;
 
 /// Room left in a buffer that must not grow.

@@ -1,0 +1,301 @@
+//! The messages a TLS 1.3 server reads and writes in a handshake, and the
+//! secrets they agree (RFC 8446 sections 4 and 7), with nothing about how
+//! the messages travel. Over TCP they go in records (`server`). Over QUIC
+//! they go in CRYPTO frames, each level of secrets protects packets and
+//! not records, and the transport's parameters ride in an extension
+//! (RFC 9001 sections 4 and 8).
+//!
+//! The caller keeps the order: `read` for each ClientHello, then `choose`,
+//! `hello`, `rest` and `finished`.
+#![dialect(Rust)]
+
+use crate::ecdsa::{self, Key};
+use crate::hello::{self, Hello};
+use crate::p256::Table;
+use crate::record;
+use crate::schedule;
+use crate::sha256::{self, Sha256};
+use crate::x25519;
+
+/// A certificate chain as the Certificate message that carries it, and
+/// the key of its first certificate.
+pub struct Identity {
+    pub key: Key,
+    pub chain: Vec<u8>,
+}
+
+/// The longest handshake message read.
+pub const MESSAGE: usize = 16384;
+/// Room `rest` needs besides the certificate chain and the extensions the
+/// caller adds.
+pub const FLIGHT: usize = 512;
+/// The longest ServerHello or HelloRetryRequest.
+pub const HELLO: usize = 160;
+
+// Protocols agreed by ALPN.
+pub const NONE: u8 = 0;
+pub const HTTP1: u8 = 1;
+pub const H2: u8 = 2;
+pub const H3: u8 = 3;
+
+/// The traffic secrets of one level, the client's and the server's.
+pub struct Secrets {
+    pub client: [u8; 32],
+    pub server: [u8; 32],
+}
+
+pub struct Flight {
+    transcript: Sha256,
+    pub hello: Hello,
+    /// A HelloRetryRequest was sent.
+    pub retried: bool,
+    /// The client means to send data before the handshake is over.
+    pub early: bool,
+    pub protocol: u8,
+    /// The handshake secret, from which the last level is made.
+    secret: [u8; 32],
+    /// What the client's Finished must hold.
+    expected: [u8; 32],
+}
+
+/// Writes a ServerHello, or with no share a HelloRetryRequest, and
+/// returns its length. `session` is at most 32 bytes.
+fn server_hello(message: &mut [u8; HELLO], random: &[u8; 32], session: &[u8], share: Option<&[u8; 32]>) -> usize {
+    let extensions = if share.is_some() { 46 } else { 12 };
+    let body = 2 + 32 + 1 + session.len() + 2 + 1 + 2 + extensions;
+    message[0] = 2;
+    message[1] = 0;
+    message[2] = 0;
+    message[3] = body as u8;
+    message[4] = 3;
+    message[5] = 3;
+    message[6..38].copy_from_slice(random);
+    message[38] = session.len() as u8;
+    let mut at = 39;
+    message[at..at + session.len()].copy_from_slice(session);
+    at += session.len();
+    // The suite, no compression, then supported_versions and key_share.
+    let fixed = [0x13, 0x03, 0, 0, extensions as u8, 0, 43, 0, 2, 3, 4, 0, 51];
+    message[at..at + fixed.len()].copy_from_slice(&fixed);
+    at += fixed.len();
+    match share {
+        Some(public) => {
+            message[at..at + 6].copy_from_slice(&[0, 36, 0, 0x1d, 0, 32]);
+            at += 6;
+            message[at..at + 32].copy_from_slice(public);
+            at += 32;
+        }
+        None => {
+            message[at..at + 4].copy_from_slice(&[0, 2, 0, 0x1d]);
+            at += 4;
+        }
+    }
+    at
+}
+
+impl Flight {
+    pub fn new() -> Flight {
+        Flight {
+            transcript: Sha256::new(),
+            hello: Hello::new(),
+            retried: false,
+            early: false,
+            protocol: NONE,
+            secret: [0u8; 32],
+            expected: [0u8; 32],
+        }
+    }
+
+    /// Reads `scratch`, which is one whole ClientHello and nothing else.
+    /// `second` says that it answers a HelloRetryRequest, and `quic` that
+    /// the handshake is carried by QUIC.
+    ///
+    /// Returns an alert, or zero and a length. A length that is not zero
+    /// is that of a HelloRetryRequest written to `message`, for the caller
+    /// to send before it reads the next hello.
+    pub fn read(&mut self, scratch: &[u8], second: bool, quic: bool, message: &mut [u8; HELLO]) -> (u8, usize) {
+        let mut found = Hello::new();
+        let alert = hello::parse(scratch, &mut found);
+        if alert != 0 {
+            return (alert, 0);
+        }
+        // QUIC's parameters come with every hello over QUIC and with none
+        // over TCP (RFC 9001 section 8.2).
+        if quic && !found.quic {
+            return (record::MISSING_EXTENSION, 0);
+        }
+        if !quic && found.quic {
+            return (record::UNSUPPORTED_EXTENSION, 0);
+        }
+        // A session ID asks for the compatibility mode, which QUIC has no
+        // use for (RFC 9001 section 8.4).
+        if quic && found.session != found.session_end {
+            return (record::ILLEGAL_PARAMETER, 0);
+        }
+        if second {
+            // The second hello has to bring the share that was asked for.
+            if !found.has_share {
+                return (record::ILLEGAL_PARAMETER, 0);
+            }
+            self.transcript.update(scratch);
+        } else if !found.has_share {
+            // HelloRetryRequest (RFC 8446 section 4.1.4): the first hello
+            // is replaced in the transcript by its hash.
+            if found.session > found.session_end || found.session_end > scratch.len() {
+                return (record::INTERNAL_ERROR, 0);
+            }
+            let first = sha256::digest(scratch);
+            self.transcript = Sha256::new();
+            self.transcript.update(&[254, 0, 0, 32]);
+            self.transcript.update(&first);
+            let marker = sha256::digest(b"HelloRetryRequest");
+            let end = server_hello(message, &marker, &scratch[found.session..found.session_end], None);
+            self.transcript.update(&message[..end]);
+            self.early = found.early;
+            self.retried = true;
+            return (0, end);
+        } else {
+            self.transcript = Sha256::new();
+            self.transcript.update(scratch);
+            self.early = found.early;
+        }
+        self.hello = found;
+        (0, 0)
+    }
+
+    /// Picks the protocol from what the hello offered. `h2` says whether
+    /// HTTP/2 may be agreed over TCP. Over QUIC only HTTP/3 can be, and
+    /// has to be offered. Returns zero or an alert.
+    pub fn choose(&mut self, h2: bool, quic: bool) -> u8 {
+        self.protocol = NONE;
+        if quic {
+            if !self.hello.h3 {
+                return record::NO_APPLICATION_PROTOCOL;
+            }
+            self.protocol = H3;
+        } else if self.hello.alpn {
+            if h2 && self.hello.h2 {
+                self.protocol = H2;
+            } else if self.hello.http1 {
+                self.protocol = HTTP1;
+            } else {
+                return record::NO_APPLICATION_PROTOCOL;
+            }
+        }
+        0
+    }
+
+    /// Writes the ServerHello that answers the hello `read` accepted,
+    /// which is still in `scratch`, and makes the handshake's secrets.
+    /// `random` is 64 fresh random bytes. Returns the message's length and
+    /// the secrets, or an alert.
+    pub fn hello(&mut self, scratch: &[u8], random: &[u8; 64], message: &mut [u8; HELLO]) -> Result<(usize, Secrets), u8> {
+        if self.hello.session > self.hello.session_end || self.hello.session_end > scratch.len() {
+            return Err(record::INTERNAL_ERROR);
+        }
+        let mut server_random = [0u8; 32];
+        server_random.copy_from_slice(&random[..32]);
+        let mut private = [0u8; 32];
+        private.copy_from_slice(&random[32..]);
+        let public = x25519::public(&private);
+        let shared = match x25519::shared(&private, &self.hello.share) {
+            Some(shared) => shared,
+            None => return Err(record::ILLEGAL_PARAMETER),
+        };
+        let end = server_hello(message, &server_random, &scratch[self.hello.session..self.hello.session_end], Some(&public));
+        self.transcript.update(&message[..end]);
+        self.secret = schedule::handshake(&shared);
+        let hash = self.transcript.finish();
+        let secrets = Secrets {
+            client: schedule::label(&self.secret, b"c hs traffic", &hash),
+            server: schedule::label(&self.secret, b"s hs traffic", &hash),
+        };
+        Ok((end, secrets))
+    }
+
+    /// Appends the rest of the server's flight to `out`, unprotected:
+    /// EncryptedExtensions, Certificate, CertificateVerify and Finished.
+    ///
+    /// `named` says whether the host name the client sent chose
+    /// `identity`. `extra` is whole extensions to add to the first
+    /// message, at most 1024 bytes of them. `out` must have room for
+    /// `FLIGHT` bytes, the chain and `extra`. Returns the secrets of the
+    /// open connection, or an alert.
+    pub fn rest(&mut self, identity: &Identity, table: &Table, named: bool, extra: &[u8], handshake: &Secrets, out: &mut Vec<u8>) -> Result<Secrets, u8> {
+        let chain = &identity.chain;
+        if extra.len() > 1024 || record::room(out) < chain.len() + FLIGHT + extra.len() {
+            return Err(record::INTERNAL_ERROR);
+        }
+        let from = out.len();
+        // EncryptedExtensions.
+        let name: &[u8] = match self.protocol {
+            H3 => b"h3",
+            H2 => b"h2",
+            HTTP1 => b"http/1.1",
+            _ => b"",
+        };
+        let mut extensions = extra.len();
+        if !name.is_empty() {
+            extensions += 4 + 2 + 1 + name.len();
+        }
+        if named {
+            extensions += 4;
+        }
+        out.extend_from_slice(&[8, 0, ((extensions + 2) >> 8) as u8, (extensions + 2) as u8, (extensions >> 8) as u8, extensions as u8]);
+        if !name.is_empty() {
+            out.extend_from_slice(&[0, 16, 0, (name.len() + 3) as u8, 0, (name.len() + 1) as u8, name.len() as u8]);
+            out.extend_from_slice(name);
+        }
+        if named {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        out.extend_from_slice(extra);
+        self.transcript.update(&out[from..]);
+        // Certificate.
+        out.extend_from_slice(chain);
+        self.transcript.update(chain);
+        // CertificateVerify (RFC 8446 section 4.4.3).
+        let mut content = [0x20u8; 64 + 33 + 1 + 32];
+        content[64..97].copy_from_slice(b"TLS 1.3, server CertificateVerify");
+        content[97] = 0;
+        content[98..].copy_from_slice(&self.transcript.finish());
+        let mut signature = [0u8; ecdsa::LONGEST];
+        let length = ecdsa::sign(table, &identity.key, &sha256::digest(&content), &mut signature);
+        if length == 0 || length > ecdsa::LONGEST {
+            return Err(record::INTERNAL_ERROR);
+        }
+        let verify = out.len();
+        out.extend_from_slice(&[15, 0, 0, (length + 4) as u8, 4, 3, 0, length as u8]);
+        out.extend_from_slice(&signature[..length]);
+        self.transcript.update(&out[verify..]);
+        // Finished.
+        let finished = schedule::finished(&handshake.server, &self.transcript.finish());
+        out.extend_from_slice(&[20, 0, 0, 32]);
+        out.extend_from_slice(&finished);
+        self.transcript.update(&[20, 0, 0, 32]);
+        self.transcript.update(&finished);
+        let master = schedule::master(&self.secret);
+        let hash = self.transcript.finish();
+        self.expected = schedule::finished(&handshake.client, &hash);
+        self.secret = [0u8; 32];
+        Ok(Secrets {
+            client: schedule::label(&master, b"c ap traffic", &hash),
+            server: schedule::label(&master, b"s ap traffic", &hash),
+        })
+    }
+
+    /// Whether these 32 bytes are what the client's Finished must hold.
+    /// The comparison looks at every byte whatever it finds.
+    pub fn finished(&self, verify: &[u8]) -> bool {
+        if verify.len() != 32 {
+            return false;
+        }
+        let mut difference = 0u8;
+        let mut i = 0;
+        while i < 32 {
+            difference |= verify[i] ^ self.expected[i];
+            i += 1;
+        }
+        difference == 0
+    }
+}

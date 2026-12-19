@@ -337,6 +337,7 @@ class Handshake(Served):
             ("a session id of 33 bytes", dict(found=extensions(shares=share), session=bytes(33)), 50),
             ("a name list that overruns", dict(found=extensions(shares=share, name=None, first=[(0, b"\x00\x09\x00\x00\x01a")])), 50),
             ("another message type", dict(found=extensions(shares=share), kind=2), 10),
+            ("QUIC's parameters outside QUIC", dict(found=extensions(shares=share, last=[(57, b"\x0f\x00")])), 110),
         ]
         for name, arguments, alert in cases:
             with self.subTest(name):
@@ -698,6 +699,9 @@ def random_hello(rng):
     noise = [(rng.choice([21, 23, 27, 35, 45, 65281, 0x3a3a, 0x7a7a, 5, 18]), rng.randbytes(rng.randrange(0, 40)))
              for _ in range(rng.randrange(0, 6))]
     noise = list({kind: (kind, body) for kind, body in noise}.values())
+    quic = rng.randbytes(rng.randrange(0, 80)) if rng.random() < 0.3 else None
+    if quic is not None:
+        noise.append((57, quic))
     found = extensions(name=name, versions=rng.sample([0x0304, 0x0303, 0x7a7a], rng.randrange(1, 4)) + [0x0304],
                        groups=rng.sample([0x17, 0x18, 0x11ec, 0x2a2a], rng.randrange(0, 4)) + [0x1d],
                        schemes=rng.sample([0x0804, 0x0401, 0x0503, 0x0807], rng.randrange(0, 4)) + [0x0403],
@@ -705,9 +709,10 @@ def random_hello(rng):
     rng.shuffle(found)
     message = tlslib.client_hello(found, random=rng.randbytes(32), session=session,
                                   suites=rng.sample([0x1301, 0x1302, 0xc02b, 0x5a5a], rng.randrange(0, 4)) + [0x1303])
-    expected = ("name=%s alpn=%s h2=%s http1=%s early=%s session=%s" % (
+    expected = ("name=%s alpn=%s h2=%s http1=%s h3=%s early=%s quic=%s session=%s" % (
         (name or b"").decode(), str(bool(protocols)).lower(), str(b"h2" in protocols).lower(),
-        str(b"http/1.1" in protocols).lower(), str(early).lower(), session.hex()), share.hex() if share else "no share")
+        str(b"http/1.1" in protocols).lower(), str(b"h3" in protocols).lower(), str(early).lower(),
+        "none" if quic is None else quic.hex(), session.hex()), share.hex() if share else "no share")
     return message, expected
 
 

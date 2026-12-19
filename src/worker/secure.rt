@@ -160,7 +160,7 @@ impl Worker {
     /// Whether the handshake settled on HTTP/2.
     pub fn tls_chose_h2(&self, index: usize) -> bool {
         let found = self.conns[index].secure;
-        found != NONE && self.secures[found as usize].session.protocol == server::H2
+        found != NONE && self.secures[found as usize].session.flight.protocol == server::H2
     }
 
     /// Writes what is sealed. Returns 1 if some went, 0 if none did, and

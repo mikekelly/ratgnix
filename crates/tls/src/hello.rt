@@ -30,8 +30,14 @@ pub struct Hello {
     pub alpn: bool,
     pub h2: bool,
     pub http1: bool,
+    pub h3: bool,
     /// The client means to send data before the handshake is over.
     pub early: bool,
+    /// Whether QUIC's transport parameters came with it (RFC 9001 section
+    /// 8.2), and where they are.
+    pub quic: bool,
+    pub parameters: usize,
+    pub parameters_end: usize,
 }
 
 impl Hello {
@@ -46,7 +52,11 @@ impl Hello {
             alpn: false,
             h2: false,
             http1: false,
+            h3: false,
             early: false,
+            quic: false,
+            parameters: 0,
+            parameters_end: 0,
         }
     }
 }
@@ -205,6 +215,9 @@ fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello,
                 if &data[start..stop] == b"http/1.1" {
                     hello.http1 = true;
                 }
+                if &data[start..stop] == b"h3" {
+                    hello.h3 = true;
+                }
             }
             hello.alpn = true;
         }
@@ -262,6 +275,12 @@ fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello,
                 }
             }
             found.shares = true;
+        }
+        // quic_transport_parameters, which QUIC reads.
+        57 => {
+            hello.quic = true;
+            hello.parameters = at;
+            hello.parameters_end = end;
         }
         _ => {}
     }
