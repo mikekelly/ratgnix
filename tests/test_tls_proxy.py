@@ -669,10 +669,34 @@ class Pressure(Secure):
             self.hello(client)
 
     def test_keys_changed_while_nothing_is_read(self):
-        # Each key update that asks for one in return is owed an answer.
-        # A client that asks and does not read is not read from either,
-        # once there is no room left to hold its answers, until it reads.
+        # Each key update that asks for one in return is owed an answer,
+        # and the proxy holds an answer until the client takes it. A client
+        # that asks and does not read is not read from either, once there
+        # is no room for another answer, until it reads.
+        #
+        # The answers go in what is left of the buffer that holds the
+        # record the proxy was stopped in. After a full record that is
+        # room for the sixteen answers this many records allow and not for
+        # one more. After a short record there is room to spare, and the
+        # proxy is right to read on. Which it was is the kernel's choice,
+        # so the test looks: the record is the one before the answers, and
+        # the lengths of records are not secret.
         self.start(server="send_timeout 30s;")
+        for _ in range(12):
+            if self.asked_and_not_read():
+                return
+        self.fail("the proxy was never stopped in a full record")
+
+    # A connection's buffer for sealed records (RAW in src/worker/secure.rt),
+    # the room an answer may need (REPLY in crates/tls/src/server.rt), and a
+    # KeyUpdate as a record.
+    ROOM, SPARE, ANSWER = 16896, 64, 27
+
+    def asked_and_not_read(self):
+        """Stops the proxy in a download, asks sixteen times for new keys
+        and sends a request. Checks that the request went on exactly if
+        there was room for every answer, and returns whether there was
+        none."""
         connection = self.http2(own_settings=((4, 0x7fffffff),), credit=False)
         connection.send(h2lib.window_update(0, 0x7fff0000))
         connection.get(b"/bytes/8000000")
@@ -689,19 +713,37 @@ class Pressure(Secure):
         stream.pieces = 16384
         connection.get(b"/echo")
         time.sleep(1)
-        self.assertEqual(self.origin.requests, before, "the proxy read on with no room to answer")
         Pressure.quiet(self)
-        # It reads on when the client does.
+        went = self.origin.requests != before
+        # Reading lets the proxy go on. The records are walked by their
+        # headers, without opening them, as far as the answers.
         sock = stream.client.sock
         sock.settimeout(0.2)
-        deadline = time.monotonic() + 20
-        while self.origin.requests == before:
-            self.assertLess(time.monotonic(), deadline, "the proxy never read on")
+        raw, at, lengths, stopped_in = bytearray(stream.client.raw), 0, [], None
+        deadline = time.monotonic() + 30
+        while stopped_in is None or self.origin.requests == before:
+            self.assertLess(time.monotonic(), deadline, "the proxy never read on" if stopped_in else "no answers came")
             try:
-                if not sock.recv(1 << 20):
-                    self.fail("the proxy closed the connection")
+                more = sock.recv(1 << 20)
             except socket.timeout:
-                pass
+                continue
+            if not more:
+                self.fail("the proxy closed the connection")
+            raw += more
+            while len(raw) - at >= 5:
+                lengths.append(5 + struct.unpack(">H", raw[at + 3:at + 5])[0])
+                at += lengths[-1]
+            run = 0
+            for number, length in enumerate(lengths if stopped_in is None else ()):
+                run = run + 1 if length == self.ANSWER else 0
+                if run == 8 and number >= 8:
+                    stopped_in = lengths[number - 8]
+                    break
+        sock.close()
+        full = self.ROOM - stopped_in - 16 * self.ANSWER < self.SPARE
+        self.assertEqual(went, not full, "stopped in a record of %d bytes: %s" % (
+            stopped_in, "the proxy read on with no room to answer" if went else "the proxy waited with room to answer"))
+        return full
 
 
 class Preflight(Secure):

@@ -27,6 +27,11 @@
 //! standard error:
 //!
 //!   tlscheck serve CERTIFICATES KEY [h2]
+//!
+//! And one is for timing from outside: it runs a primitive COUNT times
+//! over SIZE bytes and prints a byte of the result.
+//!
+//!   tlscheck time chacha20|poly1305|seal|open|sha256 SIZE COUNT
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
@@ -376,11 +381,56 @@ fn serve(args: &[String]) -> ExitCode {
     }
 }
 
+fn time(args: &[String]) -> ExitCode {
+    if args.len() < 5 {
+        return ExitCode::from(2);
+    }
+    let (size, count) = match (args[3].parse::<usize>(), args[4].parse::<usize>()) {
+        (Ok(size), Ok(count)) => (size, count),
+        _ => return ExitCode::from(2),
+    };
+    let mut data = vec![0u8; size];
+    let mut i = 0;
+    while i < size {
+        data[i] = (i * 7) as u8;
+        i += 1;
+    }
+    let key = [7u8; 32];
+    let nonce = [9u8; 12];
+    let header = [23u8, 3, 3, 0, 0];
+    let mut sum = 0u8;
+    let mut round = 0;
+    while round < count {
+        match args[2].as_str() {
+            "chacha20" => chacha20::apply(&key, 1, &nonce, &mut data),
+            "poly1305" => sum ^= poly1305::mac(&key, &data)[0],
+            "seal" => sum ^= aead::seal(&key, &nonce, &header, &mut data)[0],
+            "open" => {
+                let tag = aead::seal(&key, &nonce, &header, &mut data);
+                if !aead::open(&key, &nonce, &header, &mut data, &tag) {
+                    return ExitCode::from(1);
+                }
+            }
+            "sha256" => sum ^= sha256::digest(&data)[0],
+            _ => return ExitCode::from(2),
+        }
+        round += 1;
+    }
+    if size > 0 {
+        sum ^= data[size - 1];
+    }
+    let _ = io::stdout().write_all(format!("{}\n", sum).as_bytes());
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let mode = if args.len() >= 2 { args[1].as_str() } else { "" };
     if mode == "serve" {
         return serve(&args);
+    }
+    if mode == "time" {
+        return time(&args);
     }
     let arity = match mode {
         "sha256" => 1,

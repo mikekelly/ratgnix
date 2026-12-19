@@ -1,23 +1,22 @@
 //! The ChaCha20 stream cipher (RFC 8439 section 2.3 and 2.4).
+//!
+//! Blocks of key stream do not depend on one another, so eight are made at
+//! a time where there is data for them, each in its own lane of a vector.
 #![dialect(Rust)]
 
+use std::simd::{u32x8, u8x32, ToBytes};
+
+/// How many blocks `wide` makes, and their bytes.
+const LANES: usize = 8;
+const WIDE: usize = LANES * 64;
+
 fn word(bytes: &[u8], at: usize) -> u32 {
-    bytes[at] as u32 | (bytes[at + 1] as u32) << 8 | (bytes[at + 2] as u32) << 16 | (bytes[at + 3] as u32) << 24
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
-fn quarter(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    s[a] = s[a].wrapping_add(s[b]);
-    s[d] = (s[d] ^ s[a]).rotate_left(16);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] = (s[b] ^ s[c]).rotate_left(12);
-    s[a] = s[a].wrapping_add(s[b]);
-    s[d] = (s[d] ^ s[a]).rotate_left(8);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] = (s[b] ^ s[c]).rotate_left(7);
-}
-
-/// One block of key stream.
-pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], out: &mut [u8; 64]) {
+/// The state a block starts from: the constants, the key, the block's
+/// number and the nonce.
+fn initial(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16] {
     let mut start = [0u32; 16];
     start[0] = 0x61707865;
     start[1] = 0x3320646e;
@@ -32,26 +31,281 @@ pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], out: &mut [u8; 64])
     start[13] = word(nonce, 0);
     start[14] = word(nonce, 4);
     start[15] = word(nonce, 8);
-    let mut s = start;
-    i = 0;
+    start
+}
+
+/// Twenty rounds over a state, and the state added back: one block of key
+/// stream as words.
+fn permute(start: &[u32; 16]) -> [u32; 16] {
+    let mut x0 = start[0];
+    let mut x1 = start[1];
+    let mut x2 = start[2];
+    let mut x3 = start[3];
+    let mut x4 = start[4];
+    let mut x5 = start[5];
+    let mut x6 = start[6];
+    let mut x7 = start[7];
+    let mut x8 = start[8];
+    let mut x9 = start[9];
+    let mut x10 = start[10];
+    let mut x11 = start[11];
+    let mut x12 = start[12];
+    let mut x13 = start[13];
+    let mut x14 = start[14];
+    let mut x15 = start[15];
+    let mut i = 0;
     while i < 10 {
-        quarter(&mut s, 0, 4, 8, 12);
-        quarter(&mut s, 1, 5, 9, 13);
-        quarter(&mut s, 2, 6, 10, 14);
-        quarter(&mut s, 3, 7, 11, 15);
-        quarter(&mut s, 0, 5, 10, 15);
-        quarter(&mut s, 1, 6, 11, 12);
-        quarter(&mut s, 2, 7, 8, 13);
-        quarter(&mut s, 3, 4, 9, 14);
+        x0 = x0.wrapping_add(x4);
+        x12 = (x12 ^ x0).rotate_left(16);
+        x8 = x8.wrapping_add(x12);
+        x4 = (x4 ^ x8).rotate_left(12);
+        x0 = x0.wrapping_add(x4);
+        x12 = (x12 ^ x0).rotate_left(8);
+        x8 = x8.wrapping_add(x12);
+        x4 = (x4 ^ x8).rotate_left(7);
+        x1 = x1.wrapping_add(x5);
+        x13 = (x13 ^ x1).rotate_left(16);
+        x9 = x9.wrapping_add(x13);
+        x5 = (x5 ^ x9).rotate_left(12);
+        x1 = x1.wrapping_add(x5);
+        x13 = (x13 ^ x1).rotate_left(8);
+        x9 = x9.wrapping_add(x13);
+        x5 = (x5 ^ x9).rotate_left(7);
+        x2 = x2.wrapping_add(x6);
+        x14 = (x14 ^ x2).rotate_left(16);
+        x10 = x10.wrapping_add(x14);
+        x6 = (x6 ^ x10).rotate_left(12);
+        x2 = x2.wrapping_add(x6);
+        x14 = (x14 ^ x2).rotate_left(8);
+        x10 = x10.wrapping_add(x14);
+        x6 = (x6 ^ x10).rotate_left(7);
+        x3 = x3.wrapping_add(x7);
+        x15 = (x15 ^ x3).rotate_left(16);
+        x11 = x11.wrapping_add(x15);
+        x7 = (x7 ^ x11).rotate_left(12);
+        x3 = x3.wrapping_add(x7);
+        x15 = (x15 ^ x3).rotate_left(8);
+        x11 = x11.wrapping_add(x15);
+        x7 = (x7 ^ x11).rotate_left(7);
+        x0 = x0.wrapping_add(x5);
+        x15 = (x15 ^ x0).rotate_left(16);
+        x10 = x10.wrapping_add(x15);
+        x5 = (x5 ^ x10).rotate_left(12);
+        x0 = x0.wrapping_add(x5);
+        x15 = (x15 ^ x0).rotate_left(8);
+        x10 = x10.wrapping_add(x15);
+        x5 = (x5 ^ x10).rotate_left(7);
+        x1 = x1.wrapping_add(x6);
+        x12 = (x12 ^ x1).rotate_left(16);
+        x11 = x11.wrapping_add(x12);
+        x6 = (x6 ^ x11).rotate_left(12);
+        x1 = x1.wrapping_add(x6);
+        x12 = (x12 ^ x1).rotate_left(8);
+        x11 = x11.wrapping_add(x12);
+        x6 = (x6 ^ x11).rotate_left(7);
+        x2 = x2.wrapping_add(x7);
+        x13 = (x13 ^ x2).rotate_left(16);
+        x8 = x8.wrapping_add(x13);
+        x7 = (x7 ^ x8).rotate_left(12);
+        x2 = x2.wrapping_add(x7);
+        x13 = (x13 ^ x2).rotate_left(8);
+        x8 = x8.wrapping_add(x13);
+        x7 = (x7 ^ x8).rotate_left(7);
+        x3 = x3.wrapping_add(x4);
+        x14 = (x14 ^ x3).rotate_left(16);
+        x9 = x9.wrapping_add(x14);
+        x4 = (x4 ^ x9).rotate_left(12);
+        x3 = x3.wrapping_add(x4);
+        x14 = (x14 ^ x3).rotate_left(8);
+        x9 = x9.wrapping_add(x14);
+        x4 = (x4 ^ x9).rotate_left(7);
         i += 1;
     }
-    i = 0;
+    [
+        x0.wrapping_add(start[0]),
+        x1.wrapping_add(start[1]),
+        x2.wrapping_add(start[2]),
+        x3.wrapping_add(start[3]),
+        x4.wrapping_add(start[4]),
+        x5.wrapping_add(start[5]),
+        x6.wrapping_add(start[6]),
+        x7.wrapping_add(start[7]),
+        x8.wrapping_add(start[8]),
+        x9.wrapping_add(start[9]),
+        x10.wrapping_add(start[10]),
+        x11.wrapping_add(start[11]),
+        x12.wrapping_add(start[12]),
+        x13.wrapping_add(start[13]),
+        x14.wrapping_add(start[14]),
+        x15.wrapping_add(start[15]),
+    ]
+}
+
+/// Every lane turned left by `count` bits, which is from 1 to 31.
+fn left(x: u32x8, count: u32) -> u32x8 {
+    (x << u32x8::splat(count)) | (x >> u32x8::splat(32 - count))
+}
+
+/// What `permute` does, for eight blocks at once: the one that `start`
+/// numbers and the seven after it, each in a lane of its own. Their key
+/// stream is mixed into `data`.
+fn wide(start: &[u32; 16], data: &mut [u8; WIDE]) {
+    let s0 = u32x8::splat(start[0]);
+    let s1 = u32x8::splat(start[1]);
+    let s2 = u32x8::splat(start[2]);
+    let s3 = u32x8::splat(start[3]);
+    let s4 = u32x8::splat(start[4]);
+    let s5 = u32x8::splat(start[5]);
+    let s6 = u32x8::splat(start[6]);
+    let s7 = u32x8::splat(start[7]);
+    let s8 = u32x8::splat(start[8]);
+    let s9 = u32x8::splat(start[9]);
+    let s10 = u32x8::splat(start[10]);
+    let s11 = u32x8::splat(start[11]);
+    let s13 = u32x8::splat(start[13]);
+    let s14 = u32x8::splat(start[14]);
+    let s15 = u32x8::splat(start[15]);
+    let s12 = u32x8::splat(start[12]) + u32x8::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+    let mut x0 = s0;
+    let mut x1 = s1;
+    let mut x2 = s2;
+    let mut x3 = s3;
+    let mut x4 = s4;
+    let mut x5 = s5;
+    let mut x6 = s6;
+    let mut x7 = s7;
+    let mut x8 = s8;
+    let mut x9 = s9;
+    let mut x10 = s10;
+    let mut x11 = s11;
+    let mut x12 = s12;
+    let mut x13 = s13;
+    let mut x14 = s14;
+    let mut x15 = s15;
+    let mut i = 0;
+    while i < 10 {
+        x0 = x0 + x4;
+        x12 = left(x12 ^ x0, 16);
+        x8 = x8 + x12;
+        x4 = left(x4 ^ x8, 12);
+        x0 = x0 + x4;
+        x12 = left(x12 ^ x0, 8);
+        x8 = x8 + x12;
+        x4 = left(x4 ^ x8, 7);
+        x1 = x1 + x5;
+        x13 = left(x13 ^ x1, 16);
+        x9 = x9 + x13;
+        x5 = left(x5 ^ x9, 12);
+        x1 = x1 + x5;
+        x13 = left(x13 ^ x1, 8);
+        x9 = x9 + x13;
+        x5 = left(x5 ^ x9, 7);
+        x2 = x2 + x6;
+        x14 = left(x14 ^ x2, 16);
+        x10 = x10 + x14;
+        x6 = left(x6 ^ x10, 12);
+        x2 = x2 + x6;
+        x14 = left(x14 ^ x2, 8);
+        x10 = x10 + x14;
+        x6 = left(x6 ^ x10, 7);
+        x3 = x3 + x7;
+        x15 = left(x15 ^ x3, 16);
+        x11 = x11 + x15;
+        x7 = left(x7 ^ x11, 12);
+        x3 = x3 + x7;
+        x15 = left(x15 ^ x3, 8);
+        x11 = x11 + x15;
+        x7 = left(x7 ^ x11, 7);
+        x0 = x0 + x5;
+        x15 = left(x15 ^ x0, 16);
+        x10 = x10 + x15;
+        x5 = left(x5 ^ x10, 12);
+        x0 = x0 + x5;
+        x15 = left(x15 ^ x0, 8);
+        x10 = x10 + x15;
+        x5 = left(x5 ^ x10, 7);
+        x1 = x1 + x6;
+        x12 = left(x12 ^ x1, 16);
+        x11 = x11 + x12;
+        x6 = left(x6 ^ x11, 12);
+        x1 = x1 + x6;
+        x12 = left(x12 ^ x1, 8);
+        x11 = x11 + x12;
+        x6 = left(x6 ^ x11, 7);
+        x2 = x2 + x7;
+        x13 = left(x13 ^ x2, 16);
+        x8 = x8 + x13;
+        x7 = left(x7 ^ x8, 12);
+        x2 = x2 + x7;
+        x13 = left(x13 ^ x2, 8);
+        x8 = x8 + x13;
+        x7 = left(x7 ^ x8, 7);
+        x3 = x3 + x4;
+        x14 = left(x14 ^ x3, 16);
+        x9 = x9 + x14;
+        x4 = left(x4 ^ x9, 12);
+        x3 = x3 + x4;
+        x14 = left(x14 ^ x3, 8);
+        x9 = x9 + x14;
+        x4 = left(x4 ^ x9, 7);
+        i += 1;
+    }
+    // Each vector holds one word of all eight blocks. Turned about, each
+    // holds eight words of one block, which is how the data lies.
+    let low = turned([x0 + s0, x1 + s1, x2 + s2, x3 + s3, x4 + s4, x5 + s5, x6 + s6, x7 + s7]);
+    let high = turned([x8 + s8, x9 + s9, x10 + s10, x11 + s11, x12 + s12, x13 + s13, x14 + s14, x15 + s15]);
+    let (halves, _) = data.as_chunks_mut::<32>();
+    let mut lane = 0;
+    while lane < LANES {
+        mix(&mut halves[2 * lane], low[lane]);
+        mix(&mut halves[2 * lane + 1], high[lane]);
+        lane += 1;
+    }
+}
+
+/// Eight vectors of eight lanes as a square, turned about its diagonal.
+fn turned(v: [u32x8; 8]) -> [u32x8; 8] {
+    // Pairs of lanes, then fours, then the two halves of a vector.
+    let a0 = v[0].shuffle(v[1], [0, 8, 1, 9, 4, 12, 5, 13]);
+    let a1 = v[0].shuffle(v[1], [2, 10, 3, 11, 6, 14, 7, 15]);
+    let a2 = v[2].shuffle(v[3], [0, 8, 1, 9, 4, 12, 5, 13]);
+    let a3 = v[2].shuffle(v[3], [2, 10, 3, 11, 6, 14, 7, 15]);
+    let a4 = v[4].shuffle(v[5], [0, 8, 1, 9, 4, 12, 5, 13]);
+    let a5 = v[4].shuffle(v[5], [2, 10, 3, 11, 6, 14, 7, 15]);
+    let a6 = v[6].shuffle(v[7], [0, 8, 1, 9, 4, 12, 5, 13]);
+    let a7 = v[6].shuffle(v[7], [2, 10, 3, 11, 6, 14, 7, 15]);
+    let b0 = a0.shuffle(a2, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let b1 = a0.shuffle(a2, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let b2 = a1.shuffle(a3, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let b3 = a1.shuffle(a3, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let b4 = a4.shuffle(a6, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let b5 = a4.shuffle(a6, [2, 3, 10, 11, 6, 7, 14, 15]);
+    let b6 = a5.shuffle(a7, [0, 1, 8, 9, 4, 5, 12, 13]);
+    let b7 = a5.shuffle(a7, [2, 3, 10, 11, 6, 7, 14, 15]);
+    [
+        b0.shuffle(b4, [0, 1, 2, 3, 8, 9, 10, 11]),
+        b1.shuffle(b5, [0, 1, 2, 3, 8, 9, 10, 11]),
+        b2.shuffle(b6, [0, 1, 2, 3, 8, 9, 10, 11]),
+        b3.shuffle(b7, [0, 1, 2, 3, 8, 9, 10, 11]),
+        b0.shuffle(b4, [4, 5, 6, 7, 12, 13, 14, 15]),
+        b1.shuffle(b5, [4, 5, 6, 7, 12, 13, 14, 15]),
+        b2.shuffle(b6, [4, 5, 6, 7, 12, 13, 14, 15]),
+        b3.shuffle(b7, [4, 5, 6, 7, 12, 13, 14, 15]),
+    ]
+}
+
+/// Mixes eight words of key stream into the 32 bytes they are for.
+fn mix(data: &mut [u8; 32], stream: u32x8) {
+    let mixed = u8x32::from_array(*data) ^ stream.to_le_bytes();
+    *data = mixed.to_array();
+}
+
+/// One block of key stream.
+pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], out: &mut [u8; 64]) {
+    let words = permute(&initial(key, counter, nonce));
+    let mut i = 0;
     while i < 16 {
-        let value = s[i].wrapping_add(start[i]);
-        out[i * 4] = value as u8;
-        out[i * 4 + 1] = (value >> 8) as u8;
-        out[i * 4 + 2] = (value >> 16) as u8;
-        out[i * 4 + 3] = (value >> 24) as u8;
+        out[i * 4..i * 4 + 4].copy_from_slice(&words[i].to_le_bytes());
         i += 1;
     }
 }
@@ -59,21 +313,33 @@ pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], out: &mut [u8; 64])
 /// Encrypts or decrypts `data` where it is, with the key stream that
 /// starts at block `counter`.
 pub fn apply(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
-    let mut stream = [0u8; 64];
-    let mut number = counter;
+    let mut start = initial(key, counter, nonce);
+    let (wides, data) = data.as_chunks_mut::<WIDE>();
+    let mut number = 0;
+    while number < wides.len() {
+        wide(&start, &mut wides[number]);
+        start[12] = start[12].wrapping_add(LANES as u32);
+        number += 1;
+    }
     let mut at = 0;
-    while at < data.len() {
-        block(key, number, nonce, &mut stream);
-        number = number.wrapping_add(1);
-        let mut take = data.len() - at;
-        if take > 64 {
-            take = 64;
-        }
+    while data.len() - at >= 64 {
+        let words = permute(&start);
+        start[12] = start[12].wrapping_add(1);
+        let chunk = &mut data[at..at + 64];
         let mut i = 0;
-        while i < take {
-            data[at + i] ^= stream[i];
+        while i < 16 {
+            let mixed = word(chunk, i * 4) ^ words[i];
+            chunk[i * 4..i * 4 + 4].copy_from_slice(&mixed.to_le_bytes());
             i += 1;
         }
-        at += take;
+        at += 64;
+    }
+    if at < data.len() {
+        let words = permute(&start);
+        let mut i = 0;
+        while at + i < data.len() {
+            data[at + i] ^= (words[i / 4] >> (8 * (i % 4) as u32)) as u8;
+            i += 1;
+        }
     }
 }

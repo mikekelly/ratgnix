@@ -247,3 +247,44 @@ The same download through ratgnix without TLS takes 0.5 s of proxy time per GiB,
 - AES-128-GCM, P-256 key exchange and RSA certificates. HTTP/3 needs the first of these for its initial packets.
 - No proofs yet for the primitives or the state machine (P12 and P13 in the [proof plan](properties.md)).
 - A certificate is read once, at startup.
+
+## 2026-12-18 · A faster cipher
+
+The first TLS measurements had bulk transfer costing more than nginx's, nearly all of it in ChaCha20-Poly1305. The disassembly showed nothing wasted: `mulx` for the wide products, rotations as byte shuffles. The time was in doing one block after another, so the change is to do several at once.
+
+- **ChaCha20** makes eight blocks of key stream together, one in each lane of a `Simd<u32, 8>`, then turns the sixteen vectors about so that each holds half a block as the data lies, and mixes them in 32 bytes at a time. Shorter runs and tails go one block at a time as before.
+- **Poly1305** keeps its sum in three limbs of 44 bits where it had five of 26, and from eight blocks on takes four at a time: `(h + a)·r⁴ + b·r³ + c·r² + d·r`, four products that do not wait for one another, with one carry after them.
+
+Two things that did not help: keeping the cipher's sixteen words in variables of their own, and reading the data a word at a time. The compiler had already done both.
+
+Speeds in one process on 16 KiB, in MiB/s, on the builder, with OpenSSL 3.5.7 on the same machine. The first two columns are `tlscheck time`, which [`tools/tlsbench.py`](../tools/tlsbench.py) runs when given `--tlscheck`, and the last is `openssl speed`:
+
+| | before | after | OpenSSL |
+| --- | ---: | ---: | ---: |
+| ChaCha20 | 449 | 1,227 | 1,433 |
+| Poly1305 | 1,026 | 2,305 | |
+| ChaCha20-Poly1305, sealing | 312 | 791 | 921 |
+| AES-256-GCM | | | 4,360 |
+
+Through the proxy, from the same script: one worker each, seven rounds in turn, medians, on the two-core builder that also runs the client and the origin.
+
+| | handshakes/s | proxy time each | download MiB/s | proxy time per GiB |
+| --- | ---: | ---: | ---: | ---: |
+| ratgnix | 1,028 | 277 µs | 463 | 2.16 s |
+| nginx 1.30.9 unbuffered, same suite | | | 261 | 3.88 s |
+| nginx unbuffered, its suite | | | 340 | 2.96 s |
+| nginx, same suite | 970 | 401 µs | 470 | 2.12 s |
+| nginx, its suite | 912 | 435 µs | 819 | 1.20 s |
+| ratgnix, no TLS | | | 2,013 | 0.44 s |
+
+What this says and does not say:
+
+- A full handshake costs ratgnix about two thirds of what it costs nginx.
+- On the one suite both can speak, a download costs the two the same. Before this change it cost ratgnix 4.4 s a GiB.
+- nginx told not to buffer, which is the only way ratgnix works, pays more for each GiB than ratgnix does, with either suite.
+- nginx as it comes, with the suite it prefers, AES-256-GCM, carries a GiB for a little over half the processor time. OpenSSL does AES and its authenticator with the processor's own instructions for them, at more than four times the speed of ChaCha20-Poly1305. Rattle code reaches such instructions only through an `asm fn`, whose machine code has to be proved to meet its contract and which an unproved build does not run. That is what closing this gap would take. Until then bulk transfer over TLS is slower than a stock nginx.
+- These are one small machine's numbers. Two runs of the script while the machine was quiet agreed to within 0.05 s a GiB. Runs while it was busy with other work came out up to a fifth dearer for every proxy alike, and the rates moved by a factor of two.
+
+The new paths are tested against the Python reference at the lengths around eight blocks of the cipher and four of the authenticator, with block numbers that wrap around inside a group of eight, and with keys and blocks of all ones, which make every carry as large as it gets. The timing mode is tested too: the byte it prints has to be the real result's.
+
+**A test that passed by luck.** The first run of the whole suite with the new cipher failed `test_keys_changed_while_nothing_is_read`, and it then failed once in 24 runs alone. The fault was the test's. It stops a download, asks sixteen times for new keys without reading, and expected the proxy to stop reading for lack of room to hold another answer. The answers go in what is left of the buffer that holds the record the proxy was stopped in. After a full record that is room for exactly sixteen. After a shorter one there is room to spare, and the proxy is right to read on. Which record it is stopped in is up to the kernel: about half the records of an HTTP/2 download are short, and the stop fell in one of them three times in 145 tries. The test now reads on to the answers, takes the length of the record before them from its header, and holds the proxy to what that length allows, either way. It repeats until it has seen the proxy wait. 120 runs passed, one of which met a short record of 12,310 bytes first.

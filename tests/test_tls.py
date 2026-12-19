@@ -167,6 +167,55 @@ class ChaCha20Poly1305(unittest.TestCase):
         self.assertEqual(run("chacha20", data),
                          [tlslib.chacha20(key, counter, nonce, text).hex() for key, nonce, counter, text in cases])
 
+    def test_the_cipher_where_eight_blocks_go_at_once(self):
+        # Lengths around the eight blocks that are made together, and
+        # block numbers that wrap around within such a group.
+        rng = random.Random(21)
+        cases = [(rng.randbytes(32), rng.randbytes(12), counter, rng.randbytes(length))
+                 for counter in (0, 1, 0xfffffff8, 0xfffffffb, 0xffffffff)
+                 for length in (448, 511, 512, 513, 575, 576, 1023, 1024, 1025, 4096 + 17, 16384)]
+        data = b"".join(pack(key, nonce, struct.pack("<I", counter), text) for key, nonce, counter, text in cases)
+        self.assertEqual(run("chacha20", data),
+                         [tlslib.chacha20(key, counter, nonce, text).hex() for key, nonce, counter, text in cases])
+
+    def test_the_authenticator_where_four_blocks_go_at_once(self):
+        # From eight blocks on, four are taken at a time with powers of
+        # the key. Keys and blocks at their extremes make every carry in
+        # those sums as large as it gets.
+        rng = random.Random(22)
+        ones = b"\xff" * 16
+        keys = [ones, h("fb" + "ff" * 15), bytes(16), h("ff" * 8 + "00" * 8), h("00" * 8 + "ff" * 8)]
+        keys += [rng.randbytes(16) for _ in range(6)]
+        cases = []
+        for r in keys:
+            for length in (112, 127, 128, 129, 143, 144, 176, 191, 192, 193, 255, 256, 257, 1024, 4099, 16384, 16384 + 15):
+                for fill in (ones, h("fb" + "ff" * 15), None):
+                    body = rng.randbytes(length) if fill is None else (fill * (length // 16 + 1))[:length]
+                    cases.append((r + rng.choice([ones, bytes(16), rng.randbytes(16)]), body))
+        data = b"".join(pack(key, message) for key, message in cases)
+        self.assertEqual(run("poly1305", data), [tlslib.poly1305(key, message).hex() for key, message in cases])
+
+    def test_what_the_timing_mode_times(self):
+        # tools/tlsbench.py reads speeds from this mode, so what it runs is
+        # checked too: the byte it prints comes from the real result.
+        def timed(*args):
+            return subprocess.run([TLSCHECK, "time", *args], capture_output=True)
+
+        key, nonce, header = bytes([7]) * 32, bytes([9]) * 12, bytes([23, 3, 3, 0, 0])
+        for size in (64, 1000, 16384):
+            data = bytes(i * 7 & 255 for i in range(size))
+            mixed = tlslib.chacha20(key, 1, nonce, data)
+            sealed = tlslib.seal(key, nonce, header, data)
+            for what, expected in (("chacha20", mixed[-1]), ("poly1305", tlslib.poly1305(key, data)[0] ^ data[-1]),
+                                   ("seal", sealed[-16] ^ sealed[-17]), ("open", data[-1]),
+                                   ("sha256", hashlib.sha256(data).digest()[0] ^ data[-1])):
+                with self.subTest(what=what, size=size):
+                    done = timed(what, str(size), "1")
+                    self.assertEqual((done.returncode, done.stdout), (0, b"%d\n" % expected))
+        self.assertEqual(timed("chacha20", "16384", "0").stdout, b"%d\n" % (16383 * 7 & 255))
+        for args in (["nothing", "64", "1"], ["chacha20", "many", "1"], ["chacha20", "64"], []):
+            self.assertEqual(timed(*args).returncode, 2, args)
+
     def test_the_authenticator_of_rfc_8439(self):
         key = h("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
         self.assertEqual(one("poly1305", key, b"Cryptographic Forum Research Group"), "a8061dc1305136c6c22b8baf0c0127a9")
