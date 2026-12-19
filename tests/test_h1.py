@@ -55,13 +55,13 @@ def strict_head(head):
     assert head.endswith(b"\r\n\r\n"), head[-20:]
     lines = head[:-4].split(b"\r\n")
     method, target, version = lines[0].split(b" ")
-    assert TOKEN.match(method) and re.match(rb"^[\x21-\x7e]+$", target) and version == b"HTTP/1.1", lines[0]
+    assert TOKEN.fullmatch(method) and re.fullmatch(rb"/[\x21-\x7e]*", target) and version == b"HTTP/1.1", lines[0]
     fields = []
     for line in lines[1:]:
         assert b"\r" not in line and b"\n" not in line and b"\0" not in line, line
         name, value = line.split(b":", 1)
-        assert TOKEN.match(name), line
-        assert re.match(rb"^[\t\x20-\x7e\x80-\xff]*$", value), line
+        assert TOKEN.fullmatch(name), line
+        assert re.fullmatch(rb"[\t\x20-\x7e\x80-\xff]*", value), line
         fields.append((name.lower(), value.strip(b" \t")))
     return method, target, fields
 
@@ -141,7 +141,8 @@ class Requests(unittest.TestCase):
         self.assertEqual(found["full"], b"0", data)
         method, target, fields = strict_head(found["out"])
         self.assertEqual(method, found["method"], data)
-        self.assertTrue(target.endswith(found["target"]) and len(target) - len(found["target"]) <= 1, data)
+        original = found["target"]
+        self.assertEqual(target, original if original.startswith(b"/") else b"/" + original, data)
         names = [name for name, _ in fields]
         self.assertEqual(names.count(b"host"), 1, data)
         lengths = [value for name, value in fields if name == b"content-length"]
@@ -155,11 +156,32 @@ class Requests(unittest.TestCase):
         for gone in (b"connection", b"keep-alive", b"proxy-connection", b"proxy-authorization",
                      b"te", b"upgrade", b"trailer", b"expect"):
             self.assertNotIn(gone, names, data)
-        # Every field that was passed on was in the request, byte for byte.
-        kept = [(name.lower(), value) for kind, name, value in found["fields"] if kind in (0, 3)]
-        for pair in fields:
-            if pair[0] not in (b"host", b"x-forwarded-for", b"x-fixed", b"content-length", b"transfer-encoding"):
-                self.assertIn(pair, kept, data)
+        # Mirror only the configured transformations in h1check. Comparing
+        # lists also catches dropped, reordered and repeated fields.
+        expected = [(name.lower(), value) for kind, name, value in found["fields"]
+                    if kind == 0 and name.lower() not in (b"x-fixed", b"host", b"x-forwarded-for")]
+        authority = found["authority"].lower()
+        if authority.startswith(b"["):
+            host = authority[:authority.index(b"]") + 1]
+        else:
+            host = authority.split(b":", 1)[0]
+        chain = [value for kind, _, value in found["fields"] if kind == 3 and value]
+        expected.extend([(b"host", host or b"backend:1"),
+                         (b"x-forwarded-for", b", ".join(chain + [b"192.0.2.7"])),
+                         (b"x-fixed", b"yes")])
+        if lengths:
+            expected.append((b"content-length", lengths[0]))
+        elif codings:
+            expected.append((b"transfer-encoding", codings[0]))
+        self.assertEqual(fields, expected, data)
+
+    def test_round_trip_preserves_duplicates_and_treats_the_query_separately(self):
+        inputs = [request(target=target, headers=[("X-T", "a--"), ("X-t", "b"), ("X-T", "a--"),
+                                                 ("X-Fixed", "ignore"), ("X-Forwarded-For", "")])
+                  for target in ("/echo?", "http://[::1]:8080", "https://Example.test?q=/path", "//a")]
+        for data, found in zip(inputs, check_requests(inputs)):
+            self.assertEqual(found["status"], b"0")
+            self.assert_faithful(data, found)
 
     def test_mutated_requests(self):
         seeds = [

@@ -44,6 +44,8 @@ class Origin:
         self.listener.listen(512)
         self.port = self.listener.getsockname()[1]
         self.lock = threading.Lock()
+        self.live = {}
+        self.stopped = threading.Event()
         self.connections = 0
         self.requests = 0
         self.malformed = []
@@ -52,12 +54,26 @@ class Origin:
         self.accept_thread.start()
 
     def close(self):
+        self.stopped.set()
         try:
             self.listener.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
         self.listener.close()
         self.accept_thread.join(timeout=1)
+        if self.accept_thread.is_alive():
+            raise AssertionError("origin is still accepting")
+        with self.lock:
+            live = list(self.live.items())
+        for thread, conn in live:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        for thread, _ in live:
+            thread.join(timeout=2)
+            if thread.is_alive():
+                raise AssertionError("origin is still serving after shutdown")
 
     def heads_since(self, before):
         with self.lock:
@@ -75,7 +91,18 @@ class Origin:
             with self.lock:
                 self.connections += 1
                 number = self.connections
-            threading.Thread(target=self._serve, args=(conn, number), daemon=True).start()
+            thread = threading.Thread(target=self._track, args=(conn, number), daemon=True)
+            with self.lock:
+                self.live[thread] = conn
+            thread.start()
+
+    def _track(self, conn, number):
+        try:
+            self._serve(conn, number)
+        finally:
+            conn.close()
+            with self.lock:
+                del self.live[threading.current_thread()]
 
     # Reading
 
@@ -96,7 +123,7 @@ class Origin:
         if len(parts) != 3:
             raise Malformed("request line: %r" % lines[0])
         method, target, version = parts
-        if not TOKEN.match(method) or not TARGET.match(target) or version != b"HTTP/1.1":
+        if not TOKEN.fullmatch(method) or not TARGET.fullmatch(target) or not target.startswith(b"/") or version != b"HTTP/1.1":
             raise Malformed("request line: %r" % lines[0])
         headers = []
         for line in lines[1:]:
@@ -104,7 +131,7 @@ class Origin:
                 raise Malformed("field line: %r" % line)
             name, value = line.split(b":", 1)
             value = value.strip(b" \t")
-            if not TOKEN.match(name) or not VALUE.match(value):
+            if not TOKEN.fullmatch(name) or not VALUE.fullmatch(value):
                 raise Malformed("field line: %r" % line)
             headers.append((name.decode("latin-1"), value.decode("latin-1")))
         return method.decode(), target.decode("latin-1"), headers
@@ -124,7 +151,7 @@ class Origin:
                 raise Malformed("Transfer-Encoding: %r" % codings[0])
             return "chunked", 0
         if lengths:
-            if not re.match(r"^[0-9]{1,19}$", lengths[0]):
+            if not re.fullmatch(r"[0-9]{1,19}", lengths[0]):
                 raise Malformed("Content-Length: %r" % lengths[0])
             return "length", int(lengths[0])
         return "none", 0
@@ -159,7 +186,7 @@ class Origin:
             line, buffer = self._line(conn, buffer)
             if line is None:
                 return None, buffer
-            if not re.match(rb"^[0-9a-fA-F]{1,16}$", line):
+            if not re.fullmatch(rb"[0-9a-fA-F]{1,16}", line):
                 raise Malformed("chunk size: %r" % line)
             size = int(line, 16)
             if size == 0:
@@ -308,7 +335,8 @@ class Origin:
             self._reply(conn, 200, [], b"once\n")
             return False
         if action == "slow":
-            time.sleep(number / 1000.0)
+            if self.stopped.wait(number / 1000.0):
+                return False
             self._reply(conn, 200, [("X-Origin", self.name)], b"slow\n")
             return True
         if action == "dribble":

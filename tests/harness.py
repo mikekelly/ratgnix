@@ -2,6 +2,7 @@
 
 import os
 import pathlib
+import re
 import shutil
 import signal
 import socket
@@ -186,12 +187,17 @@ class Client:
             assert len(parts) == 3 and parts[0] in (b"HTTP/1.1", b"HTTP/1.0"), "status line %r" % lines[0]
             assert len(parts[1]) == 3 and parts[1].isdigit(), "status line %r" % lines[0]
             status = int(parts[1])
+            assert 100 <= status <= 599 and status != 101, "unexpected status %d" % status
+            assert re.fullmatch(rb"[\t\x20-\x7e\x80-\xff]*", parts[2]), "reason %r" % parts[2]
             headers = []
             for line in lines[1:]:
                 assert b":" in line and b"\n" not in line and b"\r" not in line, "field line %r" % line
                 name, value = line.split(b":", 1)
-                assert name and name == name.strip(), "field name %r" % name
+                assert re.fullmatch(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name), "field name %r" % name
+                assert re.fullmatch(rb"[\t\x20-\x7e\x80-\xff]*", value), "field value %r" % value
                 headers.append((name.decode("latin-1"), value.strip(b" \t").decode("latin-1")))
+            if status < 200 or status == 204:
+                assert not any(name.lower() in ("content-length", "transfer-encoding") for name, _ in headers), headers
             if status < 200:
                 self.interim.append(status)
                 continue
@@ -201,20 +207,22 @@ class Client:
         codings = found.all("Transfer-Encoding")
         assert len(lengths) <= 1 and len(codings) <= 1, "repeated framing: %r" % headers
         assert not (lengths and codings), "both framings: %r" % headers
+        assert not lengths or re.fullmatch(r"[0-9]{1,19}", lengths[0]), lengths
+        assert not codings or codings == ["chunked"], codings
         if to_head or status in (204, 304):
             return found
         if codings:
-            assert codings[0] == "chunked", codings
             body = []
             while True:
-                size = int(self._line().split(b";")[0], 16)
+                line = self._line()
+                assert re.fullmatch(rb"[0-9a-fA-F]{1,16}", line), "proxy chunk size %r" % line
+                size = int(line, 16)
                 if size == 0:
                     break
                 data = self._take(size + 2)
                 assert data[-2:] == b"\r\n"
                 body.append(data[:-2])
-            while self._line() != b"":
-                pass
+            assert self._line() == b"", "proxy emitted a trailer"
             found.body = b"".join(body)
         elif lengths:
             found.body = self._take(int(lengths[0]))
@@ -229,13 +237,15 @@ class Client:
         within `timeout`."""
         if self.buffer:
             return False
+        original = self.sock.gettimeout()
         self.sock.settimeout(timeout)
         try:
-            return self.sock.recv(1) == b""
-        except socket.timeout:
-            return False
+            self.buffer = self.sock.recv(1)
+            return self.buffer == b""
         except OSError:
-            return True
+            return False
+        finally:
+            self.sock.settimeout(original)
 
     def everything(self, timeout=5):
         """All bytes until the proxy closes. A quiet socket is still open."""
