@@ -369,10 +369,10 @@ impl Handshake {
     /// Answers the ClientHello: makes the server's whole flight, the keys
     /// of the handshake's packets, and returns the secrets of the open
     /// connection. `named` says whether the host name chose `identity`,
-    /// `random` is 64 fresh random bytes, `own` is what the server says
+    /// `random` is `flight::RANDOM` fresh random bytes, `own` is what the server says
     /// of itself, and `remote` is the connection ID the client's packets
     /// came from. The error is the one to close the connection with.
-    pub fn answer(&mut self, identity: &Identity, table: &Table, named: bool, random: &[u8; 64], own: &Own, remote: &[u8]) -> Result<Secrets, u64> {
+    pub fn answer(&mut self, identity: &Identity, table: &Table, named: bool, random: &[u8; flight::RANDOM], own: &Own, remote: &[u8]) -> Result<Secrets, u64> {
         if self.state != ANSWERING || self.need > self.hello.len() {
             return Err(frame::INTERNAL_ERROR);
         }
@@ -393,7 +393,7 @@ impl Handshake {
         if alert != 0 {
             return Err(frame::CRYPTO_ERROR + alert as u64);
         }
-        let mut message = [0u8; flight::HELLO];
+        let mut message = [0u8; flight::LONG_HELLO];
         let (end, secrets) = match self.tls.hello(&self.hello[..self.need], random, &mut message) {
             Ok(found) => found,
             Err(alert) => return Err(frame::CRYPTO_ERROR + alert as u64),

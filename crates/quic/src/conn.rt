@@ -999,9 +999,10 @@ impl Conn {
     }
 
     /// Answers the ClientHello with the server's flight. `named` says
-    /// whether the host name chose `identity`, and `random` is 64 fresh
-    /// random bytes. False if the connection is over instead.
-    pub fn answer(&mut self, shake: &mut Handshake, identity: &Identity, table: &Table, named: bool, random: &[u8; 64]) -> bool {
+    /// whether the host name chose `identity`, and `random` is
+    /// `flight::RANDOM` fresh random bytes. False if the connection is over
+    /// instead.
+    pub fn answer(&mut self, shake: &mut Handshake, identity: &Identity, table: &Table, named: bool, random: &[u8; tls::flight::RANDOM]) -> bool {
         if self.state != OPENING || self.ending {
             return false;
         }

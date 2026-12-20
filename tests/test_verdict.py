@@ -25,7 +25,7 @@ class Verdict(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.bin = pathlib.Path(temp.name)
         self.program = self.bin / "ratgnix"
-        libs = verifier.LIBRARY | {"http", "h2", "h3", "tls", "quic"}
+        libs = verifier.LIBRARY | {"http", "h2", "h3", "tls", "quic"} | verifier.PQ
         self.proofs = {name: action(name, "theorem") for name in libs | set(verifier.PROGRAMS)}
         self.executables = {}
         for name, path in verifier.PROGRAMS.items():
@@ -43,7 +43,8 @@ class Verdict(unittest.TestCase):
 
     def test_checks_actual_bytes(self):
         report = self.verify()
-        self.assertEqual(set(report["theorem_actions"]), verifier.LIBRARY | {"ratgnix", "http", "h2", "h3", "tls", "quic"})
+        self.assertEqual(set(report["theorem_actions"]),
+                         verifier.LIBRARY | {"ratgnix", "http", "h2", "h3", "tls", "quic"} | verifier.PQ)
         self.assertIn("h2", report["test_programs"]["h2check"]["theorem_actions"])
         self.program.write_bytes(b"substituted")
         with self.assertRaisesRegex(ValueError, "differs"):
@@ -62,6 +63,22 @@ class Verdict(unittest.TestCase):
     def test_requires_actual_linkage(self):
         self.executables["ratgnix"]["arguments"].remove(self.proofs["http"]["arguments"][5])
         with self.assertRaisesRegex(ValueError, "verdict inputs"):
+            self.verify()
+
+    def test_the_post_quantum_libraries_are_proved_where_they_were_fetched(self):
+        # Each comes from its pinned Bazel module, and each program that
+        # links tls must link its theorem.
+        self.assertEqual(self.proofs["mldsa"]["arguments"][5],
+                         PREFIX + "external/rattle_mldsa+/mldsa/mldsa.theorem")
+        self.executables["tlscheck"]["arguments"].remove(self.proofs["x25519mlkem768"]["arguments"][5])
+        with self.assertRaisesRegex(ValueError, "verdict inputs for tlscheck"):
+            self.verify()
+        self.executables["tlscheck"]["arguments"].append(self.proofs["x25519mlkem768"]["arguments"][5])
+        self.verify()
+        moved = action("sha3", "theorem")
+        moved["arguments"][5] = PREFIX + "crates/sha3/sha3.theorem"
+        self.graph["actions"].append(moved)
+        with self.assertRaisesRegex(ValueError, "unexpected output"):
             self.verify()
 
     def test_proves_the_crate_and_its_test_variant_separately(self):

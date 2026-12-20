@@ -541,11 +541,11 @@ impl Worker {
             (Some(identity), Some(curve)) => Some((identity, curve)),
             _ => None,
         };
-        let mut random = [0u8; 64];
+        let mut random = [0u8; server::RANDOM];
         let mut alert = record::INTERNAL_ERROR;
         if let Some((identity, curve)) = identity {
             // Nothing else is waiting to be written during a handshake.
-            if secure.sent == secure.sealed_len && sys::random(&mut random) {
+            if secure.sent == secure.sealed_len && sys::handshake_random(&mut random) {
                 secure.sealed.truncate(0);
                 secure.sealed_len = 0;
                 secure.sent = 0;

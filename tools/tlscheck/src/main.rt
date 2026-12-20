@@ -376,7 +376,7 @@ fn serve(args: &[String]) -> ExitCode {
                     line.extend_from_slice(if session.flight.hello.early { b" early=1" } else { b" early=0" });
                     say(&String::from_utf8_lossy(&line));
                     let named = !session.name(&scratch).is_empty();
-                    let mut random = [0u8; 64];
+                    let mut random = [0u8; server::RANDOM];
                     let filled = match std::fs::File::open("/dev/urandom") {
                         Ok(mut source) => source.read_exact(&mut random).is_ok(),
                         Err(_) => false,

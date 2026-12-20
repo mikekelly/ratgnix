@@ -1215,9 +1215,9 @@ impl Worker {
             self.quic.links[l].conn.fail(frame::INTERNAL_ERROR, false);
             return;
         }
-        let mut random = [0u8; 64];
+        let mut random = [0u8; tls::flight::RANDOM];
         let identity = match (&shared.identities[server], &shared.curve) {
-            (Some(identity), Some(curve)) if sys::random(&mut random) => Some((identity, curve)),
+            (Some(identity), Some(curve)) if sys::handshake_random(&mut random) => Some((identity, curve)),
             _ => None,
         };
         match identity {

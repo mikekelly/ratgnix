@@ -2,11 +2,88 @@
 Python allows, to compare the proxy's own with. Nothing here is fit for
 secrets: every step's timing depends on its data."""
 
+import ctypes
+import ctypes.util
 import hashlib
 import hmac
 import struct
 
 P25519 = 2 ** 255 - 19
+X25519MLKEM768 = 0x11ec
+MLDSA65 = 0x0905
+
+
+class Hybrid:
+    """The client's half of X25519MLKEM768 (RFC 10024), from OpenSSL's
+    libcrypto (3.5 or later) through ctypes, the way OpenSSL's own TLS
+    client uses it: a key pair from EVP_PKEY_generate, its share from
+    EVP_PKEY_get1_encoded_public_key, and EVP_PKEY_decapsulate. Python has
+    no ML-KEM of its own. None of it is available if `available` is
+    false."""
+
+    _c = None
+
+    @classmethod
+    def library(cls):
+        if cls._c is None:
+            path = ctypes.util.find_library("crypto") or "libcrypto.so.3"
+            try:
+                c = ctypes.CDLL(path)
+            except OSError:
+                cls._c = False
+                return False
+            vp, sz, cp = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p
+            for name, result, arguments in (
+                    ("OpenSSL_version_num", ctypes.c_ulong, []),
+                    ("EVP_PKEY_CTX_new_from_name", vp, [vp, cp, cp]),
+                    ("EVP_PKEY_CTX_new_from_pkey", vp, [vp, vp, cp]),
+                    ("EVP_PKEY_CTX_free", None, [vp]),
+                    ("EVP_PKEY_free", None, [vp]),
+                    ("EVP_PKEY_keygen_init", ctypes.c_int, [vp]),
+                    ("EVP_PKEY_generate", ctypes.c_int, [vp, ctypes.POINTER(vp)]),
+                    ("EVP_PKEY_get1_encoded_public_key", sz, [vp, ctypes.POINTER(ctypes.POINTER(ctypes.c_ubyte))]),
+                    ("EVP_PKEY_decapsulate_init", ctypes.c_int, [vp, vp]),
+                    ("EVP_PKEY_decapsulate", ctypes.c_int, [vp, cp, ctypes.POINTER(sz), cp, sz]),
+                    ("CRYPTO_free", None, [vp, cp, ctypes.c_int])):
+                function = getattr(c, name)
+                function.restype, function.argtypes = result, arguments
+            cls._c = c if c.OpenSSL_version_num() >= 0x30500000 else False
+        return cls._c
+
+    @classmethod
+    def available(cls):
+        return bool(cls.library())
+
+    def __init__(self):
+        c = self.library()
+        assert c, "X25519MLKEM768 needs OpenSSL 3.5 or later"
+        context = c.EVP_PKEY_CTX_new_from_name(None, b"X25519MLKEM768", None)
+        key = ctypes.c_void_p()
+        made = context and c.EVP_PKEY_keygen_init(context) == 1 and c.EVP_PKEY_generate(context, ctypes.byref(key)) == 1
+        c.EVP_PKEY_CTX_free(context)
+        assert made, "OpenSSL made no X25519MLKEM768 key"
+        self.key = key.value
+        pointer = ctypes.POINTER(ctypes.c_ubyte)()
+        length = c.EVP_PKEY_get1_encoded_public_key(self.key, ctypes.byref(pointer))
+        self.share = bytes(pointer[:length])
+        c.CRYPTO_free(pointer, None, 0)
+        assert len(self.share) == 1216, len(self.share)
+
+    def secret(self, answer):
+        """The 64-byte shared secret from the server's share, or None if
+        OpenSSL refuses it."""
+        c = self.library()
+        context = c.EVP_PKEY_CTX_new_from_pkey(None, self.key, None)
+        assert context and c.EVP_PKEY_decapsulate_init(context, None) == 1
+        size = ctypes.c_size_t(64)
+        out = ctypes.create_string_buffer(64)
+        done = c.EVP_PKEY_decapsulate(context, out, ctypes.byref(size), answer, len(answer))
+        c.EVP_PKEY_CTX_free(context)
+        return out.raw[:size.value] if done == 1 else None
+
+    def __del__(self):
+        if getattr(self, "key", None):
+            self.library().EVP_PKEY_free(self.key)
 
 
 def x25519(scalar, point):
@@ -438,11 +515,15 @@ class Keys:
 
 
 class Client:
-    def __init__(self, sock, private=None, timeout=10):
+    def __init__(self, sock, private=None, timeout=10, hybrid=False):
         self.sock = sock
         self.sock.settimeout(timeout)
         self.private = private or bytes(range(1, 33))
         self.share = x25519(self.private, b"\x09" + bytes(31))
+        # With `hybrid`, an X25519MLKEM768 key pair too, whose share is
+        # `self.hybrid.share`.
+        self.hybrid = Hybrid() if hybrid else None
+        self.records = []
         self.transcript = b""
         self.pending = b""
         self.raw = b""
@@ -507,6 +588,7 @@ class Client:
             self.need(5 + struct.unpack(">H", self.raw[3:5])[0])
             header = self.exactly(5)
             body = self.exactly(struct.unpack(">H", header[3:])[0])
+            self.records.append((header[0], len(body)))
             kind = header[0]
             if kind == DATA and self.read is not None:
                 kind, body = self.read.open(header, body)
@@ -564,8 +646,14 @@ class Client:
         self.transcript += message
         assert self.server_extensions[43] == b"\x03\x04"
         group, length = struct.unpack(">HH", self.server_extensions[51][:4])
-        assert (group, length) == (0x1d, 32)
-        shared = x25519(self.private, self.server_extensions[51][4:])
+        self.group = group
+        if group == X25519MLKEM768:
+            assert self.hybrid is not None and length == 1120 == len(self.server_extensions[51]) - 4, length
+            shared = self.hybrid.secret(self.server_extensions[51][4:])
+            assert shared is not None and len(shared) == 64
+        else:
+            assert (group, length) == (0x1d, 32)
+            shared = x25519(self.private, self.server_extensions[51][4:])
         empty = hashlib.sha256(b"").digest()
         early = hkdf_extract(bytes(32), bytes(32))
         self.handshake_secret = hkdf_extract(expand_label(early, b"derived", empty, 32), shared)
@@ -590,7 +678,9 @@ class Client:
 
     def read_flight(self, public=None):
         """Reads and checks the server's protected flight. `public` is the
-        point the certificate's key must be."""
+        point the certificate's key must be, for ECDSA. An ML-DSA-65
+        signature is kept, with what it signs, in `self.signature` and
+        `self.signed`, for the caller to check."""
         kind, body, message = self.read_message()
         assert kind == 8, kind
         self.encrypted_extensions = self.parse_extensions(body)
@@ -608,12 +698,17 @@ class Client:
         self.transcript += message
         signed = b"\x20" * 64 + b"TLS 1.3, server CertificateVerify\x00" + self.digest()
         kind, body, message = self.read_message()
-        assert kind == 15 and body[:2] == b"\x04\x03", (kind, body[:2])
+        assert kind == 15 and body[:2] in (b"\x04\x03", b"\x09\x05"), (kind, body[:2])
         assert struct.unpack(">H", body[2:4])[0] == len(body) - 4
-        pair = der_signature(body[4:])
-        assert pair is not None, body[4:].hex()
-        if public is not None:
-            assert ecdsa_verify(public, hashlib.sha256(signed).digest(), *pair), "the signature does not verify"
+        self.scheme = struct.unpack(">H", body[:2])[0]
+        self.signature, self.signed = body[4:], signed
+        if self.scheme == MLDSA65:
+            assert len(body) - 4 == 3309, len(body)
+        else:
+            pair = der_signature(body[4:])
+            assert pair is not None, body[4:].hex()
+            if public is not None:
+                assert ecdsa_verify(public, hashlib.sha256(signed).digest(), *pair), "the signature does not verify"
         self.transcript += message
         expected = self.finished(self.server_secret)
         kind, body, message = self.read_message()

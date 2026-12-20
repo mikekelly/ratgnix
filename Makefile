@@ -21,7 +21,20 @@ inputs := core=$(libs)/core/src/lib.rt \
 
 crates := http=crates/http/src/lib.rt,core,std \
           h2=crates/h2/src/lib.rt,core,std,http
-secure := tls=crates/tls/src/lib.rt,core,std
+# The post-quantum libraries that crates/tls uses, as Bazel fetched them at
+# the commits MODULE.bazel pins (`bazel fetch //:ratgnix` does that alone).
+EXTERNAL ?= $(shell $(BAZEL) info output_base 2>/dev/null)/external
+pq := fips202=$(EXTERNAL)/rattle_sha3+/fips202/src/lib.rt,core,std \
+      keccak=$(EXTERNAL)/rattle_sha3+/keccak/src/lib.rt,core,std,fips202 \
+      sha3=$(EXTERNAL)/rattle_sha3+/sha3/src/lib.rt,core,std,fips202,keccak \
+      fips203=$(EXTERNAL)/rattle_mlkem+/fips203/src/lib.rt,core,std,fips202 \
+      mlkem=$(EXTERNAL)/rattle_mlkem+/mlkem/src/lib.rt,core,std,fips202,fips203,sha3 \
+      rfc7748=$(EXTERNAL)/rattle_x25519+/rfc7748/src/lib.rt,core,std \
+      x25519=$(EXTERNAL)/rattle_x25519+/x25519/src/lib.rt,core,std,rfc7748 \
+      x25519mlkem768=$(EXTERNAL)/rattle_x25519mlkem768+/x25519mlkem768/src/lib.rt,core,std,mlkem,rfc7748,x25519 \
+      fips204=$(EXTERNAL)/rattle_mldsa+/fips204/src/lib.rt,core,std,fips202 \
+      mldsa=$(EXTERNAL)/rattle_mldsa+/mldsa/src/lib.rt,core,std,fips202,fips204,sha3
+secure := $(pq) tls=crates/tls/src/lib.rt,core,std,mldsa,x25519mlkem768
 quic := quic=crates/quic/src/lib.rt,core,std,tls
 h3 := h3=crates/h3/src/lib.rt,core,std,http,h2
 

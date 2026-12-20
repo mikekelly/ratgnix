@@ -295,6 +295,13 @@ pub fn random(out: &mut [u8; 64]) -> bool {
     linux::getrandom(out, 0) == 64
 }
 
+/// Fills `out` with the random bytes a TLS handshake takes. False if it
+/// did not. The kernel gives up to 256 bytes at once once it is seeded.
+#[never_panics]
+pub fn handshake_random(out: &mut [u8; tls::flight::RANDOM]) -> bool {
+    linux::getrandom(out, 0) == tls::flight::RANDOM as isize
+}
+
 #[never_panics]
 pub fn read(fd: u32, buffer: &mut [u8]) -> isize {
     linux::recvfrom_no_address(fd, buffer, 0, 0)

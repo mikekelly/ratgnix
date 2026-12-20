@@ -256,17 +256,21 @@ class Handshake(Served):
                 client.write_data(b"cut")
                 self.assertEqual(client.read_data(3), b"cut")
 
+    @unittest.skipUnless(tlslib.Hybrid.available(), "X25519MLKEM768 needs OpenSSL 3.5")
     def test_a_hello_with_everything_a_browser_adds(self):
-        client = self.client()
+        # A browser's X25519MLKEM768 share is a real one, and is the one
+        # this server takes.
+        client = self.client(hybrid=True)
         grease = [(0x0a0a, b""), (0x1a1a, b"\x00")]
         first = grease[:1] + [(23, b""), (65281, b"\x00"), (11, b"\x01\x00"), (35, b""), (5, b"\x01\x00\x00\x00\x00"),
                               (18, b""), (27, b"\x02\x00\x02"), (17513, b"\x00\x03\x02h2"), (45, b"\x01\x01"),
                               (65037, os.urandom(250))]
-        shares = ((0x0a0a, b"\x00"), (0x11ec, os.urandom(1216)), (0x1d, client.share))
+        shares = ((0x0a0a, b"\x00"), (0x11ec, client.hybrid.share), (0x1d, client.share))
         found = extensions(shares=shares, groups=(0x0a0a, 0x11ec, 0x1d, 0x17, 0x18), versions=(0x0a0a, 0x0304, 0x0303),
                            schemes=(0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601),
                            alpn=(b"h2", b"http/1.1"), first=first, last=grease[1:] + [(21, bytes(300))])
         client.handshake(self.public, found, suites=(0x0a0a, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f), session=os.urandom(32))
+        self.assertEqual(client.group, 0x11ec)
         client.write_data(b"browser")
         self.assertEqual(client.read_data(7), b"browser")
 
@@ -694,7 +698,10 @@ def random_hello(rng):
     protocols = rng.sample([b"h2", b"http/1.1", b"h3", b"spdy/3.1", b"x"], rng.randrange(0, 5))
     session = rng.randbytes(rng.choice([0, 1, 16, 32]))
     early = rng.random() < 0.2
-    shares = [(0x11ec, rng.randbytes(rng.randrange(1, 1300)))] if rng.random() < 0.5 else []
+    # An X25519MLKEM768 share has to be of its group's size (RFC 10024
+    # section 4.2), but what is in it is only read once the hello is
+    # answered.
+    shares = [(0x11ec, rng.randbytes(1216))] if rng.random() < 0.5 else []
     if share is not None:
         shares.insert(rng.randrange(len(shares) + 1), (0x1d, share))
     noise = [(rng.choice([21, 23, 27, 35, 45, 65281, 0x3a3a, 0x7a7a, 5, 18]), rng.randbytes(rng.randrange(0, 40)))

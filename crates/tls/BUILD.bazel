@@ -2,6 +2,10 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
     name = "tls",
-    deps = ["@rattle//library/std"],
+    deps = [
+        "@rattle//library/std",
+        "@rattle_mldsa//mldsa",
+        "@rattle_x25519mlkem768//x25519mlkem768",
+    ],
     visibility = ["//visibility:public"],
 )

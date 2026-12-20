@@ -1240,7 +1240,7 @@ impl Server {
                     let mut line = b"hello name=".to_vec();
                     line.extend_from_slice(&name);
                     self.answer(b'e', &line);
-                    let mut random = [0u8; 64];
+                    let mut random = [0u8; tls::flight::RANDOM];
                     let filled = match std::fs::File::open("/dev/urandom") {
                         Ok(mut source) => source.read_exact(&mut random).is_ok(),
                         Err(_) => false,

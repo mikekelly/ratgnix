@@ -127,6 +127,93 @@ impl Direction {
         true
     }
 
+    /// Protects what was appended to `out` since `start`, where it is, as
+    /// records that hold `kind` and at most `LARGEST` bytes each, at most
+    /// four of them. Each record takes `OVERHEAD` bytes of room beyond what
+    /// was appended. False if this cannot be done, and then `out` is as it
+    /// was at `start`.
+    pub fn seal_all(&mut self, kind: u8, out: &mut Vec<u8>, start: usize) -> bool {
+        if start > out.len() || out.len() - start > 4 * LARGEST || out.len() - start == 0 || !self.on {
+            out.truncate(start);
+            return false;
+        }
+        let length = out.len() - start;
+        let count = (length + LARGEST - 1) / LARGEST;
+        if count == 0 || count > 4 || room(out) < count * OVERHEAD || self.sequence > u64::MAX - 1 - count as u64 {
+            out.truncate(start);
+            return false;
+        }
+        let total = out.len() + count * OVERHEAD;
+        out.resize(total, 0u8);
+        // From the last piece to the first, each moves to where its record
+        // will be, behind its header. A piece only ever moves further on,
+        // over pieces already moved out of the way.
+        let mut index = count;
+        while index > 0 {
+            index -= 1;
+            if index >= 4 {
+                out.truncate(start);
+                return false;
+            }
+            let from = index * LARGEST;
+            if from >= length {
+                out.truncate(start);
+                return false;
+            }
+            let piece = if length - from < LARGEST { length - from } else { LARGEST };
+            let to = index * (LARGEST + OVERHEAD) + HEADER;
+            if start > out.len() || out.len() - start < from + piece || out.len() - start < to + piece {
+                out.truncate(start);
+                return false;
+            }
+            out.copy_within(start + from..start + from + piece, start + to);
+        }
+        // Then each is protected where it is, in order.
+        let mut index = 0;
+        while index < count {
+            if index >= 4 {
+                out.truncate(start);
+                return false;
+            }
+            let from = index * LARGEST;
+            if from >= length {
+                out.truncate(start);
+                return false;
+            }
+            let piece = if length - from < LARGEST { length - from } else { LARGEST };
+            let at = index * (LARGEST + OVERHEAD);
+            if start > out.len() || out.len() - start < at + piece + OVERHEAD {
+                out.truncate(start);
+                return false;
+            }
+            let place = start + at;
+            if !self.seal_at(kind, &mut out[place..place + piece + OVERHEAD], piece) {
+                out.truncate(start);
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
+    /// Protects, where it is, the plaintext of `length` bytes that follows
+    /// room for a header in `place`, as one record that holds `kind`.
+    /// `place` is to be the whole record, `length + OVERHEAD` bytes.
+    fn seal_at(&mut self, kind: u8, place: &mut [u8], length: usize) -> bool {
+        if !self.on || self.sequence == u64::MAX || length > LARGEST || place.len() != length + OVERHEAD {
+            return false;
+        }
+        let sealed = length + 1 + aead::TAG;
+        let header = [DATA, 3, 3, (sealed >> 8) as u8, sealed as u8];
+        place[..HEADER].copy_from_slice(&header);
+        place[HEADER + length] = kind;
+        let nonce = self.nonce();
+        let tag = aead::seal(&self.key, &nonce, &header, &mut place[HEADER..HEADER + length + 1]);
+        place[HEADER + length + 1..].copy_from_slice(&tag);
+        self.sequence += 1;
+        true
+    }
+
     /// Appends one protected record holding `body`.
     pub fn seal(&mut self, kind: u8, body: &[u8], out: &mut Vec<u8>) -> bool {
         if body.len() > LARGEST || room(out) < body.len() + OVERHEAD {

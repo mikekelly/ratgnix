@@ -22,9 +22,15 @@ OMISSIONS = {
 }
 PROGRAMS = {"ratgnix": "ratgnix", "h1check": "tools/h1check/h1check", "h2check": "tools/h2check/h2check",
             "h3check": "tools/h3check/h3check", "tlscheck": "tools/tlscheck/tlscheck", "quiccheck": "tools/quiccheck/quiccheck"}
+# The post-quantum libraries that crates/tls uses (README, "Post-quantum
+# TLS"), each with the Bazel module that MODULE.bazel pins it from.
+EXTERNAL = {"x25519mlkem768": "rattle_x25519mlkem768+", "mlkem": "rattle_mlkem+", "fips203": "rattle_mlkem+",
+            "x25519": "rattle_x25519+", "rfc7748": "rattle_x25519+", "mldsa": "rattle_mldsa+", "fips204": "rattle_mldsa+",
+            "sha3": "rattle_sha3+", "keccak": "rattle_sha3+", "fips202": "rattle_sha3+"}
+PQ = set(EXTERNAL)
 # The project crates each program must be linked with, and so proved with.
-CRATES = {"ratgnix": {"http", "h2", "h3", "tls", "quic"}, "h1check": {"http"}, "h2check": {"http", "h2"}, "h3check": {"http", "h2", "h3"},
-          "tlscheck": {"tls"}, "quiccheck": {"http", "h2", "h3", "tls", "quic"}}
+CRATES = {"ratgnix": {"http", "h2", "h3", "tls", "quic"} | PQ, "h1check": {"http"}, "h2check": {"http", "h2"},
+          "h3check": {"http", "h2", "h3"}, "tlscheck": {"tls"} | PQ, "quiccheck": {"http", "h2", "h3", "tls", "quic"} | PQ}
 COMPILER_PATH = "external/rattle+/rattle"
 
 
@@ -47,6 +53,8 @@ def crate_path(crate):
         return "external/rattle+/library/%s/%s" % (crate, crate)
     if crate in PROGRAMS:
         return PROGRAMS[crate]
+    if crate in EXTERNAL:
+        return "external/%s/%s/%s" % (EXTERNAL[crate], crate, crate)
     if not re.fullmatch(r"[a-z][a-z0-9_]*", crate):
         raise ValueError("unexpected crate name " + crate)
     return "crates/%s/%s" % (crate, crate)

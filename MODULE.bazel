@@ -3,3 +3,46 @@ module(name = "ratgnix")
 # The Rattle checkout from tools/preview-toolchain.sh, beside this folder.
 bazel_dep(name = "rattle")
 local_path_override(module_name = "rattle", path = "../rattle/rattle")
+
+# Post-quantum TLS (README, "Post-quantum TLS"): the X25519MLKEM768 key
+# exchange of RFC 10024 and ML-DSA-65 signatures (FIPS 204), from published
+# Rattle libraries at pinned commits.
+bazel_dep(name = "rattle_x25519mlkem768")
+git_override(
+    module_name = "rattle_x25519mlkem768",
+    commit = "0d2f618c121f35fc06f8be172bfea60168e63bb7",
+    remote = "https://github.com/mikekelly/rattle-x25519mlkem768.git",
+)
+
+bazel_dep(name = "rattle_mldsa")
+git_override(
+    module_name = "rattle_mldsa",
+    commit = "f36032f396461e2c6e6f765230f46ea36685694d",
+    remote = "https://github.com/mikekelly/rattle-mldsa.git",
+)
+
+# Their own dependencies. Only the root module's overrides count, so they are
+# repeated here at the commits rattle-x25519mlkem768 pins.
+bazel_dep(name = "rattle_mlkem")
+git_override(
+    module_name = "rattle_mlkem",
+    commit = "51606823be2141b7c250c08a52dec6810bf5afc5",
+    remote = "https://github.com/mikekelly/rattle-mlkem.git",
+)
+
+bazel_dep(name = "rattle_x25519")
+git_override(
+    module_name = "rattle_x25519",
+    commit = "49998022bca3ce25831544485374f5f0ecf722de",
+    remote = "https://github.com/mikekelly/rattle-x25519.git",
+)
+
+# One SHA-3 for the whole graph. Both libraries above pin older commits; this
+# one differs from them by a parameter's name and a ghost invariant on the
+# padding.
+bazel_dep(name = "rattle_sha3")
+git_override(
+    module_name = "rattle_sha3",
+    commit = "74185faa48d67e42f3b32d1404e2fdb7fa183626",
+    remote = "https://github.com/mikekelly/rattle-sha3.git",
+)

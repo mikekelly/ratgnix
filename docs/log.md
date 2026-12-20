@@ -764,3 +764,36 @@ Post-merge verification and cross-runner measurements on `main` (`9091d6c`):
   - Preserves fixed `O(1)` per-connection memory (`P8`).
 - **Tests (`tests/test_h2_proxy.py`):** parameterized `early_answer(fields, size=5000)` to send stream `0` `WINDOW_UPDATE` as well, and added `test_a_large_early_answer_while_the_body_is_held_back` and `test_a_large_early_answer_from_a_backend_that_keeps_its_connection` (`200,000` bytes).
 - **Verification (`proof/h2-early-large` at `d19ef8a`, CI run `50555562216`):** `Check Rattle proofs` passed with `verdict.json: OK`, `Ran 515 tests in 248.805s — OK (skipped=7)` (all four `early_answer` tests `ok`), and all 9 deliberate proof faults rejected (`can_replay, can_attempt, gap, round_robin, event_at, milliseconds, find_end, impl-Decoder-next, response_body`).
+
+## 2026-12-20 · Post-quantum TLS on TCP (`pq-tls` branch)
+
+Built on upstream `174e10f`. The README's [Post-quantum TLS](../README.md#post-quantum-tls) section says what was added and what is claimed. This entry records how, and what it cost.
+
+- **Dependencies.** `MODULE.bazel` pins rattle-x25519mlkem768 `0d2f618` and rattle-mldsa `f36032f` with `git_override`, repeats rattle-mlkem `5160682` and rattle-x25519 `4999802` (only the root module's overrides count), and pins rattle-sha3 at `74185fa` for the whole graph, where both libraries pin older commits. Nothing broke: every crate's theorem checks against that one SHA-3. `crates/tls` depends on `x25519mlkem768` and `mldsa` only.
+- **Code.**
+  - `hello.rt` reads the X25519MLKEM768 share (an offset into the hello, of exactly 1,216 bytes) and records which of the two groups and two schemes were listed. `hello::group` and `hello::wanted` choose: the hybrid if listed with a share, X25519 if it has a share, else a retry for the hybrid if listed, else for X25519. Over QUIC only X25519 and ECDSA count.
+  - `flight.rt`: `Identity` now holds a `Signer` (ECDSA, or ML-DSA-65 from a seed or an expanded key). `server_hello` writes any group's share with three-byte and two-byte lengths. `hello` runs `server_respond` and turns a failed outcome into `alert(outcome)`. `rest` signs CertificateVerify with ML-DSA-65 when the key is one.
+  - `schedule::handshake` takes the shared secret as a slice. `record::seal_all` protects a flight longer than one record in place: pieces move back to front to make room for headers and tags, then each is sealed. `identity.rt` reads RFC 9881 keys and matches them to the certificate's ML-DSA-65 key.
+  - `sys::handshake_random` draws 128 bytes per handshake, and `main.rt` refuses an ML-DSA-65 certificate on a `quic` listener.
+- **What upstream's code had to give.** Four changes reach past `crates/tls`:
+  - `Identity.key` became `Identity.signer`.
+  - The 64 random bytes that `answer` took are now `flight::RANDOM` = 128, through QUIC's `conn::answer` and `shake::answer` too.
+  - `server::FLIGHT`, the room `answer` asks for besides the chain, grew from 712 to 5,400 bytes. It still fits `secure::SEALED`, which did not change.
+  - `tools/verify_verdict.py` maps the external crates to their Bazel paths and requires their theorems in every program that links `tls`. Without that it refuses the verdict ("unexpected output").
+  - QUIC's own sizes (`flight::FLIGHT`, `flight::HELLO`) are as they were: the ML-DSA and hybrid sizes are separate constants (`LONG_FLIGHT`, `LONG_HELLO`). A first attempt that raised the shared ones grew each QUIC handshake by about 5.7 KiB, and the preflight test of `quic_bytes` caught it. What is left is 56 bytes per TLS state and 75 per QUIC handshake, for the new fields.
+- **Tests.**
+  - Two upstream tests changed. The browser-like hello in `test_tls_server.py` sent 1,216 random bytes as its X25519MLKEM768 share, which this server now takes and refuses as an invalid ML-KEM key. It now sends a real share and completes over the hybrid. `random_hello` made hybrid shares of any size, which are now refused, and makes them 1,216 bytes.
+  - `tlslib` gets the client half of X25519MLKEM768 from OpenSSL's libcrypto through ctypes, and reads an ML-DSA-65 CertificateVerify.
+  - The new `tests/test_pq_tls.py` covers curl and s_client on both groups, the retry, every key form, mismatched keys, a 3-certificate chain in several records, refused shares and the QUIC refusal.
+  - `tests/test_verdict.py` covers the external crates' paths and linkage.
+  - All twelve new tests fail against upstream's executable.
+- **Verification on this host** (AMD Ryzen 9 9950X, cores 24–31 of 32, `nice -n 19`, Bazel `--jobs=8`; not CI):
+  - `bazel build` of all six executables passes: every crate's theorem and every program's verdict check.
+  - The first build in a fresh output base took 4 min 32 s with the new dependencies, most of it the standard library's and the libraries' proofs. A rebuild after changing `crates/tls` takes 17 to 40 s.
+  - `tools/verify_verdict.py` on the build's `aquery` accepts it. No axioms and no unproved modules beyond the standard library's twelve omissions, and the verdict of `ratgnix` links the theorems of all ten library crates.
+  - The whole suite on the checked executables passes: 528 tests, OK, with 7 skipped, the same 7 that upstream's CI skips (no curl with HTTP/3, no reference nginx). It took 213 s.
+  - `tools/pq-demo.sh` on the checked `ratgnix` printed the following. curl answered `status=200 http_version=2` and `status=200 http_version=1.1`. `s_client` printed `Negotiated TLS1.3 group: X25519MLKEM768`, `Peer signature type: mldsa65` and `Verification: OK`. With `-groups X25519` it printed `Peer Temp Key: X25519, 253 bits`.
+- **Open.**
+  - QUIC stays classical.
+  - The handshake's new logic is tested, not proved.
+  - No independent review of this branch yet.
