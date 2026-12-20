@@ -104,7 +104,11 @@ class PostQuantum(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.directory = tempfile.mkdtemp(prefix="ratgnix-pq.")
-        cls.pki = make_mldsa_pki(cls.directory, cls.ALGORITHM)
+        try:
+            cls.pki = make_mldsa_pki(cls.directory, cls.ALGORITHM)
+        except BaseException:
+            shutil.rmtree(cls.directory, ignore_errors=True)
+            raise
 
     @classmethod
     def tearDownClass(cls):
