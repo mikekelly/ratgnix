@@ -874,9 +874,15 @@ QUIC (HTTP/3) now takes the hybrids and ML-DSA certificates on the same terms as
 
   Every case took one round trip more than an ECDSA handshake.
 - **Planted bugs**, each against a quick `make quiccheck` build, then reverted:
-  - an `allowance` that ignores the limit fails all ten limit-checking runs: the assertion that the server sent at most 3× catches it;
-  - a server that drops CRYPTO data past the first Initial packet fails eight, every one with a two-datagram hello.
+  - an `allowance` that ignores the limit fails 10 of the 12 amplification tests, 13 subtests in all, on the assertion that the server sent at most 3×. The two that pass have nothing the limit holds back: the Retry, and an ML-DSA-65 retry request whose flight fits the budget.
+  - a server that drops CRYPTO data past the first Initial packet fails 10 of the 12, 14 subtests. The two that pass have a one-datagram X25519 hello.
 - **Not done.**
   - No client but this suite's and OpenSSL's was tried.
   - Measurements are on a pipe with no delay, pacing or competing traffic.
   - The QUIC handshake's correctness and the limit are tested, not proved.
+- **Verification on this host** (cores 24–31, `nice -n 19`, `--jobs=8`):
+  - A build of all six executables after `bazel clean` passes, every theorem and verdict, in 3 min 56 s. `ratgnix` has SHA-256 `3b2227dab1ea9d69604c41a0aba431cc5a974ed114af2031283238d468aa6e6c`.
+  - `tools/verify_verdict.py` accepts the build: 26 theorems linked, and the same 12 omissions.
+  - With `RATGNIX_REQUIRE_PQ=1` the whole suite passes: 567 tests, OK, 7 skipped. All 16 QUIC and 35 TCP post-quantum tests ran; the 7 skipped are upstream's HTTP/3-curl and reference-nginx ones. It took 216 s.
+  - `tools/pq-demo.sh` printed the following for both pairs. Over QUIC: `Protocol: QUICv1`, `ALPN protocol: h3`, `Peer signature type: mldsa65`/`mldsa87`, `Verification: OK`, and the ServerHello key_share `X25519MLKEM768 (4588)` or `SecP384r1MLKEM1024 (4589)`.
+  - Upstream's `tools/check_proof_faults.py` still sees Rattle reject all nine planted faults.
