@@ -836,3 +836,47 @@ An independent review of `174e10f..71529d0` found the branch publishable after c
   - With `RATGNIX_REQUIRE_PQ=1` the whole suite passes: 551 tests, OK, 7 skipped. All 35 PQ tests ran; the 7 skipped are upstream's HTTP/3-curl and reference-nginx ones. It took 245 s.
   - `tools/pq-demo.sh` printed 200 over h2 and HTTP/1.1, `Verification: OK`, and the expected groups and signatures for both pairs.
   - Upstream's `tools/check_proof_faults.py` still sees Rattle reject all nine planted faults, now with the post-quantum crates in the graph.
+
+## 2026-12-20 · Post-quantum TLS over QUIC (`pq-tls` branch)
+
+QUIC (HTTP/3) now takes the hybrids and ML-DSA certificates on the same terms as TCP. [arXiv:2612.10400](https://arxiv.org/abs/2612.10400) (Rahul, Hanawal, Kulkarni and Reddy) shows ML-DSA chains completing over QUIC at the cost of one more round trip, and that "the key share sets the budget". That is what was measured here, on ratgnix's own QUIC.
+
+- **Less to do than feared.** Upstream's QUIC already gathered a ClientHello of up to 8 KiB from CRYPTO frames in any order, and counted every datagram's bytes against RFC 9000 section 8.1's 3× limit.
+  - It sends only whole datagrams within that limit.
+  - It counts a Handshake packet from the client, or a Retry token, as validating the address.
+  - It sets no probe timer it may not act on.
+  - The work was to stop the TLS crate refusing the hybrids and ML-DSA over QUIC (`hello.rt`, `flight.rt`), to let the larger messages through, and to remove the startup refusal.
+- **Memory.**
+  - `tls::flight::room(identity)` is the room a flight needs: the chain, and 512 or 5,120 bytes by key. QUIC's handshake slots reserve the largest room among the configured identities, so ML-DSA's room is reserved only where an ML-DSA certificate is configured.
+  - A hybrid's ServerHello is up to 1,723 bytes over QUIC, where the session ID is empty. It would not fit the old 320-byte reply buffer, so once the hello is answered the reply, and any HelloRetryRequest before it, moves to the start of the ClientHello buffer, which is spent by then.
+  - A first version grew every slot by 1,600 bytes, which took `quic_bytes` in the preflight test to seven digits. With the move it is exactly as before for ECDSA (995,808 for the test's configuration).
+  - An ML-DSA-65 leaf-and-CA chain costs 15,342 bytes more per slot than a small ECDSA one.
+- **Tests (`tests/test_quic_pq.py`, 16).** These drive `quiccheck serve`, whose clock the test moves:
+  - a client that answers each server flight at once, checking the 3× limit after every datagram until it sends its first Handshake packet;
+  - one more round trip after an X25519MLKEM768, SecP384r1MLKEM1024 or X25519 hello, for ML-DSA-65 and ML-DSA-87, leaf alone and with the CA;
+  - none after a Retry;
+  - a lost datagram before and after validation;
+  - a HelloRetryRequest that asks for the hybrid.
+
+  Against the proxy:
+  - an HTTP/3 GET gets 200 over each group;
+  - OpenSSL 3.5.5's `s_client -quic -alpn h3` completes with every group, prints `Peer signature type: mldsa65`/`mldsa87` and `Verification: OK`, and its trace shows the hybrid in the ServerHello.
+
+  The test client emulates RFC 9002 section 6.2.2.1: when nothing comes, it sends a padded Initial probe after its own timeout. Without that, a lost datagram left the server blocked by the limit, as the RFC intends, until its 10 s handshake deadline.
+- **Measured** (bytes are UDP payloads). After a hybrid hello, the client sent 3,600 bytes before validation: two hello datagrams and a padded acknowledgment. The server sent up to 10,771 in that time. After an X25519 hello the figures were 2,400 and 7,145.
+
+  | Flight | Server bytes until it was whole |
+  | --- | --- |
+  | ML-DSA-65 leaf | 9,625–11,362 |
+  | ML-DSA-65 leaf and CA | 15,377–17,165 |
+  | ML-DSA-87 leaf | 13,006–14,794 |
+  | ML-DSA-87 leaf and CA | 20,877–22,613 |
+
+  Every case took one round trip more than an ECDSA handshake.
+- **Planted bugs**, each against a quick `make quiccheck` build, then reverted:
+  - an `allowance` that ignores the limit fails all ten limit-checking runs: the assertion that the server sent at most 3× catches it;
+  - a server that drops CRYPTO data past the first Initial packet fails eight, every one with a two-datagram hello.
+- **Not done.**
+  - No client but this suite's and OpenSSL's was tried.
+  - Measurements are on a pipe with no delay, pacing or competing traffic.
+  - The QUIC handshake's correctness and the limit are tested, not proved.

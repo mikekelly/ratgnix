@@ -56,9 +56,17 @@ pub const MESSAGE: usize = 16384;
 /// Room `rest` needs besides the certificate chain and the extensions the
 /// caller adds, with an ECDSA key, and with an ML-DSA key, whose
 /// CertificateVerify is 3,313 bytes for ML-DSA-65 and 4,631 for ML-DSA-87.
-/// QUIC only ever needs the first.
 pub const FLIGHT: usize = 512;
 pub const LONG_FLIGHT: usize = 5120;
+
+/// The room `rest` needs for `identity`, but for the extensions the
+/// caller adds: its chain, and `FLIGHT` or `LONG_FLIGHT` by its key. QUIC
+/// sizes a handshake's memory by this, so that a server with ECDSA keys
+/// alone keeps what it had.
+pub fn room(identity: &Identity) -> usize {
+    let spare = if identity.scheme() == hello::SCHEME { FLIGHT } else { LONG_FLIGHT };
+    identity.chain.len().saturating_add(spare)
+}
 /// The longest certificate chain, as its Certificate message: room for a
 /// leaf and an intermediate of ML-DSA-65, with long names, and more. A
 /// chain with an ECDSA key is held to `identity`'s lower limit.
@@ -277,8 +285,8 @@ impl Flight {
     pub fn signs(&self, identity: &Identity) -> bool {
         match &identity.signer {
             Signer::Ecdsa(_) => self.hello.ecdsa,
-            Signer::MlDsa65Seed(_) | Signer::MlDsa65Key(_) => self.hello.mldsa && !self.hello.quic,
-            Signer::MlDsa87Seed(_) | Signer::MlDsa87Key(_) => self.hello.mldsa87 && !self.hello.quic,
+            Signer::MlDsa65Seed(_) | Signer::MlDsa65Key(_) => self.hello.mldsa,
+            Signer::MlDsa87Seed(_) | Signer::MlDsa87Key(_) => self.hello.mldsa87,
         }
     }
 
@@ -304,7 +312,7 @@ impl Flight {
             // RFC 10024 section 4.2: ML-KEM-768 encapsulates to the client's
             // key with fresh randomness, and X25519 meets its share.
             let at = self.hello.hybrid;
-            if !self.hello.has_hybrid || self.hello.quic || at > scratch.len() || scratch.len() - at < hello::HYBRID_SHARE {
+            if !self.hello.has_hybrid || at > scratch.len() || scratch.len() - at < hello::HYBRID_SHARE {
                 return Err(record::INTERNAL_ERROR);
             }
             let mut client = [0u8; x25519mlkem768::CLIENT_SHARE_SIZE];
@@ -336,7 +344,7 @@ impl Flight {
             // RFC 10024 section 4.2, for this group: ECDH on P-384 with a
             // fresh secret, and ML-KEM-1024 with fresh randomness.
             let at = self.hello.p384;
-            if !self.hello.has_p384 || self.hello.quic || at > scratch.len() || scratch.len() - at < hello::P384_SHARE {
+            if !self.hello.has_p384 || at > scratch.len() || scratch.len() - at < hello::P384_SHARE {
                 return Err(record::INTERNAL_ERROR);
             }
             let mut client = [0u8; secp384r1mlkem1024::CLIENT_SHARE_SIZE];

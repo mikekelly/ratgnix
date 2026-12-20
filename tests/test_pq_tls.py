@@ -418,10 +418,20 @@ class PostQuantum(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn(b"KeyUsage without digitalSignature", done.stderr)
 
-    def test_quic_keeps_ecdsa(self):
+    def test_a_quic_listener_reserves_room_for_the_ml_dsa_flight(self):
+        # QUIC serves ML-DSA too (tests/test_quic_pq.py). Its handshake
+        # slots are sized by the longest flight configured, so an ML-DSA
+        # chain costs more than an ECDSA one, and only where it is used.
+        import re
         done = self.check(self.pki["chain"], self.pki["leaf.key"], listen="quic")
-        self.assertEqual(done.returncode, 1, done.stderr)
-        self.assertIn(b"ML-DSA certificate is served over TLS on TCP only", done.stderr)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        mldsa = int(re.search(rb"quic_bytes=([0-9]+)", done.stderr).group(1))
+        certificate, key, _ = make_identity(self.directory, "localhost", stem="ecdsa-quic")
+        done = self.check(certificate, key, listen="quic")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        ecdsa = int(re.search(rb"quic_bytes=([0-9]+)", done.stderr).group(1))
+        handshakes = int(re.search(rb"quic_handshakes=([0-9]+)", done.stderr).group(1))
+        self.assertGreater(mldsa - ecdsa, handshakes * (os.path.getsize(self.pki["chain"]) // 2))
 
     def test_a_client_that_cannot_check_mldsa65_is_refused(self):
         self.start()

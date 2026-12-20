@@ -367,6 +367,10 @@ class Handshake(tlslib.Client):
         self.read = self.write = None
         self.messages = []
         self.level = INITIAL
+        # A test that offers a hybrid group sets a key pair of it here
+        # (tlslib.Hybrid), whose share goes in the hello.
+        self.hybrid = None
+        self.records = []
 
     def read_message(self):
         connection = self.connection

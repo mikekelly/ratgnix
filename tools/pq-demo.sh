@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Post-quantum TLS, end to end: makes an ML-DSA-65 CA and a leaf for
 # localhost with OpenSSL (3.5 or later), serves them from ratgnix on a free
-# port of 127.0.0.1, then asks curl and openssl s_client to connect with the
-# hybrid key exchange X25519MLKEM768 and prints what they report.
+# port of 127.0.0.1, over TCP and over QUIC, then asks curl and openssl
+# s_client to connect with the hybrid key exchange X25519MLKEM768 and prints
+# what they report. Over QUIC it is OpenSSL's own QUIC client, which shakes
+# hands with ALPN h3 but does not speak HTTP/3.
 #
 #   tools/pq-demo.sh                 # uses bazel-bin/ratgnix, the checked build
 #   RATGNIX=build/ratgnix-dev tools/pq-demo.sh
@@ -46,6 +48,7 @@ events { worker_connections 64; }
 http {
     server {
         listen 127.0.0.1:$port ssl;
+        listen 127.0.0.1:$port quic;
         http2 on;
         server_name localhost;
         ssl_certificate chain.pem;
@@ -79,3 +82,11 @@ echo "== openssl s_client -groups X25519 (a client without the hybrid)"
 "$openssl" s_client -connect "127.0.0.1:$port" -servername localhost -verify_hostname localhost \
     -groups X25519 -CAfile ca.crt < /dev/null 2>&1 \
     | grep -E "^(Peer Temp Key|Peer signature type|Verification)" | sed 's/^/   /'
+
+echo "== openssl s_client -quic -alpn h3 -groups $group"
+# Over QUIC s_client does not print the group; its trace shows the
+# ServerHello's key_share, the second one in the trace.
+"$openssl" s_client -quic -alpn h3 -connect "127.0.0.1:$port" -servername localhost -verify_hostname localhost \
+    -groups "$group" -CAfile ca.crt -trace < /dev/null > quic.txt 2>&1 || true
+grep -E "^(Protocol|ALPN protocol|Peer signature type|Verification)" quic.txt | sed 's/^/   /'
+grep -A1 "key_share(51)" quic.txt | grep NamedGroup | sed -n 2p | sed 's/^ */   ServerHello key_share /'

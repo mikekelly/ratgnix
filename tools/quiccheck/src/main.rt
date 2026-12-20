@@ -1494,7 +1494,7 @@ fn serve(args: &[String]) -> ExitCode {
     }
     let packets = given[5] as usize;
     let config = Config { idle: given[4], handshake: given[6], window: given[1], stream_window: given[2], one_way_window: 1024, streams: given[3] };
-    let (conn, shake) = match (Conn::reserved(packets), Handshake::reserved(identity.chain.len())) {
+    let (conn, shake) = match (Conn::reserved(packets), Handshake::reserved(tls::flight::room(&identity))) {
         (Some(conn), Some(shake)) => (conn, shake),
         _ => return ExitCode::from(1),
     };

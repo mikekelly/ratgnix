@@ -11,13 +11,13 @@ The target is a proxy that accepts HTTP/1.1, HTTP/2 and HTTP/3 from untrusted cl
 * [Readiness review](docs/readiness.md) gives the release decision, reproduced defects, proof limits and operational checks.
 * [Build log](docs/log.md) records the work as it happens, including the benchmark workloads chosen before tuning.
 
-**Status.** This is a research prototype. The HTTP/1.1 proxy streams bodies in both directions and supports keep-alive, weighted round robin, `least_conn`, failure marks, retries, timeouts, multiple workers and graceful stop. HTTP/2 is served with streams mapped onto the same exchange code, flow control in both directions and limits on resets, empty frames and dribbled windows: over TLS by ALPN, and on plain listeners by prior knowledge. TLS 1.3 is written in Rattle with one cipher suite (ChaCha20-Poly1305), one key exchange (X25519) and ECDSA P-256 certificates, which is what current browsers and curl need and less than the RFC requires. On TCP this branch adds the hybrid key exchanges X25519MLKEM768 and SecP384r1MLKEM1024, and ML-DSA-65 and ML-DSA-87 certificates, from separate Rattle libraries ([Post-quantum TLS](#post-quantum-tls)). HTTP/3 is served on `listen ... quic`, over a QUIC transport that is also written in Rattle: each request stream runs the same exchange code, with `Retry` when handshakes pile up, flow control in both directions, loss recovery and graceful stop. Of clients not written here only curl has been tried against it, a connection is lost when its client's address changes, and one stream is slow over a long path. There is no access logging. The checked build covers specific contracts, including no panics in the HTTP/1 core. The server-wide no-panic goal is open. The [build log](docs/log.md) records preliminary measurements.
+**Status.** This is a research prototype. The HTTP/1.1 proxy streams bodies in both directions and supports keep-alive, weighted round robin, `least_conn`, failure marks, retries, timeouts, multiple workers and graceful stop. HTTP/2 is served with streams mapped onto the same exchange code, flow control in both directions and limits on resets, empty frames and dribbled windows: over TLS by ALPN, and on plain listeners by prior knowledge. TLS 1.3 is written in Rattle with one cipher suite (ChaCha20-Poly1305), one key exchange (X25519) and ECDSA P-256 certificates, which is what current browsers and curl need and less than the RFC requires. Over TCP and over QUIC this branch adds the hybrid key exchanges X25519MLKEM768 and SecP384r1MLKEM1024, and ML-DSA-65 and ML-DSA-87 certificates, from separate Rattle libraries ([Post-quantum TLS](#post-quantum-tls)). HTTP/3 is served on `listen ... quic`, over a QUIC transport that is also written in Rattle: each request stream runs the same exchange code, with `Retry` when handshakes pile up, flow control in both directions, loss recovery and graceful stop. Of clients not written here only curl has been tried against it, a connection is lost when its client's address changes, and one stream is slow over a long path. There is no access logging. The checked build covers specific contracts, including no panics in the HTTP/1 core. The server-wide no-panic goal is open. The [build log](docs/log.md) records preliminary measurements.
 
 ## Post-quantum TLS
 
 This section describes the `pq-tls` branch. It builds on [mikolalysenko/ratgnix](https://github.com/mikolalysenko/ratgnix) at `174e10f`: the proxy, its TLS 1.3 and QUIC, its proofs and its tests are upstream's work, and the branch adds to them only what is listed here.
 
-**What was added.** TLS on TCP listeners (HTTP/1.1, and HTTP/2 by ALPN) now speaks:
+**What was added.** TLS on TCP listeners (HTTP/1.1, and HTTP/2 by ALPN) and on QUIC listeners (HTTP/3) now speaks:
 
 * **Two hybrid key exchanges** of [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html): X25519MLKEM768 (`0x11EC`) and, optionally, SecP384r1MLKEM1024 (`0x11ED`), beside X25519.
   * A group can be chosen only if the client lists it in supported_groups and sends a share for it. Of those, the server takes X25519MLKEM768, then SecP384r1MLKEM1024, then X25519.
@@ -52,7 +52,38 @@ This section describes the `pq-tls` branch. It builds on [mikolalysenko/ratgnix]
 
 Its client side of the hybrids is OpenSSL's, through ctypes, so it needs OpenSSL 3.5 or later. Without that the tests skip, and with `RATGNIX_REQUIRE_PQ=1` they run anyway and fail.
 
-**Continuous integration.** Upstream's hosted job (`.github/workflows/check.yml`) runs only on pushes to `main`, `try` and `proof/**`, on GitHub's ubuntu-24.04, so not on this branch. That image's OpenSSL 3.0 has neither ML-DSA nor the hybrids, so the post-quantum tests would be skipped there. They were run on a separate host, with OpenSSL 3.5.5, curl 8.18 and `RATGNIX_REQUIRE_PQ=1` ([build log](docs/log.md)).
+**Continuous integration.** Upstream's hosted job (`.github/workflows/check.yml`) runs only on pushes to `main`, `try` and `proof/**`, on GitHub's ubuntu-24.04, so not on this branch. That image's OpenSSL 3.0 has neither ML-DSA nor the hybrids, so the post-quantum tests (`tests/test_pq_tls.py`, `tests/test_quic_pq.py`) would be skipped there. They were run on a separate host, with OpenSSL 3.5.5, curl 8.18 and `RATGNIX_REQUIRE_PQ=1` ([build log](docs/log.md)).
+
+**Over QUIC.** QUIC (HTTP/3) takes the same groups, the same certificates and the same rules as TCP; only the carriage differs.
+
+* **The hello.** A post-quantum ClientHello is about 1.4 KB with an X25519MLKEM768 share, and 1.9 KB with a SecP384r1MLKEM1024 one, so it comes in two Initial datagrams. ratgnix's QUIC already gathered a hello of up to 8 KiB from CRYPTO frames in any order and any number of packets. These tests send it in two.
+* **The flight.** An ML-DSA-65 flight with a leaf alone is about 9 KB, and ML-DSA-87's about 12 KB. Both are more than a server may send before it knows the client is at its address: three times what it has received from there (RFC 9000 section 8.1).
+  * The server sends what that allows. It sends the rest as the client's next packets arrive: an acknowledgment in an Initial packet, which the client pads to 1,200 bytes and which raises the allowance, then a Handshake packet, which validates the address.
+  * A Retry token validates the address at once, and Retry is used as before, when handshakes pile up.
+  * A server held by the limit sets no probe timer. When something is lost, it is the client's probe that frees it (RFC 9002 section 6.2.2.1), and the client sends one after its own probe timeout.
+  * This is the finding of [Rahul, Hanawal, Kulkarni and Reddy, "PQC Migration: End-to-End Performance Profiling of Quantum Cryptographic Algorithms in QUIC", arXiv:2612.10400](https://arxiv.org/abs/2612.10400) ("the key share sets the budget"), measured here on ratgnix's own QUIC.
+  * The counting and the limit are upstream's: `allowance` in `crates/quic/src/shake.rt` and `begin` in `crates/quic/src/conn.rt`. This branch only had to let the larger messages through.
+* **Memory.** A handshake slot is sized by the longest flight of the configured identities (`tls::flight::room`), so an ML-DSA flight's room is reserved only when an ML-DSA certificate is configured. A hybrid's ServerHello, up to 1,723 bytes over QUIC, is kept where the spent ClientHello was, not in a buffer of its own.
+  * A server with ECDSA certificates alone reserves exactly what it did before: `ratgnix -t` prints the same `quic_bytes`.
+  * An ML-DSA-65 leaf-and-CA chain of 11 KB costs about 15 KB more per handshake slot than an ECDSA one. That is the chain itself, and 4.6 KB of room for the larger CertificateVerify.
+* **Measured** with `tests/test_quic_pq.py`'s client against `quiccheck serve`, ratgnix's QUIC with a clock the test moves. The client answers each server flight at once. An extra round trip is one more answer the client must send before the server's flight is whole. Bytes are UDP payloads.
+
+  | Certificate (chain) | Hello | Extra round trips | Client bytes before validation | Server bytes then (≤ 3×) | Server bytes until its flight is whole |
+  | --- | --- | --- | --- | --- | --- |
+  | ML-DSA-65 (leaf) | X25519MLKEM768 | 1 | 3,600 | 10,764 | 10,764 |
+  | ML-DSA-65 (leaf) | SecP384r1MLKEM1024 | 1 | 3,600 | 10,771 | 11,362 |
+  | ML-DSA-65 (leaf) | X25519 | 1 | 2,400 | 7,145 | 9,625 |
+  | ML-DSA-65 (leaf, CA) | X25519MLKEM768 | 1 | 3,600 | 10,771 | 16,567 |
+  | ML-DSA-87 (leaf) | X25519MLKEM768 | 1 | 3,600 | 10,771 | 14,196 |
+  | ML-DSA-87 (leaf) | X25519 | 1 | 2,400 | 7,145 | 13,006 |
+  | ML-DSA-87 (leaf, CA) | SecP384r1MLKEM1024 | 1 | 3,600 | 10,771 | 22,613 |
+
+  * Every combination of ML-DSA level, chain and hello took one extra round trip, and none needed a Retry. With a Retry the flight goes at once, as far as the congestion window of ten datagrams lets it.
+  * "Before validation" includes the client's padded Initial acknowledgment, which is what raises the allowance from 2,400 or 1,200 bytes of hello to 3,600 or 2,400.
+  * With a datagram of the flight lost, the handshake still completes.
+  * This is the same QUIC code the proxy runs, but not a network: no delay, no pacing, and no other client.
+* **Checked against other clients.** OpenSSL 3.5.5's own QUIC client (`openssl s_client -quic -alpn h3`) completes the handshake with every group and both ML-DSA levels, reports `Peer signature type: mldsa65` or `mldsa87` and `Verification: OK`, and its trace shows the hybrid in the ServerHello's key_share. It does not speak HTTP/3. An HTTP/3 request from this suite's client, which uses OpenSSL for the hybrid and for ML-DSA verification, gets 200 from the proxy. curl on this host has no HTTP/3, and no other HTTP/3 client was tried.
+* **Proved and tested.** The checked build covers the QUIC changes as it covers the rest: no undefined behavior, `#![never_panics]` in `crates/quic` and `crates/tls`, and the libraries' preconditions at every call. That the amplification limit holds, and that the handshake completes in the round trips above, is tested, not proved.
 
 **Where it comes from.** The cryptography is in our published Rattle libraries, pinned by commit in `MODULE.bazel`. What their READMEs claim is all that is claimed for them here.
 
@@ -72,10 +103,6 @@ Its client side of the hybrids is OpenSSL's, through ctypes, so it needs OpenSSL
 
 **Not supported.**
 
-* **QUIC and HTTP/3 are unchanged:** X25519 and ECDSA P-256 only. Post-quantum QUIC was not attempted.
-  * An ML-DSA-65 flight with a leaf certificate alone is about 9 KB, and an ML-DSA-87 one about 12 KB. That is more than a server may send before the client's address is validated: three times what the client sent (RFC 9000 section 8.1), 3,600 bytes for one 1,200-byte Initial datagram. Getting through would take a Retry, or waiting for the client's acknowledgements, with flights this large.
-  * The hybrids' hellos are larger too. A client's ClientHello spans two Initial datagrams, and the X25519MLKEM768 ServerHello alone is 1,178 bytes.
-  * No test here exercises ratgnix's QUIC under those conditions. A server whose certificate is ML-DSA therefore cannot have a `quic` listener: startup refuses it. Over QUIC a hybrid share is ignored, unless its size is wrong, which is refused there too.
 * One certificate per server, as before. A server with an ML-DSA certificate cannot be reached by a client that does not offer its scheme. Browsers were not tried. An ECDSA certificate with either hybrid was tested with curl, OpenSSL and a synthetic browser-like hello.
 * SecP256r1MLKEM768, pure ML-KEM groups, ML-DSA-44, HashML-DSA, composite signatures, encrypted keys and client certificates.
 

@@ -158,17 +158,6 @@ fn identities(parsed: &config::Config, config: &str) -> Result<(Option<Table>, V
         let secret = read_capped(&key, tls::identity::TEXT)?;
         match tls::identity::load(table, &chain, &secret) {
             Ok(identity) => {
-                // QUIC keeps X25519 and ECDSA: an ML-DSA flight is more than
-                // twice what a server may send in answer to a client's first
-                // datagram before its address is checked (RFC 9000 section
-                // 8.1).
-                if identity.scheme() != tls::hello::SCHEME {
-                    for listen in &server.listens {
-                        if listen.transport.is_quic() {
-                            return Err(format!("{}: an ML-DSA certificate is served over TLS on TCP only, not on a quic listener", certificate));
-                        }
-                    }
-                }
                 found.push(Some(identity))
             }
             Err(reason) => return Err(format!("{} and {}: {}", certificate, key, reason)),
@@ -199,13 +188,13 @@ fn resources(parsed: &config::Config, workers: usize, identities: &[Option<Ident
         workers.saturating_mul(slots), workers.saturating_mul(sessions), workers.saturating_mul(http2)));
     let (states, bytes) = worker::secure_storage(parsed);
     say(&format!("ratgnix: tls_states={} tls_bytes={}\n", workers.saturating_mul(states), workers.saturating_mul(bytes)));
-    let mut chain = 0;
+    let mut room = 0;
     for identity in identities {
         if let Some(identity) = identity {
-            chain = chain.max(identity.chain.len());
+            room = room.max(tls::flight::room(identity));
         }
     }
-    let (connections, handshakes, bytes) = worker::quic_storage(parsed, chain);
+    let (connections, handshakes, bytes) = worker::quic_storage(parsed, room);
     say(&format!("ratgnix: quic_connections={} quic_handshakes={} quic_bytes={}\n",
         workers.saturating_mul(connections), workers.saturating_mul(handshakes), workers.saturating_mul(bytes)));
 }

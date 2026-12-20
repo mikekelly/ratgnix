@@ -27,8 +27,12 @@ pub const HELLO: usize = 8192;
 const WORDS: usize = HELLO / 64;
 /// How many packets of each of the first two kinds are kept track of.
 pub const PACKETS: usize = 16;
-/// Room for the server's answer besides its certificates.
-const SPARE: usize = flight::FLIGHT + 512;
+/// Room for the server's answer besides what `flight::room` counts: the
+/// transport parameters' extension.
+const SPARE: usize = 512;
+/// Room for what the server says in its first packets until the hello is
+/// answered: a HelloRetryRequest, if one is sent.
+const REPLY: usize = 2 * flight::HELLO;
 
 // The two levels of protection a handshake uses, which are also the
 // spaces their packets are numbered in.
@@ -71,9 +75,14 @@ pub struct Handshake {
     base: u64,
     second: bool,
     /// What the server says in its first packets: a HelloRetryRequest,
-    /// if one was needed, and then a ServerHello.
-    reply: [u8; 2 * flight::HELLO],
+    /// if one was needed, and then a ServerHello. Until the hello is
+    /// answered they are in `reply`. Then, with the ServerHello, they are
+    /// at the start of `hello`, which the ClientHello is done with, so
+    /// that a hybrid's ServerHello of up to `flight::LONG_HELLO` bytes
+    /// takes no room of its own: `moved` says so.
+    reply: [u8; REPLY],
     reply_len: usize,
+    moved: bool,
     /// And in its handshake packets: the rest of its flight.
     flight: Vec<u8>,
     /// The client's Finished as it comes.
@@ -103,13 +112,13 @@ pub struct Handshake {
 }
 
 impl Handshake {
-    /// One handshake's memory, for certificate chains of up to `chain`
-    /// bytes. `None` if there is none to have.
-    pub fn reserved(chain: usize) -> Option<Handshake> {
+    /// One handshake's memory, for identities whose `flight::room` is at
+    /// most `room`. `None` if there is none to have.
+    pub fn reserved(room: usize) -> Option<Handshake> {
         let mut hello: Vec<u8> = Vec::new();
         hello.try_reserve_exact(HELLO).ok()?;
         let mut answer: Vec<u8> = Vec::new();
-        answer.try_reserve_exact(chain.saturating_add(SPARE)).ok()?;
+        answer.try_reserve_exact(room.saturating_add(SPARE)).ok()?;
         let (client, server) = keys::first(&[]);
         Some(Handshake {
             state: OVER,
@@ -125,8 +134,9 @@ impl Handshake {
             need: 0,
             base: 0,
             second: false,
-            reply: [0u8; 2 * flight::HELLO],
+            reply: [0u8; REPLY],
             reply_len: 0,
+            moved: false,
             flight: answer,
             finished: [0u8; 36],
             finished_len: 0,
@@ -167,6 +177,7 @@ impl Handshake {
         self.base = 0;
         self.second = false;
         self.reply_len = 0;
+        self.moved = false;
         self.flight.clear();
         self.finished_len = 0;
         self.received = [Received::new(), Received::new()];
@@ -191,8 +202,9 @@ impl Handshake {
         self.read.clear();
         self.write.clear();
         self.tls = Flight::new();
-        self.reply = [0u8; 2 * flight::HELLO];
+        self.reply = [0u8; REPLY];
         self.reply_len = 0;
+        self.moved = false;
         self.flight.clear();
     }
 
@@ -208,6 +220,10 @@ impl Handshake {
     /// The bytes of the server's handshake at a level.
     pub fn outgoing(&self, level: usize) -> &[u8] {
         if level == INITIAL {
+            if self.moved {
+                let end = self.reply_len.min(self.hello.len());
+                return &self.hello[..end];
+            }
             let end = self.reply_len.min(self.reply.len());
             return &self.reply[..end];
         }
@@ -398,9 +414,20 @@ impl Handshake {
             Ok(found) => found,
             Err(alert) => return Err(frame::CRYPTO_ERROR + alert as u64),
         };
-        if end > message.len() || !self.append(&message[..end]) {
+        if end > message.len() {
             return Err(frame::INTERNAL_ERROR);
         }
+        // The ClientHello has been read and is not needed again. What the
+        // first packets carry, a HelloRetryRequest if one went and then
+        // this ServerHello, goes where it was.
+        let before = self.reply_len;
+        if before > self.reply.len() || before > self.hello.len() || end > self.hello.len() - before {
+            return Err(frame::INTERNAL_ERROR);
+        }
+        self.hello[..before].copy_from_slice(&self.reply[..before]);
+        self.hello[before..before + end].copy_from_slice(&message[..end]);
+        self.reply_len = before + end;
+        self.moved = true;
         self.read = Keys::new(&secrets.client);
         self.write = Keys::new(&secrets.server);
         // The server's transport parameters, as a TLS extension.

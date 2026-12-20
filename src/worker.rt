@@ -748,8 +748,8 @@ pub fn secure_storage(config: &Config) -> (usize, usize) {
 /// How many QUIC connections and handshakes a worker reserves, and their
 /// bytes. `chain` is the length of the longest certificate chain.
 #[never_panics]
-pub fn quic_storage(config: &Config, chain: usize) -> (usize, usize, usize) {
-    http3::storage(config, chain)
+pub fn quic_storage(config: &Config, room: usize) -> (usize, usize, usize) {
+    http3::storage(config, room)
 }
 
 /// Per-worker fixed array payloads. Account separately for slot records,
