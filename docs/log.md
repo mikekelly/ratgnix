@@ -812,3 +812,27 @@ Built on upstream `174e10f`. The README's [Post-quantum TLS](../README.md#post-q
   - `tests/test_pq_tls.py` runs its ML-DSA-65 tests again on an ML-DSA-87 chain (class `Level5`) and adds the P-384 hybrid: curl and s_client, the retry, the preference for X25519MLKEM768 when both shares come, and refused shares. That is 27 tests.
   - On this host (cores 24–31, `nice -n 19`, `--jobs=8`), a build of all six executables after `bazel clean`, with the libraries already fetched, took 6 min 3 s. It made the same `ratgnix` byte for byte as the incremental build, SHA-256 `f33e3291782bb7156415a12e22cb4a086dd76e73951c9432447841fb4689d35f`.
   - The whole suite on the checked executables passes: 543 tests, OK, with the usual 7 skipped. It took 222 s.
+
+## 2026-12-20 · Acting on an independent review (`pq-tls` branch)
+
+An independent review of `174e10f..71529d0` found the branch publishable after corrections: one blocking finding, eight to fix, and nits. Commit `1ddf3f9` acts on all of them.
+
+- **B1, blocking.** X25519 could be chosen on a share alone, without being in supported_groups, against RFC 8446 section 4.2.8. Upstream's parser had made that impossible by requiring X25519 to be listed, and the hybrids removed that guard. Now one rule, `hello::group`, takes a group only if it is both listed and shared, for all three groups.
+- **S1, retries.** The second ClientHello after a HelloRetryRequest must hold exactly one share, of the group asked for. It must also match the first in a SHA-256 fingerprint that `hello::parse` takes: the fields before the extensions, and every extension but key_share, early_data, cookie, pre_shared_key and padding. RFC 8446 section 4.1.2 puts that on the client; the server now checks it.
+- **S2.** ML-DSA-87 now gets the larger flight room in `rest()`.
+- **S3, RFC 5958.** publicKey is `[1] IMPLICIT BIT STRING` (0x81, where the parser looked for 0xa1). It must be present exactly in v2, and match the certificate's key.
+- **S4, KeyUsage.** A leaf whose KeyUsage lacks digitalSignature is refused at startup, for every key type. The README lists what stays with the operator.
+- **S5–S8.**
+  - The README's proof table is qualified: ML-KEM's results appear only existentially, and `RcbLaws` and `GroupLaws` are named.
+  - `docs/design.md` and the crate comments match the code.
+  - `RATGNIX_REQUIRE_PQ=1` makes the PQ tests run, and fail, where OpenSSL 3.5 or curl is missing; without them they would otherwise skip.
+  - `tlslib` requires ECDSA again whenever it is given an ECDSA key.
+- **Tests.**
+  - Eight new tests: groups taken only if listed, ten mutations of a second hello, v2 keys, and a leaf that may not sign. Each runs at both ML-DSA levels.
+  - Against the previous build they fail as they should, except the two second-hello cases that build already refused: a share of another group, and changed ALPN.
+- **Verification on this host** (cores 24–31, `nice -n 19`, `--jobs=8`):
+  - A build of all six executables after `bazel clean` passes, every theorem and verdict, in 3 min 59 s. `ratgnix` has SHA-256 `b4b919e9921bb6d885848571990a3dfb2ab86c0c3ba068da2dfbf28e3c3926eb`.
+  - `tools/verify_verdict.py` accepts the build: 26 theorems linked, and the same 12 standard-library omissions.
+  - With `RATGNIX_REQUIRE_PQ=1` the whole suite passes: 551 tests, OK, 7 skipped. All 35 PQ tests ran; the 7 skipped are upstream's HTTP/3-curl and reference-nginx ones. It took 245 s.
+  - `tools/pq-demo.sh` printed 200 over h2 and HTTP/1.1, `Verification: OK`, and the expected groups and signatures for both pairs.
+  - Upstream's `tools/check_proof_faults.py` still sees Rattle reject all nine planted faults, now with the post-quantum crates in the graph.
