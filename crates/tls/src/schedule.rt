@@ -24,8 +24,9 @@ const DERIVED_EMPTY: [u8; 32] = [
 ];
 
 /// The handshake secret, from the secret both sides computed: 32 bytes of
-/// X25519, or 64 of X25519MLKEM768 (RFC 10024 section 4.3). It is
-/// HKDF-Extract's input keying material, which may have any length.
+/// X25519, 64 of X25519MLKEM768 or 80 of SecP384r1MLKEM1024 (RFC 10024
+/// section 4.3), whole. It is HKDF-Extract's input keying material, which
+/// may have any length.
 pub fn handshake(shared: &[u8]) -> [u8; 32] {
     hmac::extract(&DERIVED_EMPTY, shared)
 }

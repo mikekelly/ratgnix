@@ -17,6 +17,10 @@ H2CHECK = os.environ.get("H2CHECK", str(ROOT / "build" / "h2check"))
 H3CHECK = os.environ.get("H3CHECK", str(ROOT / "build" / "h3check"))
 TLSCHECK = os.environ.get("TLSCHECK", str(ROOT / "build" / "tlscheck"))
 QUICCHECK = os.environ.get("QUICCHECK", str(ROOT / "build" / "quiccheck"))
+# With RATGNIX_REQUIRE_PQ=1 the post-quantum tests run whatever OpenSSL and
+# curl are installed, so that a host without them fails them instead of
+# skipping them.
+REQUIRE_PQ = os.environ.get("RATGNIX_REQUIRE_PQ") == "1"
 
 
 def free_port():

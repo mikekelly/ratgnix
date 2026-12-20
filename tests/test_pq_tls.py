@@ -14,11 +14,14 @@ import tempfile
 import unittest
 
 import tlslib
-from harness import BINARY, Proxy, free_port
+from harness import BINARY, REQUIRE_PQ, Proxy, free_port
 from test_tls_server import OPENSSL, make_identity
 from tlslib import extensions
 
 CURL = shutil.which("curl")
+# A test skipped for want of OpenSSL 3.5 or curl runs anyway, and fails,
+# under RATGNIX_REQUIRE_PQ=1.
+HAS_CURL = bool(CURL) or REQUIRE_PQ
 PROBE = "%s:%d:127.0.0.1"
 
 
@@ -69,6 +72,8 @@ def make_mldsa_pki(directory, algorithm="ML-DSA-65"):
     files["der"] = [base64.b64decode(text.split("-----")[2]) for text in texts]
     files["public"] = path("leaf.pub")
     run("x509", "-in", path("leaf.crt"), "-noout", "-pubkey", "-out", files["public"])
+    files["other.pub"] = path("other.pub")
+    run("x509", "-in", path("other.crt"), "-noout", "-pubkey", "-out", files["other.pub"])
     return files
 
 
@@ -78,11 +83,19 @@ def read_pem(path):
         return base64.b64decode("".join(source.read().split("-----")[2].split()))
 
 
+def der_length(length):
+    if length < 0x80:
+        return bytes([length])
+    if length < 0x100:
+        return bytes([0x81, length])
+    return bytes([0x82, length >> 8, length & 0xff])
+
+
 def pem(label, der):
     return "-----BEGIN %s-----\n%s-----END %s-----\n" % (label, base64.encodebytes(der).decode(), label)
 
 
-@unittest.skipUnless(supports_mldsa(), "ML-DSA-65 and X25519MLKEM768 need OpenSSL 3.5 or later")
+@unittest.skipUnless(supports_mldsa() or REQUIRE_PQ, "ML-DSA-65 and X25519MLKEM768 need OpenSSL 3.5 or later")
 class PostQuantum(unittest.TestCase):
     ALGORITHM, SCHEME, NAME = "ML-DSA-65", tlslib.MLDSA65, "mldsa65"
     # The expanded key's OCTET STRING header in RFC 9881's "both" form.
@@ -159,7 +172,7 @@ class PostQuantum(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn(b"Signature Verified Successfully", done.stdout)
 
-    @unittest.skipUnless(CURL, "curl is not installed")
+    @unittest.skipUnless(HAS_CURL, "curl is not installed")
     def test_curl_gets_its_answer_over_x25519mlkem768_and_mldsa65(self):
         self.start()
         for arguments, version in ((("--curves", "X25519MLKEM768"), "2"), (("--curves", "X25519MLKEM768", "--http1.1"), "1.1"),
@@ -180,7 +193,7 @@ class PostQuantum(unittest.TestCase):
                 self.assertIn("Verification: OK", out)
                 self.assertIn("Cipher is TLS_CHACHA20_POLY1305_SHA256", out)
 
-    @unittest.skipUnless(CURL, "curl is not installed")
+    @unittest.skipUnless(HAS_CURL, "curl is not installed")
     def test_a_client_with_only_x25519_still_connects(self):
         self.start()
         code, out, err = self.s_client("-groups", "X25519")
@@ -284,6 +297,123 @@ class PostQuantum(unittest.TestCase):
         done = self.check(self.pki["chain"], self.pki["leaf.key"])
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_groups_are_taken_only_if_listed(self):
+        # RFC 8446 section 4.2.8: a share for a group the client did not
+        # list does not choose that group. Listing only a hybrid, with a
+        # share for X25519 alone, gets a retry that asks for the hybrid.
+        self.start()
+        for listed, wanted in ((0x11ec,), b"\x11\xec"), ((0x11ed,), b"\x11\xed"), ((0x11ed, 0x11ec), b"\x11\xec"):
+            with self.subTest(listed=listed):
+                client = self.raw()
+                client.send_hello(extensions(name=b"localhost", shares=((0x1d, client.share),), groups=listed,
+                                             schemes=(self.SCHEME,)))
+                self.assertFalse(client.read_server_hello())
+                self.assertEqual(client.server_extensions[51], wanted)
+        # A hybrid share whose group is not listed is not taken either.
+        client = self.raw(hybrid=True)
+        client.handshake(found=extensions(name=b"localhost", shares=((0x11ec, client.hybrid.share), (0x1d, client.share)),
+                                          groups=(0x1d,), schemes=(self.SCHEME,)))
+        self.assertEqual(client.group, 0x1d)
+        # Nothing of ours listed at all, whatever the shares.
+        client = self.raw(hybrid=True)
+        client.send_hello(extensions(name=b"localhost", shares=((0x11ec, client.hybrid.share), (0x1d, client.share)),
+                                     groups=(0x17,), schemes=(self.SCHEME,)))
+        self.assertEqual(client.expect_alert(), 40)
+
+    def test_a_second_hello_must_be_the_first_again(self):
+        # After a HelloRetryRequest the client sends the same hello with one
+        # share, of the group asked for (RFC 8446 section 4.1.2). Keeping
+        # to that is the client's obligation; this server checks it.
+        self.start()
+        groups = (0x17, 0x11ec, 0x1d)
+
+        def first(client, **more):
+            client.send_hello(extensions(name=b"localhost", shares=(), groups=groups, schemes=(0x0403, self.SCHEME),
+                                         alpn=(b"h2",)), session=bytes(32), **more)
+            self.assertFalse(client.read_server_hello())
+            self.assertEqual(client.server_extensions[51], b"\x11\xec")
+
+        def second(client, share, **changes):
+            found = dict(name=b"localhost", shares=((0x11ec, share),), groups=groups, schemes=(0x0403, self.SCHEME),
+                         alpn=(b"h2",))
+            hello = dict(session=bytes(32))
+            for key, value in changes.items():
+                (hello if key in ("session", "random", "suites") else found)[key] = value
+            client.send_hello(extensions(**found), **hello)
+
+        cases = [("two shares", dict(shares=None)), ("a share of another group", dict(shares=((0x1d, None),))),
+                 ("another random", dict(random=bytes(31) + b"\x01")), ("another session", dict(session=bytes(31) + b"\x01")),
+                 ("another name", dict(name=b"example.test")), ("other suites", dict(suites=(0x1301, 0x1303))),
+                 ("other groups", dict(groups=(0x11ec, 0x1d))), ("other schemes", dict(schemes=(self.SCHEME,))),
+                 ("another protocol list", dict(alpn=(b"h2", b"http/1.1"))),
+                 ("an extension added", dict(last=[(0x7a7a, b"")]))]
+        for name, changes in cases:
+            with self.subTest(name):
+                client = self.raw(hybrid=True)
+                first(client)
+                if "shares" in changes:
+                    if changes["shares"] is None:
+                        changes = dict(shares=((0x11ec, client.hybrid.share), (0x1d, client.share)))
+                    else:
+                        changes = dict(shares=((0x1d, client.share),))
+                second(client, client.hybrid.share, **changes)
+                self.assertEqual(client.expect_alert(), 47)
+        # Padding may change, and the same hello again is taken.
+        for last in ([], [(21, bytes(100))]):
+            with self.subTest(last=last):
+                client = self.raw(hybrid=True)
+                first(client)
+                second(client, client.hybrid.share, last=last)
+                self.assertTrue(client.read_server_hello())
+                self.assertEqual(client.group, 0x11ec)
+
+    def test_a_key_with_its_public_key_as_rfc_5958_v2_has_it(self):
+        # OneAsymmetricKey v2 adds publicKey [1] IMPLICIT BIT STRING, which
+        # RFC 9881 section 6 allows: taken if it is the certificate's key.
+        seed = read_pem(self.pki["seed"])
+        size = 1952 if self.SCHEME == tlslib.MLDSA65 else 2592
+        public = read_pem(self.pki["public"])[-size:]
+        other = read_pem(self.pki["other.pub"])[-size:]
+
+        def container(version, key):
+            body = bytes([2, 1, version]) + seed[5:18] + seed[18:54]
+            if key is not None:
+                body += b"\x81" + der_length(len(key) + 1) + b"\x00" + key
+            return b"\x30" + der_length(len(body)) + body
+
+        def write(name, der):
+            path = os.path.join(self.directory, name)
+            with open(path, "w") as out:
+                out.write(pem("PRIVATE KEY", der))
+            return path
+
+        self.assertEqual(seed[18:22], b"\x04\x22\x80\x20")
+        done = self.check(self.pki["chain"], write("v2.key", container(1, public)))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for name, version, key, said in (("v2-other.key", 1, other, b"is not the key of the first certificate"),
+                                         ("v2-without.key", 1, None, b"not a private key"),
+                                         ("v1-with.key", 0, public, b"not a private key")):
+            with self.subTest(name):
+                done = self.check(self.pki["chain"], write(name, container(version, key)))
+                self.assertEqual(done.returncode, 1, done.stderr)
+                self.assertIn(said, done.stderr)
+        self.start(key=os.path.join(self.directory, "v2.key"))
+        code, out, err = self.s_client("-groups", "X25519MLKEM768")
+        self.assertIn("Verification: OK", out)
+
+    def test_a_leaf_whose_key_usage_forbids_signing(self):
+        # RFC 8446 section 4.4.2.2: with KeyUsage, digitalSignature must be
+        # set. The leaf made here has keyEncipherment alone.
+        directory = self.directory
+        path = lambda name: os.path.join(directory, name)
+        with open(path("nosign.ext"), "w") as out:
+            out.write("subjectAltName=DNS:localhost\nkeyUsage=critical,keyEncipherment\n")
+        run("x509", "-req", "-in", path("leaf.csr"), "-CA", path("ca.crt"), "-CAkey", path("ca.key"), "-CAcreateserial",
+            "-out", path("nosign.crt"), "-days", "2", "-extfile", path("nosign.ext"))
+        done = self.check(path("nosign.crt"), self.pki["leaf.key"])
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn(b"KeyUsage without digitalSignature", done.stderr)
+
     def test_quic_keeps_ecdsa(self):
         done = self.check(self.pki["chain"], self.pki["leaf.key"], listen="quic")
         self.assertEqual(done.returncode, 1, done.stderr)
@@ -320,7 +450,7 @@ class PostQuantum(unittest.TestCase):
         self.assertIn("Verification: OK", out)
 
 
-@unittest.skipUnless(supports_mldsa(), "ML-DSA-87 and SecP384r1MLKEM1024 need OpenSSL 3.5 or later")
+@unittest.skipUnless(supports_mldsa() or REQUIRE_PQ, "ML-DSA-87 and SecP384r1MLKEM1024 need OpenSSL 3.5 or later")
 class Level5(PostQuantum):
     """SecP384r1MLKEM1024 and ML-DSA-87, the optional pair. The tests of
     PostQuantum run again on an ML-DSA-87 chain, and these add the group."""
@@ -337,7 +467,7 @@ class Level5(PostQuantum):
                 self.assertIn("Peer signature type: mldsa87", out)
                 self.assertIn("Verification: OK", out)
 
-    @unittest.skipUnless(CURL, "curl is not installed")
+    @unittest.skipUnless(HAS_CURL, "curl is not installed")
     def test_curl_with_secp384r1mlkem1024(self):
         self.start()
         done = self.curl("--curves", "SecP384r1MLKEM1024")
@@ -394,8 +524,8 @@ class Level5(PostQuantum):
         self.assertIn("alert number 40", err)
 
 
-@unittest.skipUnless(supports_mldsa(), "X25519MLKEM768 needs OpenSSL 3.5 or later")
-@unittest.skipUnless(CURL, "curl is not installed")
+@unittest.skipUnless(supports_mldsa() or REQUIRE_PQ, "X25519MLKEM768 needs OpenSSL 3.5 or later")
+@unittest.skipUnless(HAS_CURL, "curl is not installed")
 class HybridWithEcdsa(unittest.TestCase):
     def test_an_ecdsa_certificate_with_any_group(self):
         directory = tempfile.mkdtemp(prefix="ratgnix-pq.")

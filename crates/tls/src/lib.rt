@@ -2,8 +2,13 @@
 //! and returns bytes or a decision. Nothing allocates.
 //!
 //! Rattle says nothing about how long code takes to run, so nothing here
-//! is claimed to be free of timing channels. The code is written without
-//! branches or table lookups on secret values all the same.
+//! is claimed to be free of timing channels. The code in this crate is
+//! written without branches or table lookups on secret values all the
+//! same. The post-quantum libraries it calls are not all held to that: an
+//! ML-DSA signature's rejection loop, its hint check and the check of a
+//! key's s1 and s2 branch on secret data, as rattle-mldsa's README says
+//! ("Constant time"), and so does a failed exchange in the hybrids, which
+//! then aborts.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 #![never_panics]

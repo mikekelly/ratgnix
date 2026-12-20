@@ -710,6 +710,9 @@ class Client:
         assert struct.unpack(">H", body[2:4])[0] == len(body) - 4
         self.scheme = struct.unpack(">H", body[:2])[0]
         self.signature, self.signed = body[4:], signed
+        if public is not None:
+            # A caller with an ECDSA key to check against gets ECDSA, checked.
+            assert self.scheme == 0x0403, self.scheme
         if self.scheme in (MLDSA65, MLDSA87):
             assert len(body) - 4 == (3309 if self.scheme == MLDSA65 else 4627), len(body)
         else:

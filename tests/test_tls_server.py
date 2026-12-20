@@ -15,7 +15,7 @@ import time
 import unittest
 
 import tlslib
-from harness import TLSCHECK
+from harness import REQUIRE_PQ, TLSCHECK
 from tlslib import Alerted, Client, Ended, extensions
 
 OPENSSL = shutil.which("openssl")
@@ -256,21 +256,23 @@ class Handshake(Served):
                 client.write_data(b"cut")
                 self.assertEqual(client.read_data(3), b"cut")
 
-    @unittest.skipUnless(tlslib.Hybrid.available(), "X25519MLKEM768 needs OpenSSL 3.5")
     def test_a_hello_with_everything_a_browser_adds(self):
         # A browser's X25519MLKEM768 share is a real one, and is the one
-        # this server takes.
-        client = self.client(hybrid=True)
+        # this server takes. Without OpenSSL 3.5 to make one, the hello
+        # offers X25519 alone, as before.
+        hybrid = tlslib.Hybrid.available() or REQUIRE_PQ
+        client = self.client(hybrid=hybrid)
         grease = [(0x0a0a, b""), (0x1a1a, b"\x00")]
         first = grease[:1] + [(23, b""), (65281, b"\x00"), (11, b"\x01\x00"), (35, b""), (5, b"\x01\x00\x00\x00\x00"),
                               (18, b""), (27, b"\x02\x00\x02"), (17513, b"\x00\x03\x02h2"), (45, b"\x01\x01"),
                               (65037, os.urandom(250))]
-        shares = ((0x0a0a, b"\x00"), (0x11ec, client.hybrid.share), (0x1d, client.share))
-        found = extensions(shares=shares, groups=(0x0a0a, 0x11ec, 0x1d, 0x17, 0x18), versions=(0x0a0a, 0x0304, 0x0303),
+        shares = ((0x0a0a, b"\x00"),) + (((0x11ec, client.hybrid.share),) if hybrid else ()) + ((0x1d, client.share),)
+        groups = (0x0a0a,) + ((0x11ec,) if hybrid else ()) + (0x1d, 0x17, 0x18)
+        found = extensions(shares=shares, groups=groups, versions=(0x0a0a, 0x0304, 0x0303),
                            schemes=(0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601),
                            alpn=(b"h2", b"http/1.1"), first=first, last=grease[1:] + [(21, bytes(300))])
         client.handshake(self.public, found, suites=(0x0a0a, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f), session=os.urandom(32))
-        self.assertEqual(client.group, 0x11ec)
+        self.assertEqual(client.group, 0x11ec if hybrid else 0x1d)
         client.write_data(b"browser")
         self.assertEqual(client.read_data(7), b"browser")
 

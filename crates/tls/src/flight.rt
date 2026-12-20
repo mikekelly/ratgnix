@@ -103,7 +103,8 @@ pub struct Flight {
     /// What the client's Finished must hold.
     expected: [u8; 32],
     /// The group the hello is answered with, or a HelloRetryRequest asked
-    /// for: `hello::X25519` or `hello::X25519MLKEM768`. Zero before `read`.
+    /// for: `hello::X25519`, `hello::X25519MLKEM768` or
+    /// `hello::SECP384R1MLKEM1024`. Zero before `read`.
     pub group: usize,
     /// The randomness of a hedged ML-DSA signature, from `hello` to `rest`.
     signing: [u8; 32],
@@ -193,14 +194,20 @@ impl Flight {
         }
         let chosen = hello::group(&found);
         if second {
-            // Only one retry is sent, and the second hello has to bring the
-            // share that was asked for without early_data (RFC 8446 sections
-            // 4.1.2 and 4.2.10) or changing transport/ALPN/session length.
+            // Only one retry is sent, and the second hello has to bring one
+            // share, of the group that was asked for, without early_data,
+            // and be the first hello again in everything else that RFC 8446
+            // section 4.1.2 does not let change: the random, the session
+            // ID, the suites, and every other extension, SNI and the lists
+            // of groups and schemes among them. Keeping to that is the
+            // client's obligation; this server checks it all the same.
             let prev_session = self.hello.session_end.saturating_sub(self.hello.session);
             let next_session = found.session_end.saturating_sub(found.session);
             if !self.retried
                 || chosen == 0
                 || chosen != self.group
+                || found.shares != 1
+                || found.fingerprint[..] != self.hello.fingerprint[..]
                 || found.early
                 || found.quic != self.hello.quic
                 || found.alpn != self.hello.alpn
@@ -390,7 +397,7 @@ impl Flight {
     pub fn rest(&mut self, identity: &Identity, table: &Table, named: bool, extra: &[u8], handshake: &Secrets, out: &mut Vec<u8>) -> Result<Secrets, u8> {
         let chain = &identity.chain;
         let room = record::room(out);
-        let spare = if identity.scheme() == hello::MLDSA65 { LONG_FLIGHT } else { FLIGHT };
+        let spare = if identity.scheme() == hello::SCHEME { FLIGHT } else { LONG_FLIGHT };
         if extra.len() > 1024 || room < spare || room - spare < extra.len() || room - spare - extra.len() < chain.len() {
             return Err(record::INTERNAL_ERROR);
         }

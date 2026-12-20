@@ -3,10 +3,11 @@
 //! writes records into a buffer the caller sends. It owns no buffer, does
 //! no IO and allocates nothing.
 //!
-//! What it speaks is ChaCha20-Poly1305 with SHA-256; X25519MLKEM768 or
-//! X25519; and an ML-DSA-65 or a P-256 ECDSA certificate. There are no
-//! session tickets, so no resumption and no early data, and no client
-//! certificates.
+//! What it speaks is ChaCha20-Poly1305 with SHA-256; X25519MLKEM768,
+//! SecP384r1MLKEM1024 or X25519; and an ML-DSA-65, ML-DSA-87 or P-256 ECDSA
+//! certificate. The flight after the ServerHello goes in as many records as
+//! it needs. There are no session tickets, so no resumption and no early
+//! data, and no client certificates.
 #![dialect(Rust)]
 
 use crate::flight::{self, Flight};
