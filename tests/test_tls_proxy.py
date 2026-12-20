@@ -814,6 +814,14 @@ class Preflight(Secure):
         self.assertIn(b"tls_states=0 tls_bytes=0\n", done.stderr)
         # The longer the chain that is sent, the more each handshake keeps.
         first = int(re.search(rb"quic_bytes=([0-9]+)", done.stderr).group(1))
+        # Pinned: the bytes the two workers keep for QUIC are a fixed part
+        # and, for each of their eight handshake slots, the chain as its
+        # Certificate message. Growing a slot, as making room for a larger
+        # ServerHello in each would, shows here.
+        import base64
+        with open(certificate) as source:
+            der = base64.b64decode(source.read().split("-----")[2])
+        self.assertEqual(first - 8 * (8 + 3 + len(der) + 2), 996680)
         path = os.path.join(self.directory, "plain.conf")
         with open(path, "w") as out:
             out.write("http { server { listen 127.0.0.1:%d; } }" % free_port())

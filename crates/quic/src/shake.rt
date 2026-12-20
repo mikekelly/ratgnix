@@ -29,7 +29,7 @@ const WORDS: usize = HELLO / 64;
 pub const PACKETS: usize = 16;
 /// Room for the server's answer besides what `flight::room` counts: the
 /// transport parameters' extension.
-const SPARE: usize = 512;
+pub const SPARE: usize = 512;
 /// Room for what the server says in its first packets until the hello is
 /// answered: a HelloRetryRequest, if one is sent.
 const REPLY: usize = 2 * flight::HELLO;
@@ -417,17 +417,6 @@ impl Handshake {
         if end > message.len() {
             return Err(frame::INTERNAL_ERROR);
         }
-        // The ClientHello has been read and is not needed again. What the
-        // first packets carry, a HelloRetryRequest if one went and then
-        // this ServerHello, goes where it was.
-        let before = self.reply_len;
-        if before > self.reply.len() || before > self.hello.len() || end > self.hello.len() - before {
-            return Err(frame::INTERNAL_ERROR);
-        }
-        self.hello[..before].copy_from_slice(&self.reply[..before]);
-        self.hello[before..before + end].copy_from_slice(&message[..end]);
-        self.reply_len = before + end;
-        self.moved = true;
         self.read = Keys::new(&secrets.client);
         self.write = Keys::new(&secrets.server);
         // The server's transport parameters, as a TLS extension.
@@ -452,6 +441,17 @@ impl Handshake {
             Ok(open) => open,
             Err(alert) => return Err(frame::CRYPTO_ERROR + alert as u64),
         };
+        // The handshake is answered, and the ClientHello is not needed
+        // again. What the first packets carry, a HelloRetryRequest if one
+        // went and then this ServerHello, goes where it was.
+        let before = self.reply_len;
+        if before > self.reply.len() || before > self.hello.len() || end > self.hello.len() - before {
+            return Err(frame::INTERNAL_ERROR);
+        }
+        self.hello[..before].copy_from_slice(&self.reply[..before]);
+        self.hello[before..before + end].copy_from_slice(&message[..end]);
+        self.reply_len = before + end;
+        self.moved = true;
         self.peer = peer;
         self.state = ANSWERED;
         Ok(open)

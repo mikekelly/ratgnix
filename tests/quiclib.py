@@ -726,10 +726,12 @@ class Connection:
             if data[at] == 0 and found:
                 # Padding after the last packet of a datagram.
                 break
+            begun = at
             packet, at = self.unprotect(data, at)
             if packet is None:
                 continue
             packet.datagram = len(data)
+            packet.length = at - begun
             found.append(packet)
             self.packets.append(packet)
             if packet.frames is not None:
@@ -747,6 +749,7 @@ class Connection:
             packet, _ = self.unprotect(data, 0)
             if packet is not None:
                 packet.datagram = len(data)
+                packet.length = len(data)
                 self.packets.append(packet)
                 if packet.frames is not None:
                     self.took(packet)

@@ -1092,16 +1092,18 @@ impl Conn {
     }
 
     /// One packet of the handshake's, written at `start`. `must` says
-    /// that there has to be one, to pad the datagram. Returns where it
-    /// ends, or `start` if there is none.
-    fn early(&mut self, shake: &mut Handshake, now: u64, out: &mut [u8], start: usize, cap: usize, level: usize, must: bool, padded: &mut bool) -> usize {
+    /// that there has to be one, to pad the datagram. `open` says that
+    /// the congestion window has room for CRYPTO data, or that a probe is
+    /// due: without it the packet may only acknowledge, or pad. Returns
+    /// where it ends, or `start` if there is none.
+    fn early(&mut self, shake: &mut Handshake, now: u64, out: &mut [u8], start: usize, cap: usize, level: usize, must: bool, open: bool, padded: &mut bool) -> usize {
         if level >= 2 || shake.sent[level].full()
             || cap > out.len() || start > cap || cap - start < 96 || self.remote_len > self.remote.len()
         {
             return start;
         }
         let total = shake.outgoing(level).len() as u64;
-        let waiting = shake.crypto[level].next(total, false, usize::MAX, u64::MAX).is_some();
+        let waiting = open && shake.crypto[level].next(total, false, usize::MAX, u64::MAX).is_some();
         let probe = self.probes[level] > 0;
         if !(must || shake.owed[level] || waiting || probe) {
             return start;
@@ -1211,14 +1213,19 @@ impl Conn {
             if shake.allowance() < DATAGRAM as u64 {
                 return None;
             }
+            // And no more CRYPTO data than the congestion window has room
+            // for, but in a probe (RFC 9002 section 7). A handshake's flight
+            // can be larger than the first window, as an ML-DSA one is.
+            let probing = self.probes[shake::INITIAL] > 0 || self.probes[shake::HANDSHAKE] > 0;
+            let open = probing || self.control.room() >= DATAGRAM as u64;
             let mut padded = false;
             let mut length = 0;
             if !shake.narrowed {
-                length = self.early(shake, now, out, 0, DATAGRAM, shake::INITIAL, false, &mut padded);
+                length = self.early(shake, now, out, 0, DATAGRAM, shake::INITIAL, false, open, &mut padded);
             }
             if shake.write.set && !self.ending {
                 let must = padded && length < DATAGRAM;
-                length = self.early(shake, now, out, length, DATAGRAM, shake::HANDSHAKE, must, &mut padded);
+                length = self.early(shake, now, out, length, DATAGRAM, shake::HANDSHAKE, must, open, &mut padded);
             }
             if length == 0 || self.ending {
                 return None;

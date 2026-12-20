@@ -397,7 +397,7 @@ pub fn storage(config: &Config, room: usize) -> (usize, usize, usize) {
         .saturating_add(quic::shake::HELLO)
         .saturating_add(2usize.saturating_mul(quic::shake::PACKETS).saturating_mul(packet))
         .saturating_add(room)
-        .saturating_add(4);
+        .saturating_add(quic::shake::SPARE);
     let buckets = shakes.checked_next_power_of_two().unwrap_or(0);
     let bytes = links
         .saturating_mul(per_link)
