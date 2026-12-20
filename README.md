@@ -60,30 +60,39 @@ Its client side of the hybrids is OpenSSL's, through ctypes, so it needs OpenSSL
 * **The flight.** An ML-DSA-65 flight with a leaf alone is about 9 KB, and ML-DSA-87's about 12 KB. Both are more than a server may send before it knows the client is at its address: three times what it has received from there (RFC 9000 section 8.1).
   * The server sends what that allows. It sends the rest as the client's next packets arrive: an acknowledgment in an Initial packet, which the client pads to 1,200 bytes and which raises the allowance, then a Handshake packet, which validates the address.
   * A Retry token validates the address at once, and Retry is used as before, when handshakes pile up.
-  * A server held by the limit sets no probe timer. When something is lost, it is the client's probe that frees it (RFC 9002 section 6.2.2.1), and the client sends one after its own probe timeout.
-  * This is the finding of [Rahul, Hanawal, Kulkarni and Reddy, "PQC Migration: End-to-End Performance Profiling of Quantum Cryptographic Algorithms in QUIC", arXiv:2612.10400](https://arxiv.org/abs/2612.10400) ("the key share sets the budget"), measured here on ratgnix's own QUIC.
-  * The counting and the limit are upstream's: `allowance` in `crates/quic/src/shake.rt` and `begin` in `crates/quic/src/conn.rt`. This branch only had to let the larger messages through.
+  * A server held by the limit sets no probe timer. When something is lost, the client's probe frees it (RFC 9002 section 6.2.2.1).
+  * The flight also keeps within the congestion window: at most 12,000 bytes unacknowledged at first, more as acknowledgments come (RFC 9002 section 7). Upstream's QUIC did not apply the window to handshake packets, and no flight of its size needed it. This branch gates CRYPTO data on it too, and lets only probes, acknowledgments and padding through when it is full.
+  * The counting and the limit are upstream's: `allowance` in `crates/quic/src/shake.rt` and `begin` in `crates/quic/src/conn.rt`.
+  * [Rahul, Hanawal, Kulkarni and Reddy, "PQC Migration: End-to-End Performance Profiling of Quantum Cryptographic Algorithms in QUIC", arXiv:2612.10400](https://arxiv.org/abs/2612.10400) studied the same limit, with an ML-DSA-44 chain in aioquic, and put it as "the key share sets the budget". The measurements here are of ratgnix's own QUIC with ML-DSA-65 and ML-DSA-87, and agree in kind.
 * **Memory.** A handshake slot is sized by the longest flight of the configured identities (`tls::flight::room`), so an ML-DSA flight's room is reserved only when an ML-DSA certificate is configured. A hybrid's ServerHello, up to 1,723 bytes over QUIC, is kept where the spent ClientHello was, not in a buffer of its own.
-  * A server with ECDSA certificates alone reserves exactly what it did before: `ratgnix -t` prints the same `quic_bytes`.
-  * An ML-DSA-65 leaf-and-CA chain of 11 KB costs about 15 KB more per handshake slot than an ECDSA one. That is the chain itself, and 4.6 KB of room for the larger CertificateVerify.
-* **Measured** with `tests/test_quic_pq.py`'s client against `quiccheck serve`, ratgnix's QUIC with a clock the test moves. The client answers each server flight at once. An extra round trip is one more answer the client must send before the server's flight is whole. Bytes are UDP payloads.
+  * A server with ECDSA certificates alone reserves exactly what it did before.
+  * `ratgnix -t` now counts a handshake's 512 bytes of room for the transport parameters, which it used to leave out, so its `quic_bytes` is 508 bytes higher per handshake slot than upstream's for the same memory.
+  * An ML-DSA-65 leaf-and-CA chain of 11 KB costs about 15 KB more per handshake slot than a small ECDSA one. That is the chain itself, and 4.6 KB of room for the larger CertificateVerify.
+* **Measured** with `tests/test_quic_pq.py`'s client against `quiccheck serve`, ratgnix's QUIC with a clock the test moves. The client answers each server flight at once.
+  * An extra round trip is one more answer the client must send before the server's flight is whole.
+  * "In flight" is the server's packets that ask for an acknowledgment and have had none.
+  * Bytes are UDP payloads.
+  * "Before validation" counts the client's padded Initial acknowledgment too: it is what raises the allowance from 2,400 or 1,200 bytes of hello to 3,600 or 2,400.
 
-  | Certificate (chain) | Hello | Extra round trips | Client bytes before validation | Server bytes then (≤ 3×) | Server bytes until its flight is whole |
+  | Certificate (chain) | Hello | Extra round trips, without / with Retry | Server bytes before validation (client's) | Most in flight, without / with Retry | Server bytes until its flight is whole |
   | --- | --- | --- | --- | --- | --- |
-  | ML-DSA-65 (leaf) | X25519MLKEM768 | 1 | 3,600 | 10,764 | 10,764 |
-  | ML-DSA-65 (leaf) | SecP384r1MLKEM1024 | 1 | 3,600 | 10,771 | 11,362 |
-  | ML-DSA-65 (leaf) | X25519 | 1 | 2,400 | 7,145 | 9,625 |
-  | ML-DSA-65 (leaf, CA) | X25519MLKEM768 | 1 | 3,600 | 10,771 | 16,567 |
-  | ML-DSA-87 (leaf) | X25519MLKEM768 | 1 | 3,600 | 10,771 | 14,196 |
-  | ML-DSA-87 (leaf) | X25519 | 1 | 2,400 | 7,145 | 13,006 |
-  | ML-DSA-87 (leaf, CA) | SecP384r1MLKEM1024 | 1 | 3,600 | 10,771 | 22,613 |
+  | ML-DSA-65 (leaf) | X25519MLKEM768 | 1 / 0 | 10,764 (3,600) | 5,967 / 10,772 | 10,764 |
+  | ML-DSA-65 (leaf) | SecP384r1MLKEM1024 | 1 / 0 | 10,771 (3,600) | 5,967 / 11,319 | 11,362 |
+  | ML-DSA-65 (leaf) | X25519 | 1 / 0 | 7,145 (2,400) | 6,047 / 9,620 | 9,625 |
+  | ML-DSA-65 (leaf, CA) | X25519MLKEM768 | 1 / 1 | 10,771 (3,600) | 10,552 / 11,912 | 16,567 |
+  | ML-DSA-65 (three certificates) | X25519MLKEM768 | 2 / 1 | 10,771 (3,600) | 13,079 / 11,912 | 22,350 |
+  | ML-DSA-87 (leaf) | X25519MLKEM768 | 1 / 1 | 10,771 (3,600) | 8,181 / 11,912 | 14,196 |
+  | ML-DSA-87 (leaf) | X25519 | 1 / 1 | 7,145 (2,400) | 9,428 / 11,901 | 13,006 |
+  | ML-DSA-87 (leaf, CA) | SecP384r1MLKEM1024 | 2 / 1 | 10,771 (3,600) | 11,890 / 11,912 | 22,613 |
+  | ML-DSA-87 (three certificates) | X25519MLKEM768 | 2 / 2 | 10,771 (3,600) | 13,079 / 15,471 | 29,919 |
 
-  * Every combination of ML-DSA level, chain and hello took one extra round trip, and none needed a Retry. With a Retry the flight goes at once, as far as the congestion window of ten datagrams lets it.
-  * "Before validation" includes the client's padded Initial acknowledgment, which is what raises the allowance from 2,400 or 1,200 bytes of hello to 3,600 or 2,400.
-  * With a datagram of the flight lost, the handshake still completes.
+  * A flight of up to about 17 KB (an ML-DSA-65 chain of two, or an ML-DSA-87 leaf) took one extra round trip without a Retry. Longer ones, up to the 24 KiB chain limit, took two.
+  * With a Retry there is no 3× limit, but the first window still holds: a flight of more than 12,000 bytes took one extra round trip there too, and the longest took two.
+  * At the first acknowledgment, no more than 12,000 bytes were ever in flight. Later the window had grown by what was acknowledged, and no more than that was in flight either: the 13,079 and 15,471 above.
+  * With a datagram lost either way, the handshake still completes.
   * This is the same QUIC code the proxy runs, but not a network: no delay, no pacing, and no other client.
 * **Checked against other clients.** OpenSSL 3.5.5's own QUIC client (`openssl s_client -quic -alpn h3`) completes the handshake with every group and both ML-DSA levels, reports `Peer signature type: mldsa65` or `mldsa87` and `Verification: OK`, and its trace shows the hybrid in the ServerHello's key_share. It does not speak HTTP/3. An HTTP/3 request from this suite's client, which uses OpenSSL for the hybrid and for ML-DSA verification, gets 200 from the proxy. curl on this host has no HTTP/3, and no other HTTP/3 client was tried.
-* **Proved and tested.** The checked build covers the QUIC changes as it covers the rest: no undefined behavior, `#![never_panics]` in `crates/quic` and `crates/tls`, and the libraries' preconditions at every call. That the amplification limit holds, and that the handshake completes in the round trips above, is tested, not proved.
+* **Proved and tested.** The checked build covers the QUIC changes as it covers the rest: no undefined behavior, `#![never_panics]` in `crates/quic` and `crates/tls`, and the libraries' preconditions at every call. That the amplification limit and the congestion window hold, and that the handshake completes in the round trips above, is tested, not proved.
 
 **Where it comes from.** The cryptography is in our published Rattle libraries, pinned by commit in `MODULE.bazel`. What their READMEs claim is all that is claimed for them here.
 

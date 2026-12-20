@@ -839,7 +839,7 @@ An independent review of `174e10f..71529d0` found the branch publishable after c
 
 ## 2026-12-20 · Post-quantum TLS over QUIC (`pq-tls` branch)
 
-QUIC (HTTP/3) now takes the hybrids and ML-DSA certificates on the same terms as TCP. [arXiv:2612.10400](https://arxiv.org/abs/2612.10400) (Rahul, Hanawal, Kulkarni and Reddy) shows ML-DSA chains completing over QUIC at the cost of one more round trip, and that "the key share sets the budget". That is what was measured here, on ratgnix's own QUIC.
+QUIC (HTTP/3) now takes the hybrids and ML-DSA certificates on the same terms as TCP. [arXiv:2612.10400](https://arxiv.org/abs/2612.10400) (Rahul, Hanawal, Kulkarni and Reddy) studied the same limit, with a three-certificate ML-DSA-44 chain in aioquic, and put it as "the key share sets the budget". What follows was measured on ratgnix's own QUIC with ML-DSA-65 and ML-DSA-87.
 
 - **Less to do than feared.** Upstream's QUIC already gathered a ClientHello of up to 8 KiB from CRYPTO frames in any order, and counted every datagram's bytes against RFC 9000 section 8.1's 3× limit.
   - It sends only whole datagrams within that limit.
@@ -854,7 +854,7 @@ QUIC (HTTP/3) now takes the hybrids and ML-DSA certificates on the same terms as
 - **Tests (`tests/test_quic_pq.py`, 16).** These drive `quiccheck serve`, whose clock the test moves:
   - a client that answers each server flight at once, checking the 3× limit after every datagram until it sends its first Handshake packet;
   - one more round trip after an X25519MLKEM768, SecP384r1MLKEM1024 or X25519 hello, for ML-DSA-65 and ML-DSA-87, leaf alone and with the CA;
-  - none after a Retry;
+  - none after a Retry (as first written; corrected below: an ML-DSA-87 leaf-and-CA flight took one, held by the ring of sent packets, and with the congestion window applied any flight over 12,000 bytes takes one);
   - a lost datagram before and after validation;
   - a HelloRetryRequest that asks for the hybrid.
 
@@ -874,7 +874,7 @@ QUIC (HTTP/3) now takes the hybrids and ML-DSA certificates on the same terms as
 
   Every case took one round trip more than an ECDSA handshake.
 - **Planted bugs**, each against a quick `make quiccheck` build, then reverted:
-  - an `allowance` that ignores the limit fails 10 of the 12 amplification tests, 13 subtests in all, on the assertion that the server sent at most 3×. The two that pass have nothing the limit holds back: the Retry, and an ML-DSA-65 retry request whose flight fits the budget.
+  - an `allowance` that ignores the limit fails 9 of the 12 amplification tests, 13 subtests in all, on the assertion that the server sent at most 3×. (First written as 10; a review counted 9.) The three that pass have nothing the limit holds back: both Retry tests, and the ML-DSA-65 retry request, whose flight and HelloRetryRequest come to 11,964 bytes, under its 14,400-byte budget.
   - a server that drops CRYPTO data past the first Initial packet fails 10 of the 12, 14 subtests. The two that pass have a one-datagram X25519 hello.
 - **Not done.**
   - No client but this suite's and OpenSSL's was tried.
@@ -886,3 +886,41 @@ QUIC (HTTP/3) now takes the hybrids and ML-DSA certificates on the same terms as
   - With `RATGNIX_REQUIRE_PQ=1` the whole suite passes: 567 tests, OK, 7 skipped. All 16 QUIC and 35 TCP post-quantum tests ran; the 7 skipped are upstream's HTTP/3-curl and reference-nginx ones. It took 216 s.
   - `tools/pq-demo.sh` printed the following for both pairs. Over QUIC: `Protocol: QUICv1`, `ALPN protocol: h3`, `Peer signature type: mldsa65`/`mldsa87`, `Verification: OK`, and the ServerHello key_share `X25519MLKEM768 (4588)` or `SecP384r1MLKEM1024 (4589)`.
   - Upstream's `tools/check_proof_faults.py` still sees Rattle reject all nine planted faults.
+
+## 2026-12-20 · The congestion window in the QUIC handshake, and a review's other findings (`pq-tls` branch)
+
+An independent review of the QUIC work found it ready after corrections. It confirmed the group and scheme rules, the ServerHello buffer reuse, the `room` sizing, the 3× budget, the RFC 9001 details and the proof discipline, and reproduced the measurements.
+
+- **Must fix: the congestion window.** Upstream's `Conn::begin` sent handshake packets checking only the 3× allowance and the ring of sent packets, though they count in flight. That breaks RFC 9002 section 7, and with no pacing (section 7.7) it bursts.
+  - Only large flights show it. After a Retry an ML-DSA-87 leaf went out at up to 14,736 bytes before any acknowledgment, against a window of 12,000.
+  - Now `begin` computes `open`: room in the window for a datagram, or a probe due. `early` sends new or repeated CRYPTO data only when it is set, while acknowledgments and padding still go.
+  - A client's acknowledgment frees room and wakes `begin`, as before. A lost acknowledgment is the probe timer's to answer.
+- **Tests.**
+  - Every run that loses nothing tracks the server's unacknowledged ack-eliciting bytes from the packets' own lengths. It asserts that they never pass 12,000 plus what has been acknowledged, which is what slow start can grow the window to.
+  - The Retry test now has both bounds, more than the 3× limit would allow and at most 12,000 before the first acknowledgment, and it covers the chain.
+  - New:
+    - exact round trips for two-certificate chains;
+    - the longest chain, three certificates, 21–30 KB;
+    - client-side loss: the second hello datagram, the first answer, or both, the case of RFC 9002 section 6.2.2.1;
+    - ECDSA and ML-DSA on one QUIC listener, chosen by name.
+  - The test client's probe is now a Handshake PING once it has Handshake keys, and otherwise its hello again, as a client resends unacknowledged CRYPTO data.
+  - `tests/test_quic_pq.py` has 22 tests.
+- **Measured** after the fix (README table).
+  - Without a Retry: one extra round trip up to about 17 KB of flight, and two beyond, up to the chain limit.
+  - With a Retry: none up to 12,000 bytes, one beyond, and two for the longest ML-DSA-87 chain.
+  - Before the first acknowledgment, at most 11,912 bytes were in flight.
+- **The rest.**
+  - The ServerHello moves into the spent ClientHello buffer only once `rest` succeeds.
+  - The QUIC estimate counts a handshake's 512 bytes of spare room, which upstream's estimate left out: 999,872 bytes for the preflight test's configuration, for the same memory as before. The preflight test now pins its fixed part, 996,680 bytes, beside the chain.
+  - The README states arXiv:2612.10400's relation to this work more modestly, and corrects the Retry and window claims.
+- **Planted bugs** (`make quiccheck` builds, against the 12 amplification tests at both levels, 16 in all):
+  - the 3× limit ignored: 12 fail;
+  - the window ignored: 6 fail, among them both Retry tests and both longest-chain tests;
+  - the ServerHello written over a HelloRetryRequest in the moved buffer: 2 fail, both retry-request tests, the only ones where a HelloRetryRequest is there to be overwritten;
+  - `room` without ML-DSA's spare: all 16 fail.
+- **Verification on this host** (cores 24–31, `nice -n 19`, `--jobs=8`):
+  - A build of all six executables after `bazel clean` passes, every theorem and verdict, in 4 min 3 s. `ratgnix` has SHA-256 `5cd70cc2b38a22fd3ba6a8786aafe8a8ba049ab35c4f3b87a57edc9ab5b5927f`.
+  - `tools/verify_verdict.py` accepts the build: 26 theorems, 12 omissions.
+  - With `RATGNIX_REQUIRE_PQ=1` the whole suite passes: 573 tests, OK, 7 skipped. All 22 QUIC and 35 TCP post-quantum tests ran; the 7 skipped are upstream's HTTP/3-curl and reference-nginx ones.
+  - `tools/pq-demo.sh` gives the expected TCP and QUIC lines for both pairs.
+  - `tools/check_proof_faults.py` still sees Rattle reject all nine planted faults.
