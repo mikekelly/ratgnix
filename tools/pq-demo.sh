@@ -6,7 +6,10 @@
 #
 #   tools/pq-demo.sh                 # uses bazel-bin/ratgnix, the checked build
 #   RATGNIX=build/ratgnix-dev tools/pq-demo.sh
+#   ALGORITHM=ML-DSA-87 GROUP=SecP384r1MLKEM1024 tools/pq-demo.sh
 set -euo pipefail
+algorithm=${ALGORITHM:-ML-DSA-65}
+group=${GROUP:-X25519MLKEM768}
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 ratgnix=${RATGNIX:-$root/bazel-bin/ratgnix}
@@ -24,10 +27,10 @@ trap cleanup EXIT
 cd "$dir"
 
 echo "== $("$openssl" version), $("$curl" --version | head -n 1 | cut -d' ' -f1-2)"
-echo "== certificates: an ML-DSA-65 CA, and a leaf it signs for localhost and 127.0.0.1"
-"$openssl" req -x509 -newkey ML-DSA-65 -keyout ca.key -out ca.crt -nodes -days 2 -subj "/CN=ratgnix demo CA" \
+echo "== certificates: an $algorithm CA, and a leaf it signs for localhost and 127.0.0.1"
+"$openssl" req -x509 -newkey "$algorithm" -keyout ca.key -out ca.crt -nodes -days 2 -subj "/CN=ratgnix demo CA" \
     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" 2>/dev/null
-"$openssl" req -new -newkey ML-DSA-65 -keyout leaf.key -out leaf.csr -nodes -subj "/CN=localhost" 2>/dev/null
+"$openssl" req -new -newkey "$algorithm" -keyout leaf.key -out leaf.csr -nodes -subj "/CN=localhost" 2>/dev/null
 printf '%s\n' "subjectAltName=DNS:localhost,IP:127.0.0.1" "basicConstraints=CA:FALSE" \
     "keyUsage=critical,digitalSignature" "extendedKeyUsage=serverAuth" > leaf.ext
 "$openssl" x509 -req -in leaf.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out leaf.crt -days 2 \
@@ -59,17 +62,17 @@ for _ in $(seq 100); do
     sleep 0.05
 done
 
-echo "== curl --curves X25519MLKEM768 (HTTP/2 by ALPN, then HTTP/1.1)"
+echo "== curl --curves $group (HTTP/2 by ALPN, then HTTP/1.1)"
 for version in --http2 --http1.1; do
-    "$curl" -sS --cacert ca.crt --curves X25519MLKEM768 "$version" --resolve "localhost:$port:127.0.0.1" \
+    "$curl" -sS --cacert ca.crt --curves "$group" "$version" --resolve "localhost:$port:127.0.0.1" \
         -w '   status=%{http_code} http_version=%{http_version} ssl_verify_result=%{ssl_verify_result}\n' \
         -o body "https://localhost:$port/"
     sed 's/^/   body: /' body
 done
 
-echo "== openssl s_client -groups X25519MLKEM768"
+echo "== openssl s_client -groups $group"
 "$openssl" s_client -connect "127.0.0.1:$port" -servername localhost -verify_hostname localhost \
-    -groups X25519MLKEM768 -CAfile ca.crt < /dev/null 2>&1 \
+    -groups "$group" -CAfile ca.crt < /dev/null 2>&1 \
     | grep -E "^(Negotiated TLS1.3 group|Peer signature type|Verification|New, TLSv1.3)" | sed 's/^/   /'
 
 echo "== openssl s_client -groups X25519 (a client without the hybrid)"

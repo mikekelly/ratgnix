@@ -14,6 +14,13 @@ git_override(
     remote = "https://github.com/mikekelly/rattle-x25519mlkem768.git",
 )
 
+bazel_dep(name = "rattle_secp384r1mlkem1024")
+git_override(
+    module_name = "rattle_secp384r1mlkem1024",
+    commit = "e0d4b5f71fe1c7d8672b518a911d74f3bbe6a101",
+    remote = "https://github.com/mikekelly/rattle-secp384r1mlkem1024.git",
+)
+
 bazel_dep(name = "rattle_mldsa")
 git_override(
     module_name = "rattle_mldsa",
@@ -22,12 +29,21 @@ git_override(
 )
 
 # Their own dependencies. Only the root module's overrides count, so they are
-# repeated here at the commits rattle-x25519mlkem768 pins.
+# repeated here. rattle-x25519mlkem768 pins rattle-mlkem at 5160682 and
+# rattle-secp384r1mlkem1024 at da3d2c7, three commits later, which change
+# only documentation: mlkem/ and fips203/ are the same at both.
 bazel_dep(name = "rattle_mlkem")
 git_override(
     module_name = "rattle_mlkem",
-    commit = "51606823be2141b7c250c08a52dec6810bf5afc5",
+    commit = "da3d2c75fd55c10c835331e4d2ad5212e61929d0",
     remote = "https://github.com/mikekelly/rattle-mlkem.git",
+)
+
+bazel_dep(name = "rattle_p384")
+git_override(
+    module_name = "rattle_p384",
+    commit = "fb8bf193092aea6d0dfe030a34562bc57e93e6c1",
+    remote = "https://github.com/mikekelly/rattle-p384.git",
 )
 
 bazel_dep(name = "rattle_x25519")

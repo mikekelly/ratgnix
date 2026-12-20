@@ -5,6 +5,7 @@ rattle_library(
     deps = [
         "@rattle//library/std",
         "@rattle_mldsa//mldsa",
+        "@rattle_secp384r1mlkem1024//secp384r1mlkem1024",
         "@rattle_x25519mlkem768//x25519mlkem768",
     ],
     visibility = ["//visibility:public"],

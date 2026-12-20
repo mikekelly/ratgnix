@@ -6,18 +6,24 @@
 use crate::record::{DECODE_ERROR, HANDSHAKE_FAILURE, ILLEGAL_PARAMETER, MISSING_EXTENSION, PROTOCOL_VERSION};
 
 /// What this server speaks: TLS 1.3 and TLS_CHACHA20_POLY1305_SHA256; the
-/// groups X25519MLKEM768 (RFC 10024) and X25519; and the signature schemes
-/// mldsa65 (draft-ietf-tls-mldsa) and ecdsa_secp256r1_sha256. Over QUIC only
-/// X25519 and ecdsa_secp256r1_sha256 are taken.
+/// groups X25519MLKEM768 and SecP384r1MLKEM1024 (RFC 10024) and X25519; and
+/// the signature schemes mldsa65 and mldsa87 (draft-ietf-tls-mldsa) and
+/// ecdsa_secp256r1_sha256. Over QUIC only X25519 and
+/// ecdsa_secp256r1_sha256 are taken.
 pub const TLS13: usize = 0x0304;
 pub const SUITE: usize = 0x1303;
 pub const X25519: usize = 0x001d;
 pub const X25519MLKEM768: usize = 0x11ec;
 pub const SCHEME: usize = 0x0403;
+pub const SECP384R1MLKEM1024: usize = 0x11ed;
 pub const MLDSA65: usize = 0x0905;
+pub const MLDSA87: usize = 0x0906;
 /// The size of a client's X25519MLKEM768 key share: ML-KEM-768's
 /// encapsulation key, then an X25519 public key (RFC 10024 section 4).
 pub const HYBRID_SHARE: usize = 1216;
+/// The size of a client's SecP384r1MLKEM1024 key share: an uncompressed
+/// P-384 point, then ML-KEM-1024's encapsulation key.
+pub const P384_SHARE: usize = 1665;
 
 /// More extensions than any client sends. Above it the hello is refused,
 /// which bounds the search for one sent twice.
@@ -34,12 +40,18 @@ pub struct Hello {
     /// `HYBRID_SHARE` bytes start there.
     pub has_hybrid: bool,
     pub hybrid: usize,
+    /// The same for the SecP384r1MLKEM1024 key share, of `P384_SHARE` bytes.
+    pub has_p384: bool,
+    pub p384: usize,
     /// Which of this server's groups supported_groups listed.
     pub lists_x25519: bool,
     pub lists_hybrid: bool,
-    /// Which of this server's schemes signature_algorithms listed.
+    pub lists_p384: bool,
+    /// Which of this server's schemes signature_algorithms listed: ECDSA,
+    /// ML-DSA-65 and ML-DSA-87.
     pub ecdsa: bool,
     pub mldsa: bool,
+    pub mldsa87: bool,
     /// Where the host name is. Empty if none was sent.
     pub name: usize,
     pub name_end: usize,
@@ -66,10 +78,14 @@ impl Hello {
             share: [0u8; 32],
             has_hybrid: false,
             hybrid: 0,
+            has_p384: false,
+            p384: 0,
             lists_x25519: false,
             lists_hybrid: false,
+            lists_p384: false,
             ecdsa: false,
             mldsa: false,
+            mldsa87: false,
             name: 0,
             name_end: 0,
             alpn: false,
@@ -197,6 +213,10 @@ fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello,
                 Some(has) => hello.lists_hybrid = has,
                 None => return DECODE_ERROR,
             }
+            match listed(data, at, end, SECP384R1MLKEM1024) {
+                Some(has) => hello.lists_p384 = has,
+                None => return DECODE_ERROR,
+            }
             found.groups = true;
         }
         // signature_algorithms.
@@ -214,6 +234,10 @@ fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello,
             }
             match listed(data, at, end, MLDSA65) {
                 Some(has) => hello.mldsa = has,
+                None => return DECODE_ERROR,
+            }
+            match listed(data, at, end, MLDSA87) {
+                Some(has) => hello.mldsa87 = has,
                 None => return DECODE_ERROR,
             }
             found.schemes = true;
@@ -313,6 +337,13 @@ fn extension(data: &[u8], kind: usize, at: usize, end: usize, hello: &mut Hello,
                     hello.hybrid = start;
                     hello.has_hybrid = true;
                 }
+                if group == SECP384R1MLKEM1024 {
+                    if hello.has_p384 || length != P384_SHARE || start > stop || stop > data.len() || stop - start != P384_SHARE {
+                        return ILLEGAL_PARAMETER;
+                    }
+                    hello.p384 = start;
+                    hello.has_p384 = true;
+                }
             }
             found.shares = true;
         }
@@ -335,12 +366,15 @@ struct Found {
 }
 
 /// The group that answers this hello: X25519MLKEM768 if the client listed
-/// it and sent a share for it, except over QUIC, else X25519 if it sent a
-/// share for that. Zero if neither, and then a HelloRetryRequest asks for
-/// `wanted`.
+/// it and sent a share for it, else SecP384r1MLKEM1024 on the same terms,
+/// neither over QUIC, else X25519 if it sent a share for that. Zero if none,
+/// and then a HelloRetryRequest asks for `wanted`.
 pub fn group(hello: &Hello) -> usize {
     if !hello.quic && hello.has_hybrid && hello.lists_hybrid {
         return X25519MLKEM768;
+    }
+    if !hello.quic && hello.has_p384 && hello.lists_p384 {
+        return SECP384R1MLKEM1024;
     }
     if hello.has_share {
         return X25519;
@@ -349,11 +383,14 @@ pub fn group(hello: &Hello) -> usize {
 }
 
 /// The group a HelloRetryRequest asks for: X25519MLKEM768 if the client
-/// listed it, except over QUIC, else X25519, which `parse` has then seen
-/// listed.
+/// listed it, else SecP384r1MLKEM1024 if it listed that, neither over QUIC,
+/// else X25519, which `parse` has then seen listed.
 pub fn wanted(hello: &Hello) -> usize {
     if !hello.quic && hello.lists_hybrid {
         return X25519MLKEM768;
+    }
+    if !hello.quic && hello.lists_p384 {
+        return SECP384R1MLKEM1024;
     }
     X25519
 }
@@ -481,8 +518,8 @@ pub fn parse(message: &[u8], hello: &mut Hello) -> u8 {
     }
     // A group and a scheme of ours. Over QUIC, where the hello says it is
     // carried, only X25519 and ECDSA count.
-    let group = hello.lists_x25519 || (!hello.quic && hello.lists_hybrid);
-    let scheme = hello.ecdsa || (!hello.quic && hello.mldsa);
+    let group = hello.lists_x25519 || (!hello.quic && (hello.lists_hybrid || hello.lists_p384));
+    let scheme = hello.ecdsa || (!hello.quic && (hello.mldsa || hello.mldsa87));
     if !suite || !scheme || !group {
         return HANDSHAKE_FAILURE;
     }

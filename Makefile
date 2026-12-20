@@ -33,8 +33,11 @@ pq := fips202=$(EXTERNAL)/rattle_sha3+/fips202/src/lib.rt,core,std \
       x25519=$(EXTERNAL)/rattle_x25519+/x25519/src/lib.rt,core,std,rfc7748 \
       x25519mlkem768=$(EXTERNAL)/rattle_x25519mlkem768+/x25519mlkem768/src/lib.rt,core,std,mlkem,rfc7748,x25519 \
       fips204=$(EXTERNAL)/rattle_mldsa+/fips204/src/lib.rt,core,std,fips202 \
-      mldsa=$(EXTERNAL)/rattle_mldsa+/mldsa/src/lib.rt,core,std,fips202,fips204,sha3
-secure := $(pq) tls=crates/tls/src/lib.rt,core,std,mldsa,x25519mlkem768
+      mldsa=$(EXTERNAL)/rattle_mldsa+/mldsa/src/lib.rt,core,std,fips202,fips204,sha3 \
+      p384spec=$(EXTERNAL)/rattle_p384+/p384spec/src/lib.rt,core,std \
+      p384=$(EXTERNAL)/rattle_p384+/p384/src/lib.rt,core,std,p384spec \
+      secp384r1mlkem1024=$(EXTERNAL)/rattle_secp384r1mlkem1024+/secp384r1mlkem1024/src/lib.rt,core,std,mlkem,p384,p384spec
+secure := $(pq) tls=crates/tls/src/lib.rt,core,std,mldsa,x25519mlkem768,secp384r1mlkem1024
 quic := quic=crates/quic/src/lib.rt,core,std,tls
 h3 := h3=crates/h3/src/lib.rt,core,std,http,h2
 

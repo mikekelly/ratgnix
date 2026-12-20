@@ -10,11 +10,16 @@ import struct
 
 P25519 = 2 ** 255 - 19
 X25519MLKEM768 = 0x11ec
+SECP384R1MLKEM1024 = 0x11ed
 MLDSA65 = 0x0905
+MLDSA87 = 0x0906
+# Each hybrid group's OpenSSL name and the sizes of its shares and secret.
+HYBRIDS = {X25519MLKEM768: (b"X25519MLKEM768", 1216, 1120, 64), SECP384R1MLKEM1024: (b"SecP384r1MLKEM1024", 1665, 1665, 80)}
 
 
 class Hybrid:
-    """The client's half of X25519MLKEM768 (RFC 10024), from OpenSSL's
+    """The client's half of X25519MLKEM768, or of SecP384r1MLKEM1024 (RFC
+    10024), from OpenSSL's
     libcrypto (3.5 or later) through ctypes, the way OpenSSL's own TLS
     client uses it: a key pair from EVP_PKEY_generate, its share from
     EVP_PKEY_get1_encoded_public_key, and EVP_PKEY_decapsulate. Python has
@@ -54,29 +59,31 @@ class Hybrid:
     def available(cls):
         return bool(cls.library())
 
-    def __init__(self):
+    def __init__(self, group=X25519MLKEM768):
         c = self.library()
-        assert c, "X25519MLKEM768 needs OpenSSL 3.5 or later"
-        context = c.EVP_PKEY_CTX_new_from_name(None, b"X25519MLKEM768", None)
+        assert c, "the hybrid groups need OpenSSL 3.5 or later"
+        self.group = group
+        name, client, self.answer, self.size = HYBRIDS[group]
+        context = c.EVP_PKEY_CTX_new_from_name(None, name, None)
         key = ctypes.c_void_p()
         made = context and c.EVP_PKEY_keygen_init(context) == 1 and c.EVP_PKEY_generate(context, ctypes.byref(key)) == 1
         c.EVP_PKEY_CTX_free(context)
-        assert made, "OpenSSL made no X25519MLKEM768 key"
+        assert made, "OpenSSL made no %s key" % name.decode()
         self.key = key.value
         pointer = ctypes.POINTER(ctypes.c_ubyte)()
         length = c.EVP_PKEY_get1_encoded_public_key(self.key, ctypes.byref(pointer))
         self.share = bytes(pointer[:length])
         c.CRYPTO_free(pointer, None, 0)
-        assert len(self.share) == 1216, len(self.share)
+        assert len(self.share) == client, len(self.share)
 
     def secret(self, answer):
-        """The 64-byte shared secret from the server's share, or None if
-        OpenSSL refuses it."""
+        """The shared secret from the server's share, or None if OpenSSL
+        refuses it."""
         c = self.library()
         context = c.EVP_PKEY_CTX_new_from_pkey(None, self.key, None)
         assert context and c.EVP_PKEY_decapsulate_init(context, None) == 1
-        size = ctypes.c_size_t(64)
-        out = ctypes.create_string_buffer(64)
+        size = ctypes.c_size_t(self.size)
+        out = ctypes.create_string_buffer(self.size)
         done = c.EVP_PKEY_decapsulate(context, out, ctypes.byref(size), answer, len(answer))
         c.EVP_PKEY_CTX_free(context)
         return out.raw[:size.value] if done == 1 else None
@@ -515,14 +522,14 @@ class Keys:
 
 
 class Client:
-    def __init__(self, sock, private=None, timeout=10, hybrid=False):
+    def __init__(self, sock, private=None, timeout=10, hybrid=False, group=X25519MLKEM768):
         self.sock = sock
         self.sock.settimeout(timeout)
         self.private = private or bytes(range(1, 33))
         self.share = x25519(self.private, b"\x09" + bytes(31))
-        # With `hybrid`, an X25519MLKEM768 key pair too, whose share is
+        # With `hybrid`, a key pair of the hybrid `group` too, whose share is
         # `self.hybrid.share`.
-        self.hybrid = Hybrid() if hybrid else None
+        self.hybrid = Hybrid(group) if hybrid else None
         self.records = []
         self.transcript = b""
         self.pending = b""
@@ -647,10 +654,11 @@ class Client:
         assert self.server_extensions[43] == b"\x03\x04"
         group, length = struct.unpack(">HH", self.server_extensions[51][:4])
         self.group = group
-        if group == X25519MLKEM768:
-            assert self.hybrid is not None and length == 1120 == len(self.server_extensions[51]) - 4, length
+        if group in HYBRIDS:
+            assert self.hybrid is not None and self.hybrid.group == group, group
+            assert length == self.hybrid.answer == len(self.server_extensions[51]) - 4, length
             shared = self.hybrid.secret(self.server_extensions[51][4:])
-            assert shared is not None and len(shared) == 64
+            assert shared is not None and len(shared) == self.hybrid.size
         else:
             assert (group, length) == (0x1d, 32)
             shared = x25519(self.private, self.server_extensions[51][4:])
@@ -698,12 +706,12 @@ class Client:
         self.transcript += message
         signed = b"\x20" * 64 + b"TLS 1.3, server CertificateVerify\x00" + self.digest()
         kind, body, message = self.read_message()
-        assert kind == 15 and body[:2] in (b"\x04\x03", b"\x09\x05"), (kind, body[:2])
+        assert kind == 15 and body[:2] in (b"\x04\x03", b"\x09\x05", b"\x09\x06"), (kind, body[:2])
         assert struct.unpack(">H", body[2:4])[0] == len(body) - 4
         self.scheme = struct.unpack(">H", body[:2])[0]
         self.signature, self.signed = body[4:], signed
-        if self.scheme == MLDSA65:
-            assert len(body) - 4 == 3309, len(body)
+        if self.scheme in (MLDSA65, MLDSA87):
+            assert len(body) - 4 == (3309 if self.scheme == MLDSA65 else 4627), len(body)
         else:
             pair = der_signature(body[4:])
             assert pair is not None, body[4:].hex()

@@ -35,21 +35,21 @@ def run(*arguments, **more):
     return done.stdout
 
 
-def make_mldsa_pki(directory):
-    """An ML-DSA-65 CA, a leaf it signs for localhost, example.test and
+def make_mldsa_pki(directory, algorithm="ML-DSA-65"):
+    """An ML-DSA CA, a leaf it signs for localhost, example.test and
     127.0.0.1, and another CA. Returns a dict of their files."""
     path = lambda name: os.path.join(directory, name)
-    run("req", "-x509", "-newkey", "ML-DSA-65", "-keyout", path("ca.key"), "-out", path("ca.crt"), "-nodes",
+    run("req", "-x509", "-newkey", algorithm, "-keyout", path("ca.key"), "-out", path("ca.crt"), "-nodes",
         "-subj", "/CN=ratgnix test CA", "-days", "2", "-addext", "basicConstraints=critical,CA:TRUE",
         "-addext", "keyUsage=critical,keyCertSign")
-    run("req", "-new", "-newkey", "ML-DSA-65", "-keyout", path("leaf.key"), "-out", path("leaf.csr"), "-nodes",
+    run("req", "-new", "-newkey", algorithm, "-keyout", path("leaf.key"), "-out", path("leaf.csr"), "-nodes",
         "-subj", "/CN=localhost")
     with open(path("leaf.ext"), "w") as out:
         out.write("subjectAltName=DNS:localhost,DNS:example.test,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n"
                   "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n")
     run("x509", "-req", "-in", path("leaf.csr"), "-CA", path("ca.crt"), "-CAkey", path("ca.key"), "-CAcreateserial",
         "-out", path("leaf.crt"), "-days", "2", "-extfile", path("leaf.ext"))
-    run("req", "-x509", "-newkey", "ML-DSA-65", "-keyout", path("other.key"), "-out", path("other.crt"), "-nodes",
+    run("req", "-x509", "-newkey", algorithm, "-keyout", path("other.key"), "-out", path("other.crt"), "-nodes",
         "-subj", "/CN=another CA", "-days", "2")
     files = {name: path(name) for name in ("ca.crt", "leaf.crt", "leaf.key", "other.key", "other.crt")}
     # The three forms of RFC 9881's private key that OpenSSL writes.
@@ -62,7 +62,7 @@ def make_mldsa_pki(directory):
     with open(files["chain"], "w") as out:
         out.write(texts[0] + texts[1])
     # Three certificates of ML-DSA-65 make a Certificate message longer
-    # than one record holds.
+    # than one record holds. Two of ML-DSA-87 do.
     files["long"] = path("long.pem")
     with open(files["long"], "w") as out:
         out.write("".join(texts))
@@ -84,10 +84,14 @@ def pem(label, der):
 
 @unittest.skipUnless(supports_mldsa(), "ML-DSA-65 and X25519MLKEM768 need OpenSSL 3.5 or later")
 class PostQuantum(unittest.TestCase):
+    ALGORITHM, SCHEME, NAME = "ML-DSA-65", tlslib.MLDSA65, "mldsa65"
+    # The expanded key's OCTET STRING header in RFC 9881's "both" form.
+    EXPANDED = b"\x04\x82\x0f\xc0"
+
     @classmethod
     def setUpClass(cls):
         cls.directory = tempfile.mkdtemp(prefix="ratgnix-pq.")
-        cls.pki = make_mldsa_pki(cls.directory)
+        cls.pki = make_mldsa_pki(cls.directory, cls.ALGORITHM)
 
     @classmethod
     def tearDownClass(cls):
@@ -141,9 +145,9 @@ class PostQuantum(unittest.TestCase):
         return subprocess.run([BINARY, "-t", "-c", path], capture_output=True, timeout=30)
 
     def verifies(self, client):
-        """The ML-DSA-65 CertificateVerify that `client` read checks out
+        """The ML-DSA CertificateVerify that `client` read checks out
         against the leaf's public key, by OpenSSL."""
-        self.assertEqual(client.scheme, tlslib.MLDSA65)
+        self.assertEqual(client.scheme, self.SCHEME)
         signed = os.path.join(self.directory, "signed")
         signature = os.path.join(self.directory, "signature")
         with open(signed, "wb") as out:
@@ -172,7 +176,7 @@ class PostQuantum(unittest.TestCase):
                 code, out, err = self.s_client(*arguments)
                 self.assertEqual(code, 0, err)
                 self.assertIn("Negotiated TLS1.3 group: X25519MLKEM768", out)
-                self.assertIn("Peer signature type: mldsa65", out)
+                self.assertIn("Peer signature type: " + self.NAME, out)
                 self.assertIn("Verification: OK", out)
                 self.assertIn("Cipher is TLS_CHACHA20_POLY1305_SHA256", out)
 
@@ -183,7 +187,7 @@ class PostQuantum(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("Peer Temp Key: X25519", out)
         self.assertNotIn("X25519MLKEM768", out)
-        self.assertIn("Peer signature type: mldsa65", out)
+        self.assertIn("Peer signature type: " + self.NAME, out)
         self.assertIn("Verification: OK", out)
         done = self.curl("--curves", "X25519")
         self.assertEqual((done.returncode, done.stdout.decode()), (0, "hello\n 200 2"), done.stderr)
@@ -198,11 +202,11 @@ class PostQuantum(unittest.TestCase):
         # X25519, which was listed too, and takes the share it asked for.
         client = self.raw(hybrid=True)
         groups = (0x17, 0x11ec, 0x1d)
-        client.send_hello(extensions(name=b"localhost", shares=(), groups=groups, schemes=(0x0905,)))
+        client.send_hello(extensions(name=b"localhost", shares=(), groups=groups, schemes=(self.SCHEME,)))
         self.assertFalse(client.read_server_hello())
         self.assertEqual(client.server_extensions[51], b"\x11\xec")
         client.send_hello(extensions(name=b"localhost", shares=((0x11ec, client.hybrid.share),), groups=groups,
-                                     schemes=(0x0905,)))
+                                     schemes=(self.SCHEME,)))
         self.assertTrue(client.read_server_hello())
         self.assertEqual(client.group, 0x11ec)
         client.read_flight()
@@ -216,14 +220,14 @@ class PostQuantum(unittest.TestCase):
         self.start()
         client = self.raw(hybrid=True)
         client.handshake(found=extensions(name=b"localhost", shares=((0x11ec, client.hybrid.share), (0x1d, client.share)),
-                                          groups=(0x11ec, 0x1d), schemes=(0x0403, 0x0905)))
+                                          groups=(0x11ec, 0x1d), schemes=(0x0403, self.SCHEME)))
         self.assertEqual(client.group, 0x11ec)
         self.assertEqual(client.certificates, self.pki["der"][:2])
         self.verifies(client)
         # Only X25519 offered: the same certificate, signed the same way.
         client = self.raw()
         client.handshake(found=extensions(name=b"localhost", shares=((0x1d, client.share),), groups=(0x11ec, 0x1d),
-                                          schemes=(0x0905,)))
+                                          schemes=(self.SCHEME,)))
         self.assertEqual(client.group, 0x1d)
         self.verifies(client)
 
@@ -231,7 +235,7 @@ class PostQuantum(unittest.TestCase):
         self.start(certificate=self.pki["long"])
         client = self.raw(hybrid=True)
         client.handshake(found=extensions(name=b"localhost", shares=((0x11ec, client.hybrid.share),), groups=(0x11ec,),
-                                          schemes=(0x0905,)))
+                                          schemes=(self.SCHEME,)))
         self.assertEqual(client.certificates, self.pki["der"])
         self.verifies(client)
         # The ServerHello and the change record in the clear, then the rest
@@ -249,7 +253,7 @@ class PostQuantum(unittest.TestCase):
                 self.start(key=self.pki[form])
                 code, out, err = self.s_client("-groups", "X25519MLKEM768")
                 self.assertEqual(code, 0, err)
-                self.assertIn("Peer signature type: mldsa65", out)
+                self.assertIn("Peer signature type: " + self.NAME, out)
                 self.assertIn("Verification: OK", out)
                 # Stops this proxy before the next starts.
                 self.doCleanups()
@@ -260,7 +264,7 @@ class PostQuantum(unittest.TestCase):
         # The leaf's seed with the other key's expanded key. In OpenSSL's
         # "both" form the seed's OCTET STRING starts at 28 and the expanded
         # key's at 62.
-        self.assertEqual((der[28:30], der[62:66], other[62:66]), (b"\x04\x20", b"\x04\x82\x0f\xc0", b"\x04\x82\x0f\xc0"))
+        self.assertEqual((der[28:30], der[62:66], other[62:66]), (b"\x04\x20", self.EXPANDED, self.EXPANDED))
         with open(mixed, "w") as out:
             out.write(pem("PRIVATE KEY", der[:62] + other[62:]))
         # A seed of 31 bytes: the seed-only form is 54 bytes, the seed last.
@@ -272,7 +276,7 @@ class PostQuantum(unittest.TestCase):
                                        (self.pki["other.crt"], self.pki["seed"], b"is not the key of the first certificate"),
                                        (self.pki["other.crt"], self.pki["expanded"], b"is not the key of the first certificate"),
                                        (self.pki["chain"], mixed, b"do not belong together"),
-                                       (self.pki["chain"], short, b"ML-DSA-65 key in a form this server cannot read")):
+                                       (self.pki["chain"], short, self.ALGORITHM.encode() + b" key in a form this server cannot read")):
             with self.subTest(key=key):
                 done = self.check(certificate, key)
                 self.assertEqual(done.returncode, 1, done.stderr)
@@ -283,7 +287,7 @@ class PostQuantum(unittest.TestCase):
     def test_quic_keeps_ecdsa(self):
         done = self.check(self.pki["chain"], self.pki["leaf.key"], listen="quic")
         self.assertEqual(done.returncode, 1, done.stderr)
-        self.assertIn(b"ML-DSA-65 certificate is served over TLS on TCP only", done.stderr)
+        self.assertIn(b"ML-DSA certificate is served over TLS on TCP only", done.stderr)
 
     def test_a_client_that_cannot_check_mldsa65_is_refused(self):
         self.start()
@@ -304,22 +308,96 @@ class PostQuantum(unittest.TestCase):
             with self.subTest(name):
                 client = self.raw()
                 client.send_hello(extensions(name=b"localhost", shares=((0x11ec, share), (0x1d, client.share)),
-                                             groups=(0x11ec, 0x1d), schemes=(0x0905,)))
+                                             groups=(0x11ec, 0x1d), schemes=(self.SCHEME,)))
                 self.assertEqual(client.expect_alert(), alert)
         client = self.raw(hybrid=True)
         share = client.hybrid.share
         client.send_hello(extensions(name=b"localhost", shares=((0x11ec, share), (0x11ec, share)), groups=(0x11ec,),
-                                     schemes=(0x0905,)))
+                                     schemes=(self.SCHEME,)))
         self.assertEqual(client.expect_alert(), 47)
         # The server is still there.
         code, out, err = self.s_client("-groups", "X25519MLKEM768")
         self.assertIn("Verification: OK", out)
 
 
+@unittest.skipUnless(supports_mldsa(), "ML-DSA-87 and SecP384r1MLKEM1024 need OpenSSL 3.5 or later")
+class Level5(PostQuantum):
+    """SecP384r1MLKEM1024 and ML-DSA-87, the optional pair. The tests of
+    PostQuantum run again on an ML-DSA-87 chain, and these add the group."""
+    ALGORITHM, SCHEME, NAME = "ML-DSA-87", tlslib.MLDSA87, "mldsa87"
+    EXPANDED = b"\x04\x82\x13\x20"
+
+    def test_s_client_negotiates_the_hybrid_verifies_the_chain_and_reads_the_signature(self):
+        self.start()
+        for group in ("SecP384r1MLKEM1024", "X25519MLKEM768"):
+            with self.subTest(group=group):
+                code, out, err = self.s_client("-groups", group)
+                self.assertEqual(code, 0, err)
+                self.assertIn("Negotiated TLS1.3 group: " + group, out)
+                self.assertIn("Peer signature type: mldsa87", out)
+                self.assertIn("Verification: OK", out)
+
+    @unittest.skipUnless(CURL, "curl is not installed")
+    def test_curl_with_secp384r1mlkem1024(self):
+        self.start()
+        done = self.curl("--curves", "SecP384r1MLKEM1024")
+        self.assertEqual((done.returncode, done.stdout.decode()), (0, "hello\n 200 2"), done.stderr)
+
+    def test_the_p384_hybrid_step_by_step(self):
+        self.start()
+        # Asked for by a retry when it is listed without a share, and
+        # X25519MLKEM768 is not listed.
+        client = self.raw(hybrid=True, group=tlslib.SECP384R1MLKEM1024)
+        groups = (0x17, 0x11ed, 0x1d)
+        client.send_hello(extensions(name=b"localhost", shares=(), groups=groups, schemes=(0x0906,)))
+        self.assertFalse(client.read_server_hello())
+        self.assertEqual(client.server_extensions[51], b"\x11\xed")
+        client.send_hello(extensions(name=b"localhost", shares=((0x11ed, client.hybrid.share),), groups=groups,
+                                     schemes=(0x0906,)))
+        self.assertTrue(client.read_server_hello())
+        self.assertEqual(client.group, 0x11ed)
+        client.read_flight()
+        self.verifies(client)
+        # Two ML-DSA-87 certificates already take two records.
+        self.assertGreaterEqual(len([length for kind, length in client.records[2:] if kind == 23]), 2)
+        client.send_finished()
+        client.write_data(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        kind, body = client.read_record()
+        self.assertTrue(body.startswith(b"HTTP/1.1 200"), body)
+        # With shares of both hybrids, X25519MLKEM768 is taken.
+        client = self.raw(hybrid=True)
+        other = tlslib.Hybrid(tlslib.SECP384R1MLKEM1024)
+        client.handshake(found=extensions(name=b"localhost", shares=((0x11ed, other.share), (0x11ec, client.hybrid.share)),
+                                          groups=(0x11ed, 0x11ec), schemes=(0x0906,)))
+        self.assertEqual(client.group, 0x11ec)
+
+    def test_p384_shares_this_server_refuses(self):
+        self.start()
+        valid = tlslib.Hybrid(tlslib.SECP384R1MLKEM1024).share
+        # The first 97 bytes are the P-384 point, the rest ML-KEM-1024's key.
+        point = bytearray(valid)
+        point[96] ^= 1
+        cases = [("a share one byte short", valid[:-1]), ("a point not on the curve", bytes(point)),
+                 ("a compressed point's prefix", b"\x02" + valid[1:]),
+                 ("a key of ML-KEM that fails its check", valid[:97] + b"\xff\xff\xff" + valid[100:])]
+        for name, share in cases:
+            with self.subTest(name):
+                client = self.raw()
+                client.send_hello(extensions(name=b"localhost", shares=((0x11ed, share), (0x1d, client.share)),
+                                             groups=(0x11ed, 0x1d), schemes=(0x0906,)))
+                self.assertEqual(client.expect_alert(), 47)
+
+    def test_a_client_that_cannot_check_mldsa87_is_refused(self):
+        self.start()
+        code, out, err = self.s_client("-sigalgs", "mldsa65:ecdsa_secp256r1_sha256")
+        self.assertNotEqual(code, 0)
+        self.assertIn("alert number 40", err)
+
+
 @unittest.skipUnless(supports_mldsa(), "X25519MLKEM768 needs OpenSSL 3.5 or later")
 @unittest.skipUnless(CURL, "curl is not installed")
 class HybridWithEcdsa(unittest.TestCase):
-    def test_an_ecdsa_certificate_with_either_group(self):
+    def test_an_ecdsa_certificate_with_any_group(self):
         directory = tempfile.mkdtemp(prefix="ratgnix-pq.")
         self.addCleanup(shutil.rmtree, directory, True)
         certificate, key, _ = make_identity(directory, "localhost")
@@ -331,7 +409,7 @@ class HybridWithEcdsa(unittest.TestCase):
                             location = / { return 200 "ecdsa\\n"; } } }
         """ % (port, certificate, key), port)
         try:
-            for group in ("X25519MLKEM768", "X25519"):
+            for group in ("X25519MLKEM768", "SecP384r1MLKEM1024", "X25519"):
                 with self.subTest(group=group):
                     done = subprocess.run([CURL, "-sS", "--cacert", certificate, "--curves", group, "--resolve",
                                            PROBE % ("localhost", port), "-w", " %{http_code}",
@@ -344,8 +422,8 @@ class HybridWithEcdsa(unittest.TestCase):
                     self.assertEqual(done.returncode, 0, done.stderr)
                     self.assertIn("Peer signature type: ecdsa_secp256r1_sha256", out)
                     self.assertIn("Verification: OK", out)
-                    if group == "X25519MLKEM768":
-                        self.assertIn("Negotiated TLS1.3 group: X25519MLKEM768", out)
+                    if group != "X25519":
+                        self.assertIn("Negotiated TLS1.3 group: " + group, out)
                     else:
                         self.assertIn("Peer Temp Key: X25519", out)
         finally:

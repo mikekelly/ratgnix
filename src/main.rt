@@ -158,13 +158,14 @@ fn identities(parsed: &config::Config, config: &str) -> Result<(Option<Table>, V
         let secret = read_capped(&key, tls::identity::TEXT)?;
         match tls::identity::load(table, &chain, &secret) {
             Ok(identity) => {
-                // QUIC keeps X25519 and ECDSA: an ML-DSA flight is several
-                // times what a client's first datagrams let a server send
-                // before its address is checked (RFC 9000 section 8.1).
-                if identity.scheme() == tls::hello::MLDSA65 {
+                // QUIC keeps X25519 and ECDSA: an ML-DSA flight is more than
+                // twice what a server may send in answer to a client's first
+                // datagram before its address is checked (RFC 9000 section
+                // 8.1).
+                if identity.scheme() != tls::hello::SCHEME {
                     for listen in &server.listens {
                         if listen.transport.is_quic() {
-                            return Err(format!("{}: an ML-DSA-65 certificate is served over TLS on TCP only, not on a quic listener", certificate));
+                            return Err(format!("{}: an ML-DSA certificate is served over TLS on TCP only, not on a quic listener", certificate));
                         }
                     }
                 }

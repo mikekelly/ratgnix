@@ -797,3 +797,18 @@ Built on upstream `174e10f`. The README's [Post-quantum TLS](../README.md#post-q
   - QUIC stays classical.
   - The handshake's new logic is tested, not proved.
   - No independent review of this branch yet.
+
+## 2026-12-20 · SecP384r1MLKEM1024 and ML-DSA-87, the optional pair (`pq-tls` branch)
+
+- **Dependencies.** Added rattle-secp384r1mlkem1024 `e0d4b5f` and rattle-p384 `fb8bf19`. rattle-secp384r1mlkem1024 pins rattle-mlkem at `da3d2c7` and rattle-x25519mlkem768 at `5160682`. One root override has to serve both, so `MODULE.bazel` now gives `da3d2c7`. The three commits between them change documentation only: `git diff 5160682 da3d2c7 -- mlkem fips203` is empty, and Bazel's action cache reused the ML-KEM theorems unchanged.
+- **Code.**
+  - `hello.rt` reads a 1,665-byte SecP384r1MLKEM1024 share and `mldsa87`. The choice is X25519MLKEM768, then SecP384r1MLKEM1024, then X25519, each needing a share, with the retry asking in the same order.
+  - `flight.rt` calls `secp384r1mlkem1024::server_respond` with 48 more random bytes (`RANDOM` is 176), takes its 80-byte secret, and signs with ML-DSA-87. `LONG_HELLO` is 1,760 bytes and `LONG_FLIGHT` 5,120.
+  - `identity.rt` reads ML-DSA-87 keys and certificates as it reads ML-DSA-65 ones.
+  - `server::FLIGHT` is 6,968 bytes. With the 24 KiB chain limit that is 31,544 bytes, under `secure::SEALED` (32,896).
+  - QUIC's sizes are still unchanged.
+- **Verification.**
+  - `bazel build` of all six executables passes, every theorem and verdict, and so does `tools/verify_verdict.py`, now also requiring `secp384r1mlkem1024`, `p384` and `p384spec`. rattle-p384's `RcbLaws` and `GroupLaws` are hypotheses in its theorems, not axioms, and no `--axiom` reaches the build.
+  - `tests/test_pq_tls.py` runs its ML-DSA-65 tests again on an ML-DSA-87 chain (class `Level5`) and adds the P-384 hybrid: curl and s_client, the retry, the preference for X25519MLKEM768 when both shares come, and refused shares. That is 27 tests.
+  - On this host (cores 24–31, `nice -n 19`, `--jobs=8`), a build of all six executables after `bazel clean`, with the libraries already fetched, took 6 min 3 s. It made the same `ratgnix` byte for byte as the incremental build, SHA-256 `f33e3291782bb7156415a12e22cb4a086dd76e73951c9432447841fb4689d35f`.
+  - The whole suite on the checked executables passes: 543 tests, OK, with the usual 7 skipped. It took 222 s.

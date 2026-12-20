@@ -16,7 +16,7 @@ use crate::record;
 use crate::schedule;
 use crate::sha256::{self, Sha256};
 use crate::x25519;
-use mldsa::ml_dsa_65;
+use mldsa::{ml_dsa_65, ml_dsa_87};
 use x25519mlkem768::Outcome;
 
 /// How the key of a chain's first certificate signs.
@@ -27,6 +27,9 @@ pub enum Signer {
     MlDsa65Seed([u8; 32]),
     /// mldsa65, from the expanded signing key alone.
     MlDsa65Key([u8; ml_dsa_65::SIGNING_KEY_SIZE]),
+    /// mldsa87, from the seed or from the expanded signing key.
+    MlDsa87Seed([u8; 32]),
+    MlDsa87Key([u8; ml_dsa_87::SIGNING_KEY_SIZE]),
 }
 
 /// A certificate chain as the Certificate message that carries it, and
@@ -37,11 +40,13 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// The signature scheme of the key: `hello::SCHEME` or `hello::MLDSA65`.
+    /// The signature scheme of the key: `hello::SCHEME`, `hello::MLDSA65`
+    /// or `hello::MLDSA87`.
     pub fn scheme(&self) -> usize {
         match &self.signer {
             Signer::Ecdsa(_) => hello::SCHEME,
-            _ => hello::MLDSA65,
+            Signer::MlDsa65Seed(_) | Signer::MlDsa65Key(_) => hello::MLDSA65,
+            Signer::MlDsa87Seed(_) | Signer::MlDsa87Key(_) => hello::MLDSA87,
         }
     }
 }
@@ -49,27 +54,29 @@ impl Identity {
 /// The longest handshake message read.
 pub const MESSAGE: usize = 16384;
 /// Room `rest` needs besides the certificate chain and the extensions the
-/// caller adds, with an ECDSA key, and with an ML-DSA-65 key, whose
-/// CertificateVerify is 3,313 bytes. QUIC only ever needs the first.
+/// caller adds, with an ECDSA key, and with an ML-DSA key, whose
+/// CertificateVerify is 3,313 bytes for ML-DSA-65 and 4,631 for ML-DSA-87.
+/// QUIC only ever needs the first.
 pub const FLIGHT: usize = 512;
-pub const LONG_FLIGHT: usize = 4096;
+pub const LONG_FLIGHT: usize = 5120;
 /// The longest certificate chain, as its Certificate message: room for a
 /// leaf and an intermediate of ML-DSA-65, with long names, and more. A
 /// chain with an ECDSA key is held to `identity`'s lower limit.
 pub const CHAIN: usize = 24576;
 /// The longest HelloRetryRequest, or ServerHello with an X25519 share, and
-/// the longest ServerHello: one with an X25519MLKEM768 share of 1,120
-/// bytes is 1,210.
+/// the longest ServerHello: one with an X25519MLKEM768 share of 1,120 bytes
+/// is 1,210, and one with a SecP384r1MLKEM1024 share of 1,665 is 1,755.
 pub const HELLO: usize = 160;
-pub const LONG_HELLO: usize = 1216;
+pub const LONG_HELLO: usize = 1760;
 /// TLS signs with ML-DSA under an empty context (draft-ietf-tls-mldsa).
 const NO_CONTEXT: [u8; 0] = [];
-/// The longest key share this server sends.
-const SHARE: usize = x25519mlkem768::SERVER_SHARE_SIZE;
+/// The longest key share this server sends, and the longest shared secret.
+const SHARE: usize = secp384r1mlkem1024::SERVER_SHARE_SIZE;
+const SECRET: usize = secp384r1mlkem1024::SHARED_SECRET_SIZE;
 /// The fresh random bytes `hello` takes: the server's random, its X25519
-/// secret, ML-KEM-768's encapsulation randomness and the randomness of a
-/// hedged ML-DSA signature, 32 of each.
-pub const RANDOM: usize = 128;
+/// secret, ML-KEM's encapsulation randomness and the randomness of a hedged
+/// ML-DSA signature, 32 of each, then a P-384 secret of 48.
+pub const RANDOM: usize = 176;
 
 // Protocols agreed by ALPN.
 pub const NONE: u8 = 0;
@@ -263,7 +270,8 @@ impl Flight {
     pub fn signs(&self, identity: &Identity) -> bool {
         match &identity.signer {
             Signer::Ecdsa(_) => self.hello.ecdsa,
-            _ => self.hello.mldsa && !self.hello.quic,
+            Signer::MlDsa65Seed(_) | Signer::MlDsa65Key(_) => self.hello.mldsa && !self.hello.quic,
+            Signer::MlDsa87Seed(_) | Signer::MlDsa87Key(_) => self.hello.mldsa87 && !self.hello.quic,
         }
     }
 
@@ -281,8 +289,8 @@ impl Flight {
         let mut private = [0u8; 32];
         private.copy_from_slice(&random[32..64]);
         // For `rest`, if the key is ML-DSA's.
-        self.signing.copy_from_slice(&random[96..]);
-        let mut shared = [0u8; x25519mlkem768::SHARED_SECRET_SIZE];
+        self.signing.copy_from_slice(&random[96..128]);
+        let mut shared = [0u8; SECRET];
         let mut size = 0;
         let mut end = 0;
         if self.group == hello::X25519MLKEM768 {
@@ -296,8 +304,9 @@ impl Flight {
             client.copy_from_slice(&scratch[at..at + hello::HYBRID_SHARE]);
             let mut fresh = [0u8; 32];
             fresh.copy_from_slice(&random[64..96]);
-            let mut answer = [0u8; SHARE];
-            let outcome = x25519mlkem768::server_respond(&client, &fresh, &private, &mut answer, &mut shared);
+            let mut answer = [0u8; x25519mlkem768::SERVER_SHARE_SIZE];
+            let mut secret = [0u8; x25519mlkem768::SHARED_SECRET_SIZE];
+            let outcome = x25519mlkem768::server_respond(&client, &fresh, &private, &mut answer, &mut secret);
             // Rattle makes no claim that a wipe survives optimization.
             fresh = [0u8; 32];
             private = [0u8; 32];
@@ -306,15 +315,44 @@ impl Flight {
                 failed => {
                     // Nothing of a failed exchange goes further: its outputs
                     // are all zero, and the handshake ends with its alert.
-                    shared = [0u8; x25519mlkem768::SHARED_SECRET_SIZE];
                     return Err(match x25519mlkem768::alert(failed) {
                         Some(alert) => alert,
                         None => record::INTERNAL_ERROR,
                     });
                 }
             }
+            shared[..x25519mlkem768::SHARED_SECRET_SIZE].copy_from_slice(&secret);
+            secret = [0u8; x25519mlkem768::SHARED_SECRET_SIZE];
             end = server_hello(message, &server_random, session, hello::X25519MLKEM768, &answer);
             size = x25519mlkem768::SHARED_SECRET_SIZE;
+        } else if self.group == hello::SECP384R1MLKEM1024 {
+            // RFC 10024 section 4.2, for this group: ECDH on P-384 with a
+            // fresh secret, and ML-KEM-1024 with fresh randomness.
+            let at = self.hello.p384;
+            if !self.hello.has_p384 || self.hello.quic || at > scratch.len() || scratch.len() - at < hello::P384_SHARE {
+                return Err(record::INTERNAL_ERROR);
+            }
+            let mut client = [0u8; secp384r1mlkem1024::CLIENT_SHARE_SIZE];
+            client.copy_from_slice(&scratch[at..at + hello::P384_SHARE]);
+            let mut fresh = [0u8; 32];
+            fresh.copy_from_slice(&random[64..96]);
+            let mut ecdh = [0u8; 48];
+            ecdh.copy_from_slice(&random[128..176]);
+            let mut answer = [0u8; secp384r1mlkem1024::SERVER_SHARE_SIZE];
+            let outcome = secp384r1mlkem1024::server_respond(&client, &fresh, &ecdh, &mut answer, &mut shared);
+            fresh = [0u8; 32];
+            ecdh = [0u8; 48];
+            match outcome {
+                secp384r1mlkem1024::Outcome::Success => {}
+                failed => {
+                    return Err(match secp384r1mlkem1024::alert(failed) {
+                        Some(alert) => alert,
+                        None => record::INTERNAL_ERROR,
+                    });
+                }
+            }
+            end = server_hello(message, &server_random, session, hello::SECP384R1MLKEM1024, &answer);
+            size = secp384r1mlkem1024::SHARED_SECRET_SIZE;
         } else if self.group == hello::X25519 {
             let public = x25519::public(&private);
             let secret = match x25519::shared(&private, &self.hello.share) {
@@ -331,7 +369,7 @@ impl Flight {
         }
         self.transcript.update(&message[..end]);
         self.secret = schedule::handshake(&shared[..size]);
-        shared = [0u8; x25519mlkem768::SHARED_SECRET_SIZE];
+        shared = [0u8; SECRET];
         let hash = self.transcript.finish();
         let secrets = Secrets {
             client: schedule::label(&self.secret, b"c hs traffic", &hash),
@@ -409,20 +447,30 @@ impl Flight {
                 // mldsa65 (draft-ietf-tls-mldsa): pure ML-DSA-65 over the
                 // content itself, with an empty context, hedged with fresh
                 // randomness (FIPS 204 section 3.4).
-                let mut signature = [0u8; ml_dsa_65::SIGNATURE_SIZE];
+                let mut signature = [0u8; ml_dsa_87::SIGNATURE_SIZE];
+                let length = match signer {
+                    Signer::MlDsa87Seed(_) | Signer::MlDsa87Key(_) => ml_dsa_87::SIGNATURE_SIZE,
+                    _ => ml_dsa_65::SIGNATURE_SIZE,
+                };
+                let mut short = [0u8; ml_dsa_65::SIGNATURE_SIZE];
                 let signed = match signer {
-                    Signer::MlDsa65Seed(seed) => ml_dsa_65::sign_from_seed(*seed, &content, &NO_CONTEXT, self.signing, &mut signature),
-                    Signer::MlDsa65Key(key) => ml_dsa_65::sign(key, &content, &NO_CONTEXT, self.signing, &mut signature),
+                    Signer::MlDsa65Seed(seed) => ml_dsa_65::sign_from_seed(*seed, &content, &NO_CONTEXT, self.signing, &mut short),
+                    Signer::MlDsa65Key(key) => ml_dsa_65::sign(key, &content, &NO_CONTEXT, self.signing, &mut short),
+                    Signer::MlDsa87Seed(seed) => ml_dsa_87::sign_from_seed(*seed, &content, &NO_CONTEXT, self.signing, &mut signature),
+                    Signer::MlDsa87Key(key) => ml_dsa_87::sign(key, &content, &NO_CONTEXT, self.signing, &mut signature),
                     Signer::Ecdsa(_) => return Err(record::INTERNAL_ERROR),
                 };
                 self.signing = [0u8; 32];
                 if signed.is_err() {
                     return Err(record::INTERNAL_ERROR);
                 }
-                let length = ml_dsa_65::SIGNATURE_SIZE;
+                if length == ml_dsa_65::SIGNATURE_SIZE {
+                    signature[..ml_dsa_65::SIGNATURE_SIZE].copy_from_slice(&short);
+                }
+                let scheme = identity.scheme();
                 let body = length + 4;
-                out.extend_from_slice(&[15, 0, (body >> 8) as u8, body as u8, 0x09, 0x05, (length >> 8) as u8, length as u8]);
-                out.extend_from_slice(&signature);
+                out.extend_from_slice(&[15, 0, (body >> 8) as u8, body as u8, (scheme >> 8) as u8, scheme as u8, (length >> 8) as u8, length as u8]);
+                out.extend_from_slice(&signature[..length]);
             }
         }
         self.signing = [0u8; 32];
